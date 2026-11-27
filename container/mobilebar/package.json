@@ -1,0 +1,15 @@
+{
+  "name": "termtether-mobilebar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "TermTether mobile toolbar proxy + web push",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "web-push": "^3.6.7"
+  },
+  "optionalDependencies": {
+    "node-datachannel": "^0.32.3",
+    "ws": "^8.21.1"
+  }
+}

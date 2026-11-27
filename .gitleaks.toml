@@ -1,0 +1,46 @@
+# gitleaks config for termtether. Extends the default ruleset and allowlists the known false positives
+# below.
+title = "termtether"
+
+[extend]
+useDefault = true
+
+# The vendored, minified stock ttyd client (web/vendor/ttyd-client.html), whose minified identifiers
+# (e.g. "FourKeyMap") trip generic high-entropy rules. It contains no secrets; it's audited by
+# provenance against the upstream ttyd release (see web/vendor/README.md).
+[[allowlists]]
+description = "Vendored third-party assets (stock ttyd client) — minified identifiers, no real secrets."
+paths = [
+  '''web/vendor/ttyd-client\.html''',
+]
+
+# Test false positives. These are allowlists on the default generic-api-key rule only, and each
+# one needs BOTH the file AND the exact secret value (condition = "AND"). Every other rule still
+# scans these files. So does generic-api-key, for any value other than the ones listed here.
+[[rules]]
+id = "generic-api-key"
+
+# The PUBLIC authz signing keys pinned in a test: the prod JWK thumbprint and the dev JWK x/y
+# coordinates. Public key material only; there is no `d`.
+[[rules.allowlists]]
+description = "Public authz JWK thumbprint and coordinates pinned in a test (no private component)."
+condition = "AND"
+paths = [
+  '''(^|/)container/mobilebar/authz-sig\.claim\.test\.mjs$''',
+]
+regexes = [
+  '''^3SdSKC6ftf97h5F7dZTBvBqZgIU1CTq4NpfFkG4IwyQ$''',
+  '''^Y5Tw8PgFVnhLekQGpuLse5Xk2_0HYjwyylbBTJUF2xY$''',
+  '''^fsdRkplIlUscwV2rMg_E3sRPz8JgmDm_T65BWunYTDg$''',
+]
+
+# A fake gho_ placeholder token literal in a test.
+[[rules.allowlists]]
+description = "Fake gho_ placeholder token in a test."
+condition = "AND"
+paths = [
+  '''(^|/)container/mobilebar/gh-owner-sync\.claim\.test\.mjs$''',
+]
+regexes = [
+  '''^gho_TOPSECRET_123$''',
+]

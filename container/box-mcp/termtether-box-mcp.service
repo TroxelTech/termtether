@@ -1,0 +1,14 @@
+[Unit]
+Description=TermTether box MCP daemon (termtether, loopback :4031)
+After=termtether-mobilebar.service
+
+[Service]
+Type=simple
+Environment=TT_BOX_MCP_BIND=127.0.0.1
+Environment=TT_BOX_MCP_PORT=4031
+ExecStart=%h/.local/bin/termtether box-mcp --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

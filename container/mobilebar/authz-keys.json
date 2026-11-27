@@ -1,0 +1,16 @@
+{
+  "_doc": "Public keys the control worker signs the /__authz deny document with, per tier (authz-sig.mjs). A tier listed here REQUIRES a signed document: only a verified one counts as a refresh, and a missing or unsigned authz.json restores as STALE. Add a tier ONLY after its AUTHZ_PRIVATE_JWK is provisioned and https://auth.<tier>/.well-known/tt-authz-jwks.json serves this exact key, or every box on the tier stops refreshing. Max 2 keys per tier ({new, previous}) during a rotation. Public halves only: never a `d`.",
+  "v": 1,
+  "tiers": {
+    "termtether.dev": {
+      "keys": [
+        {"kty": "EC", "crv": "P-256", "x": "3SdSKC6ftf97h5F7dZTBvBqZgIU1CTq4NpfFkG4IwyQ", "y": "Y5Tw8PgFVnhLekQGpuLse5Xk2_0HYjwyylbBTJUF2xY", "alg": "ES256", "use": "sig"}
+      ]
+    },
+    "termtether.io": {
+      "keys": [
+        {"kty": "EC", "crv": "P-256", "x": "kD50Vj_F3zv7wgjfZii-tS8jHWZznyS_8Ub_h3oN9FE", "y": "YSJ-0lf6BMZyny9FtIs3AmS1aHQ4phV8vh8On8QTXhI", "alg": "ES256", "use": "sig", "kid": "tt-authz-prod-1"}
+      ]
+    }
+  }
+}

@@ -1,0 +1,21 @@
+# secrets / credentials — never commit
+*.env
+*.pem
+*.token
+secrets/
+node_modules
+node_modules/
+*.pcap
+
+# build artifacts — never commit binaries
+*.keystore
+
+# generated at build time by scripts/build-agent-source.sh (git short SHA)
+container/VERSION
+# Release build output: scripts/build-toolbar-min.mjs, run by build-agent-source.sh with TT_TOOLBAR_MIN=1.
+container/mobilebar/*.min.js
+container/mobilebar/toolbar.min.json
+
+# the packaged agent source tarball
+source.tgz
+source.tgz.sig

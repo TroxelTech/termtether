@@ -1,0 +1,12 @@
+# Trust anchors: changes here need the owner's review.
+/install.sh                                 @7roxel
+/install/                                   @7roxel
+/container/mobilebar/bootstrap-pin.json     @7roxel
+/container/mobilebar/fwd-pin.json           @7roxel
+/container/mobilebar/authz-keys.json        @7roxel
+/container/mobilebar/pinset.mjs             @7roxel
+/container/mobilebar/authz-sig.mjs          @7roxel
+/container/mobilebar/oidc.mjs               @7roxel
+/container/mobilebar/authz.mjs              @7roxel
+/.github/                                   @7roxel
+/scripts/build-agent-source.sh              @7roxel

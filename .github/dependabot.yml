@@ -1,0 +1,23 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      npm-root:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /container/mobilebar
+    schedule:
+      interval: weekly
+    groups:
+      npm-mobilebar:
+        patterns: ['*']
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

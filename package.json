@@ -1,0 +1,28 @@
+{
+  "name": "termtether",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TermTether — the open-source box agent: reach your own terminal and coding agents from any device through a GitHub-authed relay.",
+  "license": "Apache-2.0",
+  "homepage": "https://termtether.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TroxelTech/termtether.git"
+  },
+  "bugs": {
+    "url": "https://github.com/TroxelTech/termtether/issues"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "lint:sh": "shellcheck -S warning -e SC1090 $(git ls-files '*.sh')",
+    "test": "node --test container/enroll-owner-hint.claim.test.mjs container/install-release-manifest.claim.test.mjs container/install-signing.claim.test.mjs container/login-enroll.claim.test.mjs container/login-oidc-tofu.claim.test.mjs container/login-owner-tofu.claim.test.mjs container/login-reenroll.claim.test.mjs container/loopback-bind.claim.test.mjs container/macos-ttyd-per-user.claim.test.mjs container/mobilebar/authz-live.claim.test.mjs container/mobilebar/authz-sig.claim.test.mjs container/mobilebar/authz-staleness.claim.test.mjs container/mobilebar/authz-state.claim.test.mjs container/mobilebar/authz.claim.test.mjs container/mobilebar/bootstrap-pin.claim.test.mjs container/mobilebar/bootstrap-ttk.claim.test.mjs container/mobilebar/events-guest.claim.test.mjs container/mobilebar/fs-jail.claim.test.mjs container/mobilebar/gh-owner-cli.claim.test.mjs container/mobilebar/gh-owner-store.claim.test.mjs container/mobilebar/gh-owner-sync.claim.test.mjs container/mobilebar/gh-owner.claim.test.mjs container/mobilebar/ident-fold.claim.test.mjs container/mobilebar/live-revoke.claim.test.mjs container/mobilebar/local-paid-boundary.claim.test.mjs container/mobilebar/local-rtc.claim.test.mjs container/mobilebar/local-server.claim.test.mjs container/mobilebar/login-preflight.claim.test.mjs container/mobilebar/mcp-token.claim.test.mjs container/mobilebar/oidc-jwks.claim.test.mjs container/mobilebar/oidc.claim.test.mjs container/mobilebar/owner-guard.claim.test.mjs container/mobilebar/relayenv.claim.test.mjs container/mobilebar/role-route.claim.test.mjs container/mobilebar/share-routes.claim.test.mjs container/mobilebar/share-store.claim.test.mjs container/mobilebar/untrusted-text.claim.test.mjs container/mobilebar/verify-box.claim.test.mjs container/no-test-files-in-payload.claim.test.mjs container/oidc-pin.claim.test.mjs container/saas-oidc-pin.claim.test.mjs container/ttyd-acquire.claim.test.mjs container/ttyd-pkg-unit.claim.test.mjs container/ttyd-socket.claim.test.mjs container/ttyd-tcp-grant.claim.test.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "esbuild-wasm": "0.28.2",
+    "eslint": "^10.12.0",
+    "espree": "11.2.0",
+    "globals": "^17.13.0",
+    "ws": "^8.22.0"
+  }
+}
