@@ -4,6 +4,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash, createPublicKey } from 'node:crypto';
 
+const GH_STUB = "var ttGhApi = function () { return 'https://api.github.com'; }, ttGhRaw = function () { return 'https://gist.githubusercontent.com'; }, _ghApi = ttGhApi, _ghRaw = ttGhRaw;\n";
+const ghFunction = (...a) => new Function(...a.slice(0, -1), GH_STUB + a[a.length - 1]);
+
 const BOOT = readFileSync(fileURLToPath(new URL('./bootstrap.js', import.meta.url)), 'utf8');
 
 function slice(from, to, what) {
@@ -34,7 +37,7 @@ function store(seed, opts = {}) {
 const GIST_SRC = slice('  async function fetchGist(id', '  async function verifyBox', 'fetchGist+peekGist');
 function gistHarness(fetchImpl) {
   const timers = [];
-  const make = new Function('fetch', 'AbortController', 'setTimeout', 'clearTimeout', GIST_SRC + '\nreturn { fetchGist, peekGist };');
+  const make = ghFunction('fetch', 'AbortController', 'setTimeout', 'clearTimeout', GIST_SRC + '\nreturn { fetchGist, peekGist };');
   const api = make(fetchImpl, AbortController, (f, ms) => { timers.push(ms); if (typeof f === 'function' && ms != null && ms < 1000) { try { f(); } catch (e) {} } return 1; }, () => {}, );
   return { api, timers };
 }
@@ -98,7 +101,7 @@ function verifyHarness(o = {}) {
   }
   const ttOwnerKey = (h) => 'tt_owner:' + (h || HANDLE);
   const rememberOwner = (login, h) => { const v = String(login || '').trim().toLowerCase(); if (!v) return; ls.setItem(ttOwnerKey(h || HANDLE), v); win.__TT_OWNER = v; };
-  const make = new Function('fetch', 'sessionStorage', 'localStorage', 'window', 'Date', '_ttValidHandle', 'ttHandle', 'ttOwnerKey', 'ttBoxKey', 'peekGist', 'rememberOwner', '__carried', '__ttk',
+  const make = ghFunction('fetch', 'sessionStorage', 'localStorage', 'window', 'Date', '_ttValidHandle', 'ttHandle', 'ttOwnerKey', 'ttBoxKey', 'peekGist', 'rememberOwner', '__carried', '__ttk',
     DISCOVER_SRC + '\n' + CARRY_SRC + '\n_ttCarried = __carried || null;\n_ttTtk = __ttk || "";\n' + HELPERS_SRC + '\n' + VERIFY_SRC + '\nreturn { verifyBox, readGistOwnerCache, writeGistOwnerCache, carriedTrust, ttAnchorShape };');
   const api = make(o.listFetch || (async () => resp(200, [])), ss, ls, win, { now: () => now }, (h) => String(h || ''), () => HANDLE, ttOwnerKey, (h) => 'ttbox:' + (h || HANDLE), peekGist, rememberOwner, o.carried, o.ttk || '');
   return { api, ls, ss, win, calls, tick: (ms) => { now += ms; } };
@@ -511,7 +514,7 @@ function toolbarHarness(o = {}) {
   const peeks = Array.isArray(o.peek) ? o.peek.slice() : [o.peek || { reached: false, matched: false, owner: '', why: 'unreachable' }];
   const ttOwnerKey = (h) => 'tt_owner:' + (h || HANDLE);
   const rememberOwner = (login, h) => { const v = String(login || '').trim().toLowerCase(); if (!v) return; ls.setItem(ttOwnerKey(h || HANDLE), v); win.__TT_OWNER = v; };
-  const make = new Function('fetch', 'sessionStorage', 'localStorage', 'window', 'Date', '_ttValidHandle', 'ttHandle', 'ttOwnerKey', 'ttBoxKey', 'rememberOwner',
+  const make = ghFunction('fetch', 'sessionStorage', 'localStorage', 'window', 'Date', '_ttValidHandle', 'ttHandle', 'ttOwnerKey', 'ttBoxKey', 'rememberOwner',
     'class V {\n' + body + '\n}\nreturn V;');
   const V = make(o.listFetch || (async () => resp(200, [])), ss, ls, win, { now: () => now }, (h) => String(h || ''), () => HANDLE, ttOwnerKey, (h) => 'ttbox:' + (h || HANDLE), rememberOwner);
   const inst = new V();

@@ -1,4 +1,6 @@
 
+import { isTestTierBase, TEST_GITHUB } from './test-tier.mjs';
+
 const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
 export function bareHost(v) {
@@ -26,12 +28,16 @@ export function apkHosts(base) {
 }
 
 export const GITHUB_HOSTS = Object.freeze(['api.github.com', 'gist.githubusercontent.com']);
+export const TEST_GITHUB_HOSTS = Object.freeze([TEST_GITHUB.api, TEST_GITHUB.raw].map((u) => u.replace(/^https:\/\//, '')));
+export function githubHosts(base) {
+  return isTestTierBase(base) ? TEST_GITHUB_HOSTS : GITHUB_HOSTS;
+}
 
 export function connectHosts({ signalHost, idHost } = {}) {
   const signal = bareHost(signalHost);
   if (!signal) throw new Error(`connect-src: signal host ${JSON.stringify(signalHost)} is not a hostname`);
   const base = tierBase(signal);
-  const out = [signal, bareHost(idHost), base ? 'auth.' + base : '', ...apkHosts(base), ...GITHUB_HOSTS].filter(Boolean);
+  const out = [signal, bareHost(idHost), base ? 'auth.' + base : '', ...apkHosts(base), ...githubHosts(base)].filter(Boolean);
   return [...new Set(out)];
 }
 
@@ -40,6 +46,6 @@ export function connectSrc(opts) {
 }
 
 export function boxConnectSrc(relayBase) {
-  const out = [...apkHosts(relayBase), ...GITHUB_HOSTS].filter(Boolean);
+  const out = [...apkHosts(relayBase), ...githubHosts(relayBase)].filter(Boolean);
   return ["'self'", ...new Set(out)].map((h) => (h === "'self'" ? h : 'https://' + h)).join(' ');
 }

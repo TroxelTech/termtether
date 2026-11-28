@@ -98,9 +98,26 @@ test('a prod box refuses a test issuer EVEN under mayPin', () => {
   assert.equal(mayPinIssuer('https://id-test.evil.example', 'termtether.io'), false);
 });
 
-test('a box on a test apex accepts it — the harness must still work', () => {
-  assert.equal(mayPinIssuer('https://id-test.termtether.dev', 'termtether.dev'), true);
-  assert.equal(mayPinIssuer('https://id-test.termtether.dev', 'TermTether.DEV'), true, 'the base compare is case-insensitive');
+test('a box on the test tier accepts its own issuer — the harness must still work', () => {
+  assert.equal(mayPinIssuer('https://id.termtether.test', 'termtether.test'), true);
+  assert.equal(mayPinIssuer('https://id.termtether.test', 'TermTether.TEST'), true, 'the base compare is case-insensitive');
+  assert.equal(mayPinIssuer('https://id-test.termtether.dev', 'termtether.test'), true, 'legacy shape, on the test base');
+});
+
+test('infra 2026-11-27: neither a dev nor a prod box pins ANY test issuer (prod, dev, test bases)', () => {
+  const testIssuers = ['https://id.termtether.test', 'https://termtether.test', 'https://a.b.termtether.test/x',
+    'https://ID.TERMTETHER.TEST', 'https://id.termtether.test./', 'https://id-test.termtether.dev', 'https://id-test.termtether.io'];
+  for (const iss of testIssuers) {
+    assert.equal(isTestIdpIssuer(iss), true, iss);
+    for (const base of ['termtether.io', 'termtether.dev', 'qa.termtether.io', 'sub.termtether.dev', 'test.termtether.dev', 'x.termtether.test', 'termtether.testing', '']) {
+      assert.equal(mayPinIssuer(iss, base), false, `${iss} on ${base}`);
+    }
+  }
+  for (const iss of ['https://termtether.test.evil.example', 'https://eviltermtether.test', 'https://termtether.testing', 'https://id.test.termtether.dev', 'https://id.termtether.dev', 'https://example-team.cloudflareaccess.com']) {
+    assert.equal(isTestIdpIssuer(iss), false, iss);
+  }
+  assert.equal(mayPinIssuer('https://example-team.cloudflareaccess.com', 'termtether.io'), true);
+  assert.equal(mayPinIssuer('https://example-team.cloudflareaccess.com', 'termtether.dev'), true);
 });
 
 test('the guard has no opinion on ordinary issuers, so it cannot fail an ordinary box closed', () => {
@@ -224,4 +241,26 @@ test('proxy.mjs passes TT_HDN_AUD to the verifier, held live', () => {
   assert.match(proxy, /hdnAud: hdnAudLive\.get\(\),/, 'the verify call reads the CURRENT value on every token');
   assert.match(proxy, /onAuthzOidc: \(oidc\) => \{ if \(OIDC_ON\) hdnAudLive\.offer\(oidc\); \},/, 'each counted /__authz refresh offers oidc');
   assert.doesNotMatch(proxy, /const TT_HDN_AUD = /, 'no read-once copy left behind');
+});
+
+test('the proxy\'s guard module agrees with the CLI\'s on every case', async () => {
+  const mod = await import('./mobilebar/test-issuer.mjs');
+  const issuers = ['https://id.termtether.test', 'https://termtether.test', 'https://a.b.termtether.test/x', 'https://ID.TERMTETHER.TEST',
+    'https://id.termtether.test./', 'https://id-test.termtether.dev', 'https://termtether.test.evil.example', 'https://eviltermtether.test',
+    'https://termtether.testing', 'https://id.test.termtether.dev', 'https://example-team.cloudflareaccess.com', '', 'not a url', null];
+  for (const iss of issuers) {
+    assert.equal(mod.isTestIdpIssuer(iss), isTestIdpIssuer(iss), String(iss));
+    for (const base of ['termtether.test', 'TermTether.TEST', 'termtether.io', 'termtether.dev', 'x.termtether.test', '']) {
+      assert.equal(mod.mayPinIssuer(iss, base), mayPinIssuer(iss, base), `${iss} on ${base}`);
+    }
+  }
+});
+
+test('the proxy refuses a pinned test issuer when its own base is not termtether.test; the CLI checks the relay.env base', () => {
+  const proxy = readFileSync(new URL('./mobilebar/proxy.mjs', import.meta.url), 'utf8');
+  assert.match(proxy, /const TT_OIDC_ISSUER = testIssuer\.mayPinIssuer\(TT_OIDC_ISSUER_PINNED, RELAY_BASE\) \? TT_OIDC_ISSUER_PINNED : '';/);
+  assert.match(proxy, /const OIDC_ON = !!\(TT_OIDC_ISSUER && /, 'OIDC is off when the issuer was refused');
+  const block = SRC.slice(SRC.indexOf("const curIss = readEnv('TT_OIDC_ISSUER')"));
+  assert.match(block, /const fileBase = readEnv\('RELAY_BASE_DOMAIN'\) \|\| BASE;/);
+  assert.match(block, /if \(!mayPinIssuer\(az\.oidc\.issuer, BASE\) \|\| !mayPinIssuer\(az\.oidc\.issuer, fileBase\)\) \{/);
 });

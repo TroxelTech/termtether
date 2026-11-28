@@ -57,6 +57,7 @@ import { createPathRoutes } from './path-view.mjs';
 import { parsePaneGeom, paneAtCell, statusRowsAbove, PANE_GEOM_FMT } from './path-link.mjs';
 import { fsJailRoot } from './fs-jail.mjs';
 import * as bootPin from './bootstrap-pin.mjs';
+import * as testIssuer from './test-issuer.mjs';
 import * as pinSet from './pinset.mjs';
 import * as relayenv from './relayenv.mjs';
 import * as relman from './relman.mjs';
@@ -158,6 +159,8 @@ const _sigCfg = String(cfg('TT_SIGNAL_HOST', '')).trim();
 const SIGNAL_HOST = /^(off|none|0|false|no)$/i.test(_sigCfg) ? ''
   : (_sigCfg || (RELAY_BASE ? `signal.${RELAY_BASE}` : '')).replace(/^(wss?|https?):\/\//, '').replace(/\/+$/, '');
 const BOOTSTRAP_PIN_ON = bootPin.pinEnabled(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''), cfg('TT_CHANNEL', ''));
+const PIN_OPTOUT_IGNORED = bootPin.pinOptOutIgnored(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''));
+if (PIN_OPTOUT_IGNORED) console.error('[termtether/pin] ' + bootPin.pinOptOutIgnoredLine(RELAY_BASE));
 
 let SESSION_JWKS_PIN = String(cfg('TT_SESSION_JWKS', '')).trim();
 let capKeys = new Map();
@@ -267,7 +270,7 @@ let _pinAlarm = null;
 function pinAlarm() {
   if (!_pinAlarm) {
     _pinAlarm = createPinAlarm({
-      dir: CONFIG_DIR, handle: TT_HANDLE || '', cli: 'termtether',
+      dir: CONFIG_DIR, handle: TT_HANDLE || '', cli: 'termtether', note: PIN_OPTOUT_IGNORED ? bootPin.pinOptOutIgnoredLine(RELAY_BASE) : '',
       send: (m) => { if (PUSH_ENABLED) broadcastPush({ ...m, [PIN_ALARM_PUSH]: true }, (x) => console.log(`[termtether/pin-alarm] push: ${JSON.stringify(x)}`)); },
       log: (m) => console.error('[termtether/pin-alarm] ' + m),
     });
@@ -346,7 +349,7 @@ let shareReporter = null;
 const kickShareReport = () => { if (shareReporter) shareReporter.kick(); };
 const ghOwner = createOwnerSync({
   file: ownerFile(CONFIG_DIR),
-  api: createGhApi(),
+  api: createGhApi({ base: RELAY_BASE }),
   onChange: () => { recheckLive(); kickShareReport(); },
 });
 const shares = createShareSync({ file: shareFile(CONFIG_DIR), onChange: () => { recheckLive(); kickShareReport(); } });
@@ -402,7 +405,9 @@ function verifySessionToken(tok) {
   return sessionClaims(payload);
 }
 
-const TT_OIDC_ISSUER = String(cfg('TT_OIDC_ISSUER', '')).trim().replace(/\/$/, '');
+const TT_OIDC_ISSUER_PINNED = String(cfg('TT_OIDC_ISSUER', '')).trim().replace(/\/$/, '');
+const TT_OIDC_ISSUER = testIssuer.mayPinIssuer(TT_OIDC_ISSUER_PINNED, RELAY_BASE) ? TT_OIDC_ISSUER_PINNED : '';
+if (TT_OIDC_ISSUER_PINNED && !TT_OIDC_ISSUER) console.error(`[termtether/oidc] REFUSING the pinned issuer: it is a test-tier issuer and this box's base is ${RELAY_BASE}, not termtether.test. OIDC sign-in is off until the pin is fixed (run this box's login again on its own base).`);
 const TT_OIDC_AUD = new Set(String(cfg('TT_OIDC_AUD', '')).split(',').map((s) => s.trim()).filter(Boolean));
 const TT_OIDC_JWKS_URL = (() => {
   const explicit = String(cfg('TT_OIDC_JWKS_URL', '')).trim();

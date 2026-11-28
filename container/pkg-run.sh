@@ -193,6 +193,16 @@ tt_pkg_last_line() {
     | grep -v "^${TT_PKG_HB_MARK}" | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C cut -b "1-${max}"
 }
 
+tt_pkg_installing() {
+  tt_say ""
+  tt_say "  installing — this can take a few minutes, nothing to do but wait…"
+  if [ -n "${TT_INSTALL_LOG:-}" ] && [ "$TT_INSTALL_LOG" != /dev/null ]; then
+    tt_hint "a progress line appears here every ${TT_PKG_HEARTBEAT:-10}s; the package output goes to this log: $TT_INSTALL_LOG"
+  else
+    tt_hint "package output goes to the log; a progress line appears here every ${TT_PKG_HEARTBEAT:-10}s."
+  fi
+}
+
 tt_pkg_heartbeat() {
   local label="$1" start="$2" hb="${TT_PKG_HEARTBEAT:-10}" sp="" last now
   trap '[ -z "$sp" ] || kill "$sp" 2>/dev/null; exit 0' TERM

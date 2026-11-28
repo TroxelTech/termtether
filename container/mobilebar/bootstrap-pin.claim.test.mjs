@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { parsePin, sha256Hex, matchPin, checkLive, pinEnabled, pinVerdict, MAX_HASHES_PER_PATH, tierForUpdateChannel, pinDocForBases, channelMatchesBase } from './bootstrap-pin.mjs';
+import { pinOptOutIgnored, pinOptOutIgnoredLine, parsePin, sha256Hex, matchPin, checkLive, pinEnabled, pinVerdict, MAX_HASHES_PER_PATH, tierForUpdateChannel, pinDocForBases, channelMatchesBase } from './bootstrap-pin.mjs';
 
 const hex = (s) => createHash('sha256').update(s).digest('hex');
 const tiered = (files, base = 'termtether.dev') => ({ tiers: { [base]: { files } } });
@@ -113,11 +113,19 @@ test('pinEnabled: attested apexes on by default (dev + prod); qa and lookalikes 
   assert.equal(pinEnabled('sh.termtether.io', ''), false, 'RELAY_BASE is the apex, not sh.');
 });
 
-test('pinEnabled: the override wins either way', () => {
+test('pinEnabled: 1 forces it on anywhere; 0 turns it off ONLY on termtether.test', () => {
   assert.equal(pinEnabled('termtether.io', '1'), true);
   assert.equal(pinEnabled('termtether.io', 'yes'), true);
-  assert.equal(pinEnabled('termtether.dev', '0'), false);
-  assert.equal(pinEnabled('termtether.dev', 'off'), false);
+  assert.equal(pinEnabled('termtether.dev', '0'), true);
+  assert.equal(pinEnabled('termtether.dev', 'off'), true);
+  assert.equal(pinEnabled('termtether.io', '0'), true);
+  assert.equal(pinEnabled('sub.termtether.dev', 'no'), true);
+  assert.equal(pinEnabled('x.termtether.test', '1'), true);
+  assert.equal(pinEnabled('termtether.test', '0'), false);
+  assert.equal(pinEnabled('TermTether.TEST', 'off'), false, 'case-insensitive base');
+  assert.equal(pinEnabled('termtether.test', ''), false, 'termtether.test is not an attested apex: off by default');
+  assert.equal(pinEnabled('termtether.test', '1'), true);
+  assert.equal(pinEnabled('test.termtether.dev', '0'), true, 'the old hosted name gets no opt-out');
   assert.equal(pinEnabled('termtether.dev', '  '), true, 'blank is not an override');
 });
 
@@ -259,4 +267,18 @@ test('pinDocForBases: packaging keeps only the channel\'s tier', () => {
   const prodOnly = pinDocForBases(raw, ['termtether.io']);
   assert.deepEqual(Object.keys(prodOnly.tiers), ['termtether.io']);
   assert.equal(pinDocForBases(raw, ['qa.termtether.io']), null, 'no matching tier => nothing to ship');
+});
+
+test('an ignored opt-out is reported as such (doctor, proxy log, pin alarm), never as a bundle mismatch', () => {
+  assert.equal(pinOptOutIgnored('termtether.dev', '0'), true);
+  assert.equal(pinOptOutIgnored('termtether.io', 'off'), true);
+  assert.equal(pinOptOutIgnored('termtether.test', '0'), false, 'honoured there, so not ignored');
+  assert.equal(pinOptOutIgnored('termtether.dev', ''), false, 'no opt-out asked');
+  assert.equal(pinOptOutIgnored('termtether.dev', '1'), false);
+  assert.equal(pinOptOutIgnoredLine('termtether.io'), 'TT_BOOTSTRAP_PIN=0 is ignored on termtether.io (it is honoured only on termtether.test)');
+  const proxy = readFileSync(new URL('./proxy.mjs', import.meta.url), 'utf8');
+  assert.match(proxy, /if \(PIN_OPTOUT_IGNORED\) console\.error\('\[termtether\/pin\] ' \+ bootPin\.pinOptOutIgnoredLine\(RELAY_BASE\)\)/);
+  assert.match(proxy, /note: PIN_OPTOUT_IGNORED \? bootPin\.pinOptOutIgnoredLine\(RELAY_BASE\) : ''/);
+  const cli = readFileSync(new URL('../termtether.mjs', import.meta.url), 'utf8');
+  assert.match(cli, /bootPin\.pinOptOutIgnored\(BASE, proxyCfg\('TT_BOOTSTRAP_PIN'\)\)/);
 });

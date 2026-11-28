@@ -56,10 +56,15 @@ export function channelMatchesBase(owned, base) {
   return false;
 }
 
+export const PIN_OPTOUT_BASE = 'termtether.test';
+export function pinOptOutIgnored(base, override) {
+  return /^(0|off|false|no)$/i.test(String(override == null ? '' : override).trim()) && String(base || '').trim().toLowerCase() !== PIN_OPTOUT_BASE;
+}
+export const pinOptOutIgnoredLine = (base) => `TT_BOOTSTRAP_PIN=0 is ignored on ${String(base || '(no base)')} (it is honoured only on ${PIN_OPTOUT_BASE})`;
 export function pinEnabled(base, override, channel) {
   const v = String(override == null ? '' : override).trim();
   if (/^(1|on|true|yes)$/i.test(v)) return true;
-  if (/^(0|off|false|no)$/i.test(v)) return false;
+  if (/^(0|off|false|no)$/i.test(v) && String(base || '').trim().toLowerCase() === PIN_OPTOUT_BASE) return false;
   const b = String(base || '');
   const owned = tierForUpdateChannel(channel);
   if (owned && !channelMatchesBase(owned, b)) return false;

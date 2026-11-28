@@ -48,7 +48,9 @@
   var SIGNAL_HOST = '__TT_SIGNAL_HOST__';
   var SW_SHA256 = '__TT_SW_SHA256__';
   var STORE = 'ttfwd:v2', RCAP = 'ttfwd:relay', IDB = 'ttfwd', IDB_STORE = 'cert', HEAL = 'ttfwd:heal';
-  var STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+  // The test tier (base exactly termtether.test, container/mobilebar/test-tier.mjs) has no egress: STUN is the
+  // stack's own coturn there. Every other tier keeps the public pair.
+  var STUN = [{ urls: SIGNAL_HOST.toLowerCase() === 'signal.termtether.test' ? ['stun:turn.termtether.test:3478'] : ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
   var CHUNK = 32 * 1024;
   // Above this much queued on the data channel, WebSocket sends wait for it to drain: a browser closes a
   // data channel whose buffer overflows (16 MiB in Chrome), which would end every request and socket.

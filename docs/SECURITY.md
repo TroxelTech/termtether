@@ -182,8 +182,8 @@ without a link is explanation, a disclosed limitation, or a trust assumption —
   ([claim test](../container/mobilebar/bootstrap-ttk.claim.test.mjs),
   [claim test](../container/mobilebar/verify-box.claim.test.mjs))
 - **Bootstrap pin** (`container/mobilebar/bootstrap-pin.mjs`) — on by default for `*.termtether.dev`
-  and the prod apex `termtether.io` (exact), opt-in elsewhere with `TT_BOOTSTRAP_PIN=1`, opt-out with
-  `TT_BOOTSTRAP_PIN=0`. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) When
+  and the prod apex `termtether.io` (exact), opt-in elsewhere with `TT_BOOTSTRAP_PIN=1`. The opt-out
+  `TT_BOOTSTRAP_PIN=0` is honoured only on the test tier's base, exactly `termtether.test`. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) When
   enabled, the box fetches the live stub (`https://sh.<base>/` and `/assets/bootstrap.js`) on admit and
   refuses the peer if a SHA-256 is not in the expected set shipped in the signed agent, or if the fetch
   fails. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) The set holds at most two

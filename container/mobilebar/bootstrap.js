@@ -47,6 +47,11 @@
   // The tier's base domain. Derived from the baked signal host rather than from location, so the
   // kernel cannot be talked into resolving against a zone it was not built for.
   const ttBase = () => String(window.__TT_SIGNAL_HOST || '').toLowerCase().replace(/^signal\./, '');
+  // The test tier (base exactly termtether.test, test-tier.mjs) has no egress: gists come from its in-stack
+  // GitHub stand-ins. Literal origins so web/connect-src.test.mjs sees each one.
+  const ttGhTest = () => ttBase() === 'termtether.test';
+  const ttGhApi = () => (ttGhTest() ? 'https://api.github.termtether.test' : 'https://api.github.com');
+  const ttGhRaw = () => (ttGhTest() ? 'https://gist.github.termtether.test' : 'https://gist.githubusercontent.com');
 
   // Remember last-handle on the locator only. On a sec-<label> origin, writing BEFORE the
   // origin-mismatch guard poisons box A's storage with handle B from a dead-ended
@@ -1062,6 +1067,28 @@
     if (!h || !/^[a-z0-9.-]+$/i.test(host)) return '';
     return 'https://' + host + '/signin-return?h=' + encodeURIComponent(h);
   }
+  // "Sign in with a different account" as ONE top-level trip, where the tier has /signin-return (the same
+  // `autoSignin` gate as topSignInUrl, minus the re-issue: the Access logout ends the session, so the next one
+  // is minted fresh anyway): https://id.<base>/cdn-cgi/access/logout?returnTo=<https://id.<base>/signin-return
+  // ?h=<handle>>. Access clears the team session, then sends the tab to /signin-return, which Access guards, so
+  // the sign-in (Access, then GitHub) runs there as a top-level page, and the id host 302s back to
+  // https://sh.<base>/<handle>, where the silent sign-in finds the new session. No popup, and nobody is left on
+  // Cloudflare's logged-out page. '' keeps the popup: a tier without the route (prod today), the Android app,
+  // and a page whose id host is not id.<base>.
+  // SAFETY (no open redirect): both hosts are `id.` + this tier's own base, the id host this page was built
+  // with must be exactly that host, and the handle is the validated one. Nothing comes from the URL, a frame
+  // or a message, and /signin-return itself only ever answers with https://sh.<base>/<valid handle>.
+  function switchAccountTopUrl() {
+    if (!_ttAutoSigninTier || inAndroidApp()) return '';
+    const base = ttBase();
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(base)) return '';
+    const host = 'id.' + base;
+    if (idHost().toLowerCase() !== host) return '';
+    const h = _ttValidHandle(ttHandle() || '');
+    if (!h) return '';
+    const back = 'https://' + host + '/signin-return?h=' + encodeURIComponent(h);
+    return 'https://' + host + '/cdn-cgi/access/logout?returnTo=' + encodeURIComponent(back);
+  }
 
   // A rotated origin label (a device revoke) leaves this document on the old sec-<label>. Recovery
   // never adopts that new label itself: it only asks the kernel to look the handle up again, or, when
@@ -1287,8 +1314,8 @@
   // straight back to sh.<base>/<handle>; silentSignIn() then finds the Access session.
   // SAFETY: Never after the box refused this account on this device (the same week as silentSignIn),
   // never in the Android app (its WebView has its own native
-  // sign-in), never after "Sign in with a different account" (the Signed-out card: that tab's mark is spent,
-  // and the refusal that led there blocks every other tab), and never twice in one tab: the mark is set
+  // sign-in), never after "Sign in with a different account" in that tab (its mark is spent; the switch lifts
+  // the refusal, since the refused account was signed out), and never twice in one tab: the mark is set
   // BEFORE asking, so a missing GitHub session cannot loop. The kernel keeps its own once-per-tab mark too.
   // The message carries nothing: the kernel uses the handle it mounted this frame for.
   function autoSignInAsk() {
@@ -1356,9 +1383,22 @@
   // frame-src refuses it: a blank white page. The logout now runs top-level in the sign-in popup's window,
   // and this frame shows the plain sign-in card. That card's link opens the SAME window name, so the
   // sign-in reuses the popup that just cleared the Access session.
+  // Where the tier has /signin-return, the WHOLE TAB takes one trip instead (switchAccountTopUrl): logout,
+  // sign-in, back to the box.
+  // The refused account was just signed out, so the next identity is unknown: the week's hold on the silent
+  // sign-in (accountRefused) is lifted here, or a reload after switching would still show this card. A
+  // returning wrong account is refused, and held, again exactly as before.
   // SAFETY: It only ever drops credentials. The frame itself never navigates to the logout URL.
   function signOutForAnotherAccount(out, who) {
     try { localStorage.removeItem(ttAtKey()); localStorage.removeItem(ttRelayKey()); } catch (e) {}
+    try { localStorage.removeItem(ttRefusedKey()); } catch (e) {}
+    const top = switchAccountTopUrl();
+    if (top) {
+      // A timestamp, not 'done': back within AUTO_BACK_MS the first silent sign-in skips its gap
+      // (autoSignInBack), and any mark still spends this tab's one automatic ask, so no loop.
+      try { sessionStorage.setItem(ttAutoKey(), String(Date.now())); } catch (e) {}
+      try { window.top.location.href = top; return; } catch (e) {}
+    }
     try { sessionStorage.setItem(ttAutoKey(), 'done'); } catch (e) {}   // no automatic sign-in back into it
     let w = null;
     try { w = window.open(out, 'tt_signin:' + (ttHandle() || ''), 'width=520,height=680'); } catch (e) {}
@@ -1751,7 +1791,7 @@
     let sawOther = false, reads = 0;
     for (let page = 1; page <= PAGES; page++) {
       const listed = await bounded(1500, async (signal) => {
-        const r = await fetch('https://api.github.com/users/' + encodeURIComponent(owner) + '/gists?per_page=' + PER + '&page=' + page, {
+        const r = await fetch(ttGhApi() + '/users/' + encodeURIComponent(owner) + '/gists?per_page=' + PER + '&page=' + page, {
           cache: 'no-store', redirect: 'error', headers: { Accept: 'application/vnd.github+json' }, signal: signal,
         });
         const bad = classify(r.status, r.headers);
@@ -1778,7 +1818,7 @@
         if (reads >= MAX_READ) return { kind: 'prompt', why: 'truncated' };
         reads++;
         const got = await bounded(Math.min(1200, remain() || 1), async (signal) => {
-          const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(id), {
+          const r = await fetch(ttGhApi() + '/gists/' + encodeURIComponent(id), {
             cache: 'no-store', redirect: 'error', headers: { Accept: 'application/vnd.github+json' }, signal: signal,
           });
           const bad = classify(r.status, r.headers);
@@ -1865,7 +1905,7 @@
       finally { clearTimeout(timer); }
     };
     const once = (ms) => bounded(ms, async (signal) => {
-      const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(id), {
+      const r = await fetch(ttGhApi() + '/gists/' + encodeURIComponent(id), {
         cache: 'no-store',
         headers: { Accept: 'application/vnd.github+json' },
         signal: signal,
@@ -1904,8 +1944,8 @@
     if (ownerHint && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(ownerHint)) {
       if (opts && typeof opts.onRetry === 'function') { try { opts.onRetry('raw'); } catch (e) {} }
       const rawUrls = [
-        'https://gist.githubusercontent.com/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/data.json',
-        'https://gist.githubusercontent.com/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/',
+        ttGhRaw() + '/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/data.json',
+        ttGhRaw() + '/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/',
       ];
       for (let i = 0; i < rawUrls.length; i++) {
         const leg = await bounded(5000, async (signal) => {

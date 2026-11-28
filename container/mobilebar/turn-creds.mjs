@@ -1,3 +1,4 @@
+import { isTestTierBase } from './test-tier.mjs';
 import { createHash, createHmac } from 'node:crypto';
 import { OWNER_TAG_RE } from './client-owner.mjs';
 
@@ -114,7 +115,8 @@ export function createTurnLedger({ now = () => Date.now(), store = null, maxCall
   };
 }
 
-export function createCfTurn({ fetchImpl = (...a) => fetch(...a), now = () => Date.now(), maxSlots = MAX_SLOTS, log = (m) => console.error(m), ledger = createTurnLedger({ now }) } = {}) {
+export function createCfTurn({ base = '', fetchImpl = (...a) => fetch(...a), now = () => Date.now(), maxSlots = MAX_SLOTS, log = (m) => console.error(m), ledger = createTurnLedger({ now }) } = {}) {
+  const offline = isTestTierBase(base);
   const slots = new Map();
   let creds = null;
 
@@ -127,6 +129,7 @@ export function createCfTurn({ fetchImpl = (...a) => fetch(...a), now = () => Da
   }
 
   async function revokeDenied(denied, { kid, tok } = {}) {
+    if (offline) return { revoked: 0, failed: 0 };
     const gone = ledger.takeDenied(denied);
     if (!gone.length) return { revoked: 0, failed: 0 };
     const names = new Set(gone.map((r) => r.u));
@@ -160,7 +163,7 @@ export function createCfTurn({ fetchImpl = (...a) => fetch(...a), now = () => Da
   }
 
   async function get({ kid, tok, ttl: ttlEnv, caller, sub = '', iat = 0 }) {
-    if (!kid || !tok) return null;
+    if (offline || !kid || !tok) return null;
     creds = { kid, tok };
     const ttl = turnTtlSec(ttlEnv);
     const who = callerKey(caller);

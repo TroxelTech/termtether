@@ -369,6 +369,19 @@ test('consent.sh: the table', () => {
     ['tt_consent_pkgs', null, { TT_UPDATE: '1', TERMTETHER_YES: '1' }, 'YES', false],
     ['tt_consent_pkgs', 'y', { TT_AUTO_UPDATE: '1' }, 'NO', false],
     ['tt_consent_pkgs', 'y', { TT_AUTO_UPDATE: '1', TERMTETHER_YES: '1' }, 'NO', false],
+    ['tt_consent_pkgs', '', {}, 'NO', true],
+    ['tt_consent_pkgs_default_yes', null, {}, 'NO', false],
+    ['tt_consent_pkgs_default_yes', '', {}, 'YES', true],
+    ['tt_consent_pkgs_default_yes', 'y', {}, 'YES', true],
+    ['tt_consent_pkgs_default_yes', 'Yes', {}, 'YES', true],
+    ['tt_consent_pkgs_default_yes', 'n', {}, 'NO', true],
+    ['tt_consent_pkgs_default_yes', 'no', {}, 'NO', true],
+    ['tt_consent_pkgs_default_yes', 'later', {}, 'NO', true],
+    ['tt_consent_pkgs_default_yes', 'n', { TERMTETHER_YES: '1' }, 'YES', false],
+    ['tt_consent_pkgs_default_yes', '', { TT_UPDATE: '1' }, 'NO', false],
+    ['tt_consent_pkgs_default_yes', null, { TT_UPDATE: '1', TERMTETHER_YES: '1' }, 'YES', false],
+    ['tt_consent_pkgs_default_yes', '', { TT_AUTO_UPDATE: '1' }, 'NO', false],
+    ['tt_consent_pkgs_default_yes', '', { TT_AUTO_UPDATE: '1', TERMTETHER_YES: '1' }, 'NO', false],
     ['tt_consent_fetch', null, {}, 'NO', false],
     ['tt_consent_fetch', 'y', {}, 'YES', true],
     ['tt_consent_fetch', 'n', {}, 'NO', true],
@@ -386,6 +399,23 @@ test('consent.sh: the table', () => {
     assert.equal(o.said, said, `${what}\n${o.out}`);
     assert.equal(o.asked, asked, `${what}: asked?`);
   }
+});
+
+test('consent.sh: the default-yes prompt shows [Y/n]; every other prompt keeps [y/N]; a terminal at EOF is no', () => {
+  const shown = (fn, input) => {
+    const T = mkdtempSync(join(tmpdir(), 'tt-consent-'));
+    try {
+      writeFileSync(join(T, 'tty'), input);
+      const r = spawnSync('bash', ['-c', `tt_hint(){ :; }; . "${HERE}/consent.sh"; if ${fn} "Install them now?"; then echo YES; else echo NO; fi`], {
+        encoding: 'utf8', env: { PATH: process.env.PATH, TT_TTY: join(T, 'tty'), TT_TTY_OUT: join(T, 'out') },
+      });
+      return { said: r.stdout.trim(), prompt: readFileSync(join(T, 'out'), 'utf8') };
+    } finally { rmSync(T, { recursive: true, force: true }); }
+  };
+  assert.deepEqual(shown('tt_consent_pkgs_default_yes', '\n'), { said: 'YES', prompt: '\n    Install them now? [Y/n] ' });
+  assert.deepEqual(shown('tt_consent_pkgs', '\n'), { said: 'NO', prompt: '\n    Install them now? [y/N] ' });
+  assert.deepEqual(shown('tt_consent_fetch', '\n'), { said: 'NO', prompt: '\n    Install them now? [y/N] ' });
+  assert.equal(shown('tt_consent_pkgs_default_yes', '').said, 'NO');
 });
 
 test('the package prompt in setup.sh and node-runtime.sh is consent.sh\'s, not a copy', () => {

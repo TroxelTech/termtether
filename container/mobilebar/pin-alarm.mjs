@@ -28,7 +28,7 @@ export function parseAlarm(raw) {
   return { v: 1, active: act, pushes: j.pushes.filter((p) => p && typeof p.key === 'string' && Number.isFinite(p.at)), last: j.last && typeof j.last === 'object' ? j.last : null };
 }
 
-export function createPinAlarm({ dir, handle = '', cli = 'termtether', send = () => {}, log = () => {}, now = () => Date.now(), read = readFileSync, write = writeFileSync } = {}) {
+export function createPinAlarm({ dir, handle = '', cli = 'termtether', note = '', send = () => {}, log = () => {}, now = () => Date.now(), read = readFileSync, write = writeFileSync } = {}) {
   const file = join(dir || '.', ALARM_FILE);
   let st;
   try { st = parseAlarm(read(file, 'utf8')); } catch { st = blank(); }
@@ -52,7 +52,7 @@ export function createPinAlarm({ dir, handle = '', cli = 'termtether', send = ()
       urgent: true,
       tag: 'tt-pin-alarm',
       title: 'termtether: ' + (handle || 'your box') + ' is refusing the page infra serves',
-      body: 'The ' + (kind === 'fwd' ? 'forwarding ' : '') + 'page infra serves (' + what + ') is not in the signed pin set this box holds, so ' + (kind === 'fwd' ? 'forwards are' : 'new connections are') + ' refused. Run `' + cli + ' doctor` on the box.',
+      body: 'The ' + (kind === 'fwd' ? 'forwarding ' : '') + 'page infra serves (' + what + ') is not in the signed pin set this box holds, so ' + (kind === 'fwd' ? 'forwards are' : 'new connections are') + ' refused.' + (note ? ' ' + String(note) + '.' : '') + ' Run `' + cli + ' doctor` on the box.',
     });
     st.pushes.push({ key, at: t });
     st.last = { kind, first: a.first, pushedAt: t, files: r, resolvedAt: 0 };

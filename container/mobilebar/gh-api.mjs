@@ -1,7 +1,13 @@
 
+import { envBase, isTestTierBase, TEST_GITHUB } from './test-tier.mjs';
+
 export const GITHUB_WEB = 'https://github.com';
 export const GITHUB_API = 'https://api.github.com';
 export const GITHUB_GIST_RAW = 'https://gist.githubusercontent.com';
+
+export function githubEndpoints(base) {
+  return isTestTierBase(base) ? { ...TEST_GITHUB } : { web: GITHUB_WEB, api: GITHUB_API, raw: GITHUB_GIST_RAW };
+}
 export const OWNER_CLIENT_ID = 'Ov23li8ZrTodpVoCBnHf';
 export const OWNER_SCOPE = 'read:user user:email';
 
@@ -43,7 +49,11 @@ function gistFailure(res) {
 const GIST_ID_RE = /^[0-9a-f]{1,64}$/i;
 const GIST_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
-export function createGhApi({ fetch: f = globalThis.fetch, web = GITHUB_WEB, api = GITHUB_API, raw = GITHUB_GIST_RAW, timeoutMs = 10_000 } = {}) {
+export function createGhApi({ fetch: f = globalThis.fetch, base = envBase(), web, api, raw, timeoutMs = 10_000 } = {}) {
+  const ep = githubEndpoints(base);
+  if (web == null) web = ep.web;
+  if (api == null) api = ep.api;
+  if (raw == null) raw = ep.raw;
   const budgetMs = timeoutMs;
   const signalFor = (ms) => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined);
   const signal = () => signalFor(budgetMs);

@@ -117,9 +117,7 @@ setup_missing() {
 }
 
 say_installing() {
-  tt_say ""
-  tt_say "  installing — this can take a few minutes, nothing to do but wait…"
-  tt_hint "package output goes to the log; a progress line appears here every ${TT_PKG_HEARTBEAT:-10}s."
+  tt_pkg_installing
   tt_ttyd_pkg_pending "${TTYD_PKG_BEFORE:-yes}"
 }
 

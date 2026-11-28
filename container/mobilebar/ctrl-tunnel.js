@@ -7,6 +7,12 @@
   const ttBoxKey = (...a) => _K().boxKey(...a);
   const ttOwnerKey = (...a) => _K().ownerKey(...a);
   const rememberOwner = (...a) => _K().rememberOwner(...a);
+  const _ghTest = () => {
+    const sig = String(window.__TT_SIGNAL_HOST || '').trim().toLowerCase();
+    return sig ? sig.replace(/^signal\./, '') === 'termtether.test' : window.__TT_TEST_TIER === 1;
+  };
+  const _ghApi = () => (_ghTest() ? 'https://api.github.termtether.test' : 'https://api.github.com');
+  const _ghRaw = () => (_ghTest() ? 'https://gist.github.termtether.test' : 'https://gist.githubusercontent.com');
 
   const _relayNote = (state, text) => { try { const R = window.__ttRelayRemint; if (R) R.note(state, text); } catch (e) {} };
 
@@ -1460,7 +1466,7 @@
             finally { clearTimeout(timer); }
           };
           const once = (ms) => bounded(ms, async (signal) => {
-            const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(id), {
+            const r = await fetch(_ghApi() + '/gists/' + encodeURIComponent(id), {
               cache: 'no-store',
               headers: { Accept: 'application/vnd.github+json' },
               signal: signal,
@@ -1487,8 +1493,8 @@
           if (remain() < 200) return got;
           if (ownerHint && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(ownerHint)) {
             const rawUrls = [
-              'https://gist.githubusercontent.com/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/data.json',
-              'https://gist.githubusercontent.com/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/',
+              _ghRaw() + '/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/data.json',
+              _ghRaw() + '/' + encodeURIComponent(ownerHint) + '/' + encodeURIComponent(id) + '/raw/',
             ];
             for (let i = 0; i < rawUrls.length; i++) {
               const leg = await bounded(5000, async (signal) => {
@@ -1673,7 +1679,7 @@
           let sawOther = false, reads = 0;
           for (let page = 1; page <= PAGES; page++) {
             const listed = await bounded(1500, async (signal) => {
-              const r = await fetch('https://api.github.com/users/' + encodeURIComponent(owner) + '/gists?per_page=' + PER + '&page=' + page, {
+              const r = await fetch(_ghApi() + '/users/' + encodeURIComponent(owner) + '/gists?per_page=' + PER + '&page=' + page, {
                 cache: 'no-store', redirect: 'error', headers: { Accept: 'application/vnd.github+json' }, signal: signal,
               });
               const bad = classify(r.status, r.headers);
@@ -1699,7 +1705,7 @@
               if (reads >= MAX_READ) return { kind: 'prompt', why: 'truncated' };
               reads++;
               const got = await bounded(Math.min(1200, remain() || 1), async (signal) => {
-                const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(id), {
+                const r = await fetch(_ghApi() + '/gists/' + encodeURIComponent(id), {
                   cache: 'no-store', redirect: 'error', headers: { Accept: 'application/vnd.github+json' }, signal: signal,
                 });
                 const bad = classify(r.status, r.headers);

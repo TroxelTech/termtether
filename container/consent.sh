@@ -4,6 +4,11 @@ tt_consent_tty() { (: < "${TT_TTY:-/dev/tty}") 2>/dev/null; }
 
 tt_consent_ask() {
   local reply
+  if [ "${2:-}" = yes ]; then
+    printf '\n    %s [Y/n] ' "$1" >> "${TT_TTY_OUT:-${TT_TTY:-/dev/tty}}"
+    read -r reply < "${TT_TTY:-/dev/tty}" || return 1
+    case "$reply" in ''|y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+  fi
   printf '\n    %s [y/N] ' "$1" >> "${TT_TTY_OUT:-${TT_TTY:-/dev/tty}}"
   read -r reply < "${TT_TTY:-/dev/tty}" || reply=""
   case "$reply" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
@@ -42,10 +47,11 @@ tt_consent() {
   if ! tt_consent_tty; then
     tt_hint "no interactive terminal to ask on, so nothing is ${2:-install}ed. TERMTETHER_YES=1 allows it for one run."; return 1
   fi
-  tt_consent_ask "$1"
+  tt_consent_ask "$1" "${3:-}"
 }
 
 tt_consent_pkgs() { tt_consent "$1" install; }
+tt_consent_pkgs_default_yes() { tt_consent "$1" install yes; }
 tt_consent_fetch() { tt_consent "$1" fetch; }
 
 tt_prereq_missing() {

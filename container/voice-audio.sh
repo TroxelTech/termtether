@@ -75,13 +75,14 @@ tt_voice_audio_setup() {
     tt_hint "An administrator can add them:   sudo apt-get install -y ${pkgs}"
     return 0
   fi
-  tt_step "voice (the phone's 🎙 button) needs these audio packages (installed with apt-get, using sudo):"
+  tt_step "voice (audio pass through to the agent) needs these audio packages (installed with apt-get, using sudo):"
   tt_say "      $pkgs"
   [ "$pw" = 0 ] || tt_hint "PipeWire's PulseAudio server is already here, so the pulseaudio daemon is not added."
-  if ! tt_consent_pkgs "Install them now?"; then
+  if ! tt_consent_pkgs_default_yes "Install them now?"; then
     tt_hint "voice stays off until they are installed. Optional: the terminal does not need them."
     return 0
   fi
+  tt_pkg_installing
   tt_pkg_sudo_prime || { tt_hint "voice stays off until they are installed:   sudo apt-get install -y ${pkgs}"; return 0; }
   tt_pkg_apt_argv
   tt_pkg_wait_lock

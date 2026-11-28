@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { ttydUpstream, RTC_ON, RELAY_BASE } from './config.mjs';
 import { boxConnectSrc } from './connect-src.mjs';
+import { isTestTierBase } from './test-tier.mjs';
 import { httpRequestOptions } from './ttyd-upstream.mjs';
 import { attestFromParts, sha256Hex } from './bundle-cache.mjs';
 import { servedToolbarBody } from './toolbar-prebuilt.mjs';
@@ -45,6 +46,7 @@ export const INJECT = [
   '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
   '<link rel="preload" href="/__termtether/fonts/JetBrainsMonoNerdFont-Regular.woff2" as="font" type="font/woff2" crossorigin>',
   (RTC_ON ? '<script>window.__TT_RTC=1</script>' : ''),
+  (isTestTierBase(RELAY_BASE) ? '<script>window.__TT_TEST_TIER=1</script>' : ''),
   `<script>${HANDLE_KEYS_SRC}</script>`,
   `<script>${CONN_CARD_SRC}</script>`,
   `<script src="/__termtether/toolbar.js?v=${VERSION}"></script>`,

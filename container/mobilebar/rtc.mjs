@@ -9,7 +9,8 @@ import { createTermTable, cidConflictFrame } from './term-cid.mjs';
 import { ownerTag } from './client-owner.mjs';
 import { RELAYED_NO_CALLER } from './owner-guard.mjs';
 import { authRefusedFrame } from './owner-hint.mjs';
-import { SHARED_TERM_DIR, TMUX_SOCKET, ttydUpstream, CONFIG_DIR } from './config.mjs';
+import { SHARED_TERM_DIR, TMUX_SOCKET, ttydUpstream, CONFIG_DIR, RELAY_BASE } from './config.mjs';
+import { isTestTierBase, stunUrls, testTierTurn } from './test-tier.mjs';
 import { issueGrant, withGrantArg } from './ttyd-grant.mjs';
 import { usage, isTtydInput } from './dev-usage.mjs';
 import { wsDial, upstreamDownReason } from './ttyd-upstream.mjs';
@@ -53,10 +54,11 @@ const RTC_BIND = (() => {
 })();
 if (RTC_BIND) console.log('[termtether/rtc] binding ICE to', RTC_BIND, '(escape hatch; disables non-bound direct paths)');
 
-const STUN = (process.env.STUN_URL || 'stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478')
-  .split(',').map((s) => s.trim()).filter(Boolean);
+const TEST_TIER = isTestTierBase(RELAY_BASE);
+const STUN = stunUrls(RELAY_BASE, process.env, ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']);
 
 function turnCred(caller) {
+  if (TEST_TIER) return testTierTurn(RELAY_BASE, process.env);
   return coturnCred({ secret: process.env.TT_TURN_SECRET, urls: process.env.TT_TURN_URL, ttl: process.env.TT_TURN_TTL, caller });
 }
 
@@ -88,6 +90,7 @@ function cfTurnNo443() {
 
 const TURN_LEDGER_FILE = join(CONFIG_DIR, 'turn-ledger.json');
 const cfTurn = createCfTurn({
+  base: RELAY_BASE,
   ledger: createTurnLedger({
     store: {
       load: () => { try { return JSON.parse(readFileSync(TURN_LEDGER_FILE, 'utf8')); } catch { return null; } },
@@ -97,7 +100,7 @@ const cfTurn = createCfTurn({
 });
 async function cloudflareIce(caller, who = {}) {
   const kid = process.env.TT_CF_TURN_KEY_ID, tok = process.env.TT_CF_TURN_TOKEN;
-  if (!kid || !tok) return null;
+  if (TEST_TIER || !kid || !tok) return null;
   const got = await cfTurn.get({ kid, tok, ttl: process.env.TT_CF_TURN_TTL, caller, sub: who.sub || '', iat: who.iat || 0 });
   if (!got) return null;
   if (got.stale) console.error('[termtether/rtc] cloudflare TURN: serving a STALE cached credential (past its reuse window by ' + Math.round(got.staleFor / 1000) + 's)');
@@ -106,7 +109,7 @@ async function cloudflareIce(caller, who = {}) {
 
 export async function clientIceConfig(caller, who = {}) {
   const iceServers = [{ urls: STUN }];
-  const cfConfigured = !!(process.env.TT_CF_TURN_KEY_ID && process.env.TT_CF_TURN_TOKEN);
+  const cfConfigured = !TEST_TIER && !!(process.env.TT_CF_TURN_KEY_ID && process.env.TT_CF_TURN_TOKEN);
   const got = await cloudflareIce(caller, who), cf = got && got.server; if (cf) iceServers.push(cf);
   const t = turnCred(caller); if (t) iceServers.push({ urls: t.urls, username: t.username, credential: t.credential });
   const registered = ['cloudflare', 'coturn'], configured = [], minted = [], failed = [];

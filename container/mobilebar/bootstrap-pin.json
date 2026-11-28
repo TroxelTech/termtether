@@ -6,14 +6,14 @@
         {
           "path": "/",
           "sha256": [
-            "e7ec9f797b04fb5b894ce769c2f9083d025a536c9ad98fb4b4004d3684bb76f5",
+            "7721545198dd770dea8417b5e68073c5814e2217067a9fa2af90a3dcc10540ae",
             "ce87ae66f0ced532c54824fc42644a1f7a9ee8c54b62bd20a343b0d475858cb5"
           ]
         },
         {
           "path": "/assets/bootstrap.js",
           "sha256": [
-            "018419652d3c5ad1ad4ca6ab812135c504f2337db8d0318ae1b1ecf548bb3f3b",
+            "fdc18f13d00588af1a71f5b1b250451b1a71f843f66dcabf1d5ddadd07930654",
             "ee4e3decffd5c18c88a248030ca46eb052824c753cdb7a77c3783d1a9a3dd51e"
           ]
         },

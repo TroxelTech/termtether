@@ -46,6 +46,7 @@ function readEnvEarly(file, key) {
 }
 const _cfgGuess = process.env.TT_CONFIG_DIR || join(homedir(), '.config', 'termtether');
 const BASE = process.env.RELAY_BASE_DOMAIN || readEnvEarly(process.env.TT_RELAY_ENV || join(_cfgGuess, 'relay.env'), 'RELAY_BASE_DOMAIN') || 'termtether.io';
+if (!process.env.RELAY_BASE_DOMAIN && String(BASE).trim().toLowerCase() === 'termtether.test') process.env.RELAY_BASE_DOMAIN = BASE;
 const PRODUCT = productFromBase(BASE);
 const PATHS = productPaths(PRODUCT);
 const CONFIG_DIR = process.env.TT_CONFIG_DIR || PATHS.configDir;
@@ -944,12 +945,13 @@ const bindPromptText = (kind) => [
 ].join('\n');
 
 const TEST_IDP_HOST_RE = /^id-test\./i;
-const TEST_APEXES = ['termtether.dev'];
+const TEST_TIER_BASE = 'termtether.test';
+const TEST_APEXES = [TEST_TIER_BASE];
 
 const isTestIdpIssuer = (iss) => {
   let host = '';
-  try { host = new URL(String(iss || '')).hostname.toLowerCase(); } catch { return false; }
-  return TEST_IDP_HOST_RE.test(host);
+  try { host = new URL(String(iss || '')).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
+  return TEST_IDP_HOST_RE.test(host) || host === TEST_TIER_BASE || host.endsWith('.' + TEST_TIER_BASE);
 };
 
 const mayPinIssuer = (iss, relayBase) => !isTestIdpIssuer(iss) || TEST_APEXES.includes(String(relayBase || '').trim().toLowerCase());
@@ -1005,8 +1007,10 @@ async function ensureConfig(autoLogin = true, opts = {}) {
   if (az.oidc && az.oidc.issuer && az.oidc.aud) {
     const pins = []; const pin = (k, v) => pins.push([k, v]); let mismatch = false; let refusedSaaSOidc = false;
     const curIss = readEnv('TT_OIDC_ISSUER'), curAud = readEnv('TT_OIDC_AUD');
-    if (!mayPinIssuer(az.oidc.issuer, BASE)) {
-      console.warn(`  ⚠ /__authz offered a TEST IdP issuer (${showInfra(az.oidc.issuer)}) to a box on ${BASE} — REFUSING to pin it.`);
+    const fileBase = readEnv('RELAY_BASE_DOMAIN') || BASE;
+    if (!mayPinIssuer(az.oidc.issuer, BASE) || !mayPinIssuer(az.oidc.issuer, fileBase)) {
+      const shownBase = mayPinIssuer(az.oidc.issuer, BASE) ? fileBase : BASE;
+      console.warn(`  ⚠ /__authz offered a TEST IdP issuer (${showInfra(az.oidc.issuer)}) to a box on ${shownBase} — REFUSING to pin it.`);
       console.warn(`    The test IdP mints identities with no human in the loop; it is only valid for a throwaway box on a test apex.`);
       console.warn(`    This box keeps ${curIss ? `its pinned issuer (${showInfra(curIss)})` : 'no issuer'} and is unchanged. If you meant to point`);
       console.warn(`    at the test control plane, you are running against the wrong one — check the URL.`);
@@ -1242,6 +1246,9 @@ async function pinReport() {
       out.lines.push(`  - bootstrap pin: not enforced for ${BASE} (TT_BOOTSTRAP_PIN=1 to enable)`);
     }
     return out;
+  }
+  if (typeof bootPin.pinOptOutIgnored === 'function' && bootPin.pinOptOutIgnored(BASE, proxyCfg('TT_BOOTSTRAP_PIN'))) {
+    out.lines.push(`  ! bootstrap pin: ${bootPin.pinOptOutIgnoredLine(BASE)}`);
   }
 
   let agentPin = null, agentVer = '';
