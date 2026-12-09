@@ -6,10 +6,10 @@
   "description": "TermTether mobile toolbar proxy + web push",
   "license": "Apache-2.0",
   "dependencies": {
-    "web-push": "^3.6.7"
+    "web-push": "^4.0.0"
   },
   "optionalDependencies": {
-    "node-datachannel": "^0.32.3",
-    "ws": "^8.21.1"
+    "node-datachannel": "^0.33.7",
+    "ws": "^8.23.1"
   }
 }
