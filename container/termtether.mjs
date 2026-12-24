@@ -1,20 +1,24 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, copyFileSync, unlinkSync, renameSync, statSync, lstatSync, readdirSync, readlinkSync, accessSync, constants as fsConstants } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, copyFileSync, unlinkSync, renameSync, statSync, lstatSync, readdirSync, accessSync, constants as fsConstants } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createInterface as createDoctorRl } from 'node:readline';
-import { X509Certificate, createPublicKey, randomBytes, createHash } from 'node:crypto';
+import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { format } from 'node:util';
 import { productFromBase, productPaths } from './product.mjs';
 import { boxMcpMain, registerHelpLine, updateHintLine } from './box-mcp.mjs';
 import { fleetMain } from './box-mcp-fleet-cli.mjs';
 import { INSTALL_EXIT, updateDoneLine } from './box-mcp-install.mjs';
-import { cliFilesFrom, shippedSrcRoots, linuxChannelNote } from './channel.mjs';
-import { driftReport, legacyClientCids, helperChecks, helperInstallerName, helperRefreshPlan, notifyHooksRefreshPlan, NOTIFY_HOOKS_INSTALLER, resolveContainer, stampFreeSha } from './helper-drift.mjs';
-import { doctorFixes, offerDoctorFixes, termDaemonState, termDaemonReport, plistUser, termPlistPort, unitEnv, proxyPointer, socketToStat, lingerReport, listenPorts, distroTtydState, distroTtydReport, parseTtydPkgMarker, ttydOwnerConfig, TTYD_PKG_MARKER, ttydVersionReport, ttydBinFromUnit, ttydBinFromPlist, prereqReport, TERM_NOTICE_FILE, parseTermNotice, termNoticeReport, helperGateReport, exposedNotice } from './term-daemon.mjs';
+import { HOOK_HARNESSES, agentHooksCheck, agentHooksLine } from './box-mcp-register.mjs';
+import { parseEnvFile } from './envfile.mjs';
+import { writeFileAtomic } from './atomic-write.mjs';
+import { cliFilesFrom, shippedSrcRoots, linuxChannelNote, vendoredDepsContainer } from './channel.mjs';
+import { fetchChannelSrc as fetchChannelSource, extractChannelSrc as extractChannelSource } from './channel-src.mjs';
+import { agentOptionCheck, driftReport, legacyClientCids, helperChecks, helperInstallerName, helperRefreshPlan, notifyHooksRefreshPlan, NOTIFY_HOOKS_INSTALLER, resolveContainer, stampFreeSha } from './helper-drift.mjs';
+import { parseTermShow, runningTtydReport, doctorFixes, offerDoctorFixes, termDaemonState, termDaemonReport, plistUser, termPlistPort, unitEnv, proxyPointer, socketToStat, lingerReport, listenPorts, distroTtydState, distroTtydReport, ttydVersionReport, ttydBinFromUnit, ttydBinFromPlist, prereqReport, TERM_NOTICE_FILE, parseTermNotice, termNoticeReport, helperGateReport, exposedNotice } from './term-daemon.mjs';
 import { reconcilePlan, reconcileReport } from './relay-reconcile.mjs';
 import { readTermUnits, termTcpUnits, termTcpUnitsReport } from './term-tcp-units.mjs';
 import { plistDriftState, plistDriftReport, plistEnvDict, repairPlan, serviceTtCli, orderedUnitTexts, ttCliUnitReport } from './plist-drift.mjs';
@@ -22,7 +26,7 @@ import { configDeliveryReport, envKeys, siteEnvState, sessionPinState, deliversE
   overrideResolution, overrideResolutionReport } from './config-delivery.mjs';
 import { attachDerivation, topologyState, topologyReport } from './tmux-topology.mjs';
 import { parseOutcome, restoreOutcomeReport, isPhantomTmuxArgv, OUTCOME_FILE, staleSpinnerPids, staleSpinnerLines } from './restore-outcome.mjs';
-import { run, runBash, tryRun, output, outputStatus, bashArgv, runUpdateStep, UPDATE_RESULT_ENV } from './hostexec.mjs';
+import { run, runBash, tryRun, output, outputStatus, bashArgv, runUpdateStep, takeUpdateLock, dropUpdateLock, UPDATE_RESULT_ENV } from './hostexec.mjs';
 import { withPrivateTmpDir, stageFile } from './private-tmp.mjs';
 import { syncConfigWhenCurrent } from './update-current-sync.mjs';
 import { scrubUnattendedEnv, scrubbedLine, isUnattended } from './unattended-env.mjs';
@@ -42,11 +46,12 @@ for (let i = 0; i < _argv.length; i++) {
 }
 
 function readEnvEarly(file, key) {
-  try { const m = readFileSync(file, 'utf8').match(new RegExp(`^${key}=(.*)$`, 'm')); return m && m[1].trim(); } catch { return null; }
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch { return null; }
+  return parseEnvFile(text)[key] ?? null;
 }
 const _cfgGuess = process.env.TT_CONFIG_DIR || join(homedir(), '.config', 'termtether');
 const BASE = process.env.RELAY_BASE_DOMAIN || readEnvEarly(process.env.TT_RELAY_ENV || join(_cfgGuess, 'relay.env'), 'RELAY_BASE_DOMAIN') || 'termtether.io';
-if (!process.env.RELAY_BASE_DOMAIN && String(BASE).trim().toLowerCase() === 'termtether.test') process.env.RELAY_BASE_DOMAIN = BASE;
 const PRODUCT = productFromBase(BASE);
 const PATHS = productPaths(PRODUCT);
 const CONFIG_DIR = process.env.TT_CONFIG_DIR || PATHS.configDir;
@@ -65,87 +70,141 @@ if (!IS_MAC) {
   if (_rt) process.env.XDG_RUNTIME_DIR = _rt;
 }
 
-function readEnv(key) {
-  try { const m = readFileSync(RELAY_ENV, 'utf8').match(new RegExp(`^${key}=(.*)$`, 'm')); return m && m[1].trim(); } catch { return null; }
+function readEnv(key) { return readEnvEarly(RELAY_ENV, key); }
+function readRelayNow() {
+  let text = '';
+  try { text = readFileSync(RELAY_ENV, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const env = parseEnvFile(text);
+  return { owner: env.TT_OWNER || '', cred: env.TT_CONNECTOR_CRED || '', allowed: env.TT_ALLOWED_SUBS || '', handle: env.TT_HANDLE || '' };
 }
-async function loadRelayEnv() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'relayenv.mjs')).href, new URL('./mobilebar/relayenv.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
+const normBase = (b) => String(b || '').trim().toLowerCase().replace(/\.$/, '');
+function credAuth() {
+  const rec = normBase(readEnv('RELAY_BASE_DOMAIN'));
+  return (rec ? rec === normBase(BASE) : normBase(BASE) === 'termtether.io') ? AUTH : null;
+}
+function credBaseRefusal() {
+  const rec = normBase(readEnv('RELAY_BASE_DOMAIN')) || 'termtether.io';
+  return `RELAY_BASE_DOMAIN (${showInfra(BASE)}) is not the service this box is registered with (${showInfra(rec)}): its credential is not sent there`;
+}
+class MobilebarLoadError extends Error {
+  constructor(name, url, why) {
+    super(`mobilebar/${name} is installed but broken (${fileURLToPath(url)}): ${why}`);
+    this.name = 'MobilebarLoadError';
+  }
+}
+async function loadMobilebar(name, { need = [], installedOnly = false } = {}) {
+  const urls = [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', name)).href];
+  if (!installedOnly) urls.push(new URL(`./mobilebar/${name}`, import.meta.url).href);
+  for (const u of urls) {
+    let m;
+    try { m = await import(u); } catch (e) {
+      if (e && e.code === 'ERR_MODULE_NOT_FOUND' && e.url === u) continue;
+      throw new MobilebarLoadError(name, u, String((e && e.stack) || e).split('\n')[0]);
+    }
+    const lacking = need.filter((k) => typeof m[k] !== 'function');
+    if (lacking.length) throw new MobilebarLoadError(name, u, `it has no ${lacking.join(', ')}; it is older than this CLI — run \`${CLI_NAME} update\``);
+    return m;
   }
   return null;
 }
-const relayenv = await loadRelayEnv();
-async function loadRelman() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'relman.mjs')).href, new URL('./mobilebar/relman.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
+function startBlocked(e, what, more = '') {
+  console.error(`${CLI_NAME}: ${e.message}`);
+  console.error(`  ${what} stopped before asking infra for a code: no code was issued, and this box's credential and owner were not changed.${more}`);
+  process.exit(1);
 }
-const relman = await loadRelman();
+process.on('uncaughtException', (e) => {
+  console.error(e instanceof MobilebarLoadError ? `${CLI_NAME}: ${e.message}` : e);
+  process.exit(1);
+});
+async function loadAtStart(name, opts) {
+  try { return await loadMobilebar(name, opts); } catch (e) {
+    if (!(e instanceof MobilebarLoadError)) throw e;
+    console.error(`${CLI_NAME}: ${e.message}`);
+    return null;
+  }
+}
+const relayenv = await loadAtStart('relayenv.mjs');
+const relman = await loadAtStart('relman.mjs');
 
-async function loadSiteEnvModule() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'siteenv.mjs')).href, new URL('./mobilebar/siteenv.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
-const siteenv = await loadSiteEnvModule();
-async function loadOwnerCli() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'gh-owner-cli.mjs')).href, new URL('./mobilebar/gh-owner-cli.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
+const siteenv = await loadAtStart('siteenv.mjs');
+function loadOwnerCli() { return loadMobilebar('gh-owner-cli.mjs'); }
 const OWNER_FILE = join(CONFIG_DIR, 'github-owner.json');
-async function loadOwnerTofu() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'owner-tofu.mjs')).href, new URL('./mobilebar/owner-tofu.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
+async function loadNdcDoctor() {
+  let m = null;
+  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'ndc-doctor.mjs')).href, new URL('./mobilebar/ndc-doctor.mjs', import.meta.url).href]) {
+    try { m = await import(u); break; } catch { /* empty */ }
   }
-  return null;
+  return m;
 }
-async function loadBoxIdentity() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'identity.mjs')).href, new URL('./mobilebar/identity.mjs', import.meta.url).href]) {
-    try { const m = await import(u); if (typeof m.boxIdentity === 'function') return m; } catch { /* empty */ }
-  }
-  return null;
+async function webrtcCheck() {
+  const m = await loadNdcDoctor();
+  if (!m) return { degraded: false, lines: [`  ? WebRTC: cannot load mobilebar/ndc-doctor.mjs — run \`${CLI_NAME} update\``] };
+  return m.ndcDoctorReport(ndcState(m));
 }
-async function loadEnrollProof() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'enroll-proof.mjs')).href, new URL('./mobilebar/enroll-proof.mjs', import.meta.url).href]) {
-    try { const m = await import(u); if (typeof m.enrollProof === 'function' && typeof m.retirePrevious === 'function') return m; } catch { /* empty */ }
-  }
-  return null;
+function ndcState(m) {
+  let glibc = '';
+  try { glibc = process.report.getReport().header.glibcVersionRuntime || ''; } catch { /* empty */ }
+  const pkg = join(INSTALL_ROOT, 'mobilebar', 'node_modules', 'node-datachannel');
+  let version = '';
+  try { version = String(JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).version || ''); } catch { /* empty */ }
+  const binPresent = existsSync(join(pkg, 'build', 'Release', 'node_datachannel.node'));
+  return {
+    suffix: m.ndcPlatform({ platform: process.platform, arch: process.arch, glibc }),
+    version,
+    binPresent,
+    loadError: version && binPresent && m.ndcLoadError ? m.ndcLoadError(join(INSTALL_ROOT, 'mobilebar')) : '',
+    treePresent: existsSync(join(INSTALL_ROOT, 'mobilebar', 'node_modules')),
+    cliName: CLI_NAME,
+  };
 }
-async function loadEnrollClaim() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'enroll-claim.mjs')).href, new URL('./mobilebar/enroll-claim.mjs', import.meta.url).href]) {
-    try { const m = await import(u); if (typeof m.decideClaim === 'function') return m; } catch { /* empty */ }
-  }
-  return null;
+function loadOwnerTofu() { return loadMobilebar('owner-tofu.mjs'); }
+function loadBoxIdentity() { return loadMobilebar('identity.mjs', { need: ['boxIdentity'] }); }
+function loadEnrollProof() { return loadMobilebar('enroll-proof.mjs', { need: ['enrollProof', 'retirePrevious'] }); }
+function loadEnrollClaim() { return loadMobilebar('enroll-claim.mjs', { need: ['decideClaim'] }); }
+function loadEnrollSession() { return loadMobilebar('enroll-session.mjs', { need: ['redeemOrResume', 'sessionStartSig'] }); }
+function loadEnrollCommit() { return loadMobilebar('enroll-commit.mjs', { need: ['commitEnrollment', 'recoverLink', 'enrollmentState', 'leftBlocks'] }); }
+async function needEnrollCommit(what) {
+  let m = null;
+  try { m = await loadEnrollCommit(); } catch (e) { if (!(e instanceof MobilebarLoadError)) throw e; startBlocked(e, what); }
+  if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/enroll-commit.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); process.exit(1); }
+  try { if (m.recoverLink(OWNER_FILE, () => readRelayNow().cred)) console.log('  ! an earlier owner change did not finish: the GitHub link it had moved is back in place.'); }
+  catch (e) { console.error(`${CLI_NAME} ${what}: an earlier owner change did not finish, and its GitHub link could not be put right in ${CONFIG_DIR}: ${e.configLock ? e.message : e.code || e.message}. Nothing else was changed.`); process.exit(1); }
+  let before = null;
+  try { before = m.enrollmentState(OWNER_FILE, readRelayNow); } catch { /* empty */ }
+  return { commitEnrollment: m.commitEnrollment, leftBlocks: m.leftBlocks, whoIsLetIn: m.whoIsLetIn, before };
 }
-async function loadEnrollSession() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'enroll-session.mjs')).href, new URL('./mobilebar/enroll-session.mjs', import.meta.url).href]) {
+function guestsNow(commit) {
+  try { return commit.whoIsLetIn ? commit.whoIsLetIn({ configDir: CONFIG_DIR, allowed: readEnv('TT_ALLOWED_SUBS') || '' }) : null; } catch { return null; }
+}
+async function commitEnrollment(m, { handle, cred, pin, changed, dropLink, pinned }) {
+  let left = null;
+  if (!changed) {
     try {
-      const m = await import(u);
-      if (typeof m.redeemOrResume === 'function' && typeof m.sessionStartSig === 'function') return m;
-    } catch { /* empty */ }
+      const from = moveFrom(handle, readRelayNow());
+      if (from) left = await m.leftBlocks({ auth: credAuth(), handle: from.handle, cred: from.cred });
+    } catch { left = { handle: '', blocks: null, why: 'relay.env could not be read' }; }
   }
-  return null;
+  const c = m.commitEnrollment({
+    guests: { changed, configDir: CONFIG_DIR, siteAllowed: siteCfg('TT_ALLOWED_SUBS'), owner: pin, cliName: CLI_NAME, left },
+    linkFile: OWNER_FILE, relayFile: RELAY_ENV, dropLink, before: m.before, readRelay: readRelayNow, cred, save: (allowed) => saveCred(handle, cred, pin, allowed),
+  });
+  if (!c.ok) { console.error(`  ${c.why}`); return false; }
+  const owner = pin || readEnv('TT_OWNER') || '';
+  console.log(`\n✓ enrolled "${handle}"${owner ? ` (owner: ${showInfra(owner)})` : ''} — credential saved to ${RELAY_ENV}`);
+  if (dropLink) console.log(`  ! unlinked GitHub ${pinned.login}: it belonged to the previous owner. Link yours with \`${CLI_NAME} owner link\`.`);
+  for (const l of c.lines) console.log(l);
+  return true;
 }
-async function loadSelfRevoke() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'enroll-self-revoke.mjs')).href, new URL('./mobilebar/enroll-self-revoke.mjs', import.meta.url).href]) {
-    try { const m = await import(u); if (typeof m.selfRevokeMinted === 'function') return m; } catch { /* empty */ }
-  }
-  return null;
-}
-async function loadUntrustedText() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'untrusted-text.mjs')).href, new URL('./mobilebar/untrusted-text.mjs', import.meta.url).href]) {
-    try { const m = await import(u); if (typeof m.showUntrusted === 'function') return m; } catch { /* empty */ }
-  }
-  return null;
-}
-const untrustedText = await loadUntrustedText();
+function loadSelfRevoke() { return loadMobilebar('enroll-self-revoke.mjs', { need: ['selfRevokeMinted'] }); }
+const untrustedText = await loadAtStart('untrusted-text.mjs', { need: ['showUntrusted'] });
 const showInfra = (v) => untrustedText ? untrustedText.showUntrusted(v) : `(not shown: mobilebar/untrusted-text.mjs did not load — run \`${CLI_NAME} update\`)`;
 async function ownerLinkPin() {
-  const t = await loadOwnerTofu();
+  let t;
+  try { t = await loadOwnerTofu(); } catch (e) {
+    if (!(e instanceof MobilebarLoadError)) throw e;
+    console.warn(`  ⚠ ${e.message}`);
+    return null;
+  }
   if (!t) return null;
   const rec = t.readOwnerRecord(OWNER_FILE, { log: { error() {} } });
   return t.pinnedIdentity('', rec).linked ? `github:${rec.github_id}` : '';
@@ -153,14 +212,14 @@ async function ownerLinkPin() {
 async function ownerCmd(sub, { fromLogin = false } = {}) {
   const m = await loadOwnerCli();
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/gh-owner-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
+  const ecm = await loadEnrollCommit();
+  try { if (ecm) ecm.recoverLink(OWNER_FILE, () => readRelayNow().cred); }
+  catch (e) { console.error(`${CLI_NAME} owner: an earlier owner change did not finish, and its GitHub link could not be put right in ${CONFIG_DIR}: ${e.configLock ? e.message : e.code || e.message}`); return 1; }
   const force = !fromLogin && (ARGS.includes('--force') || process.argv.includes('--force'));
-  return m.ownerCommand(sub, { file: OWNER_FILE, cliName: CLI_NAME, pinned: readEnv('TT_OWNER') || '', force, fromLogin });
+  return m.ownerCommand(sub, { file: OWNER_FILE, cliName: CLI_NAME, pinned: readEnv('TT_OWNER') || '', pinnedNow: () => readRelayNow().owner, force, fromLogin, base: BASE });
 }
 async function shareCmd(argv) {
-  let m = null;
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'share-cli.mjs')).href, new URL('./mobilebar/share-cli.mjs', import.meta.url).href]) {
-    try { m = await import(u); break; } catch { /* empty */ }
-  }
+  const m = await loadMobilebar('share-cli.mjs');
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/share-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
   const parsed = m.parseShareCommandArgs(argv);
   if (!parsed.ok || parsed.extra.length) {
@@ -171,58 +230,59 @@ async function shareCmd(argv) {
   return m.shareCommand(parsed.sub, parsed.target, { role: parsed.role || '', file: join(CONFIG_DIR, 'shares.json'), cliName: CLI_NAME, owners: m.ownersFor({ pinned: readEnv('TT_OWNER') || '', ownerFile: OWNER_FILE }), alsoAllowed: m.allowedSubsFrom(readEnv('TT_ALLOWED_SUBS') || ''), notify: parsed.notify });
 }
 async function identityCmd(verb = 'identity') {
-  let m = null;
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'identity-cli.mjs')).href, new URL('./mobilebar/identity-cli.mjs', import.meta.url).href]) {
-    try { m = await import(u); break; } catch { /* empty */ }
-  }
+  const m = await loadMobilebar('identity-cli.mjs');
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/identity-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
   return m.identityCommand(ARGS.slice(1), { file: process.env.TT_IDENTITY_FILE || join(CONFIG_DIR, 'box-identity.json'), base: BASE, handle: readEnv('TT_HANDLE') || '', cliName: CLI_NAME, verb });
 }
-async function loadCollabSetup() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'collab-setup.mjs')).href, new URL('./mobilebar/collab-setup.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
+function loadCollabSetup() { return loadMobilebar('collab-setup.mjs'); }
 async function collabCmd(argv) {
   const m = await loadCollabSetup();
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/collab-setup.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
-  return m.collabCommand(argv, { ownerFile: OWNER_FILE, cliName: CLI_NAME, tty: !!process.stdin.isTTY, file: join(CONFIG_DIR, 'collab-peers.json') });
+  return m.collabCommand(argv, { ownerFile: OWNER_FILE, cliName: CLI_NAME, tty: !!process.stdin.isTTY, file: join(CONFIG_DIR, 'collab-peers.json'), base: BASE });
 }
 async function localCmd(argv) {
-  let m = null;
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'local-cli.mjs')).href, new URL('./mobilebar/local-cli.mjs', import.meta.url).href]) {
-    try { m = await import(u); break; } catch { /* empty */ }
-  }
+  const m = await loadMobilebar('local-cli.mjs');
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/local-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
   return m.localCommand(argv, { configDir: CONFIG_DIR, cliName: CLI_NAME, restart: () => restartProxy('so local mode takes effect') });
 }
 async function quickstartCmd(argv) {
-  let m = null;
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'quickstart-cli.mjs')).href, new URL('./mobilebar/quickstart-cli.mjs', import.meta.url).href]) {
-    try { m = await import(u); break; } catch { /* empty */ }
-  }
+  const m = await loadMobilebar('quickstart-cli.mjs');
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/quickstart-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
   return m.quickstartCommand(argv, { configDir: CONFIG_DIR, cliName: CLI_NAME });
 }
 async function syncCmd(argv) {
-  let m = null;
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'sync-cli.mjs')).href, new URL('./mobilebar/sync-cli.mjs', import.meta.url).href]) {
-    try { m = await import(u); break; } catch { /* empty */ }
-  }
+  const m = await loadMobilebar('sync-cli.mjs');
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/sync-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
   return m.syncCommand(argv, { configDir: CONFIG_DIR, cliName: CLI_NAME, relayBase: BASE });
+}
+async function socialCmd(argv) {
+  const m = await loadMobilebar('social-cli.mjs');
+  if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/social-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
+  return m.socialCommand(argv, {
+    configDir: CONFIG_DIR,
+    cliName: CLI_NAME,
+    tty: !!process.stdin.isTTY,
+    env: process.env,
+    handle: readEnv('TT_HANDLE') || '',
+    cred: readEnv('TT_CONNECTOR_CRED') || '',
+  });
+}
+async function chatCmd(argv) {
+  const m = await loadMobilebar('chat-cli.mjs');
+  if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/chat-cli.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
+  return m.chatCommand(argv, { configDir: CONFIG_DIR, cliName: CLI_NAME });
 }
 async function verifyCmd(argv) {
   const m = await loadCollabSetup();
   if (!m) { console.error(`${CLI_NAME}: cannot load mobilebar/collab-setup.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); return 1; }
-  return m.verifyCommand(argv, { ownerFile: OWNER_FILE, cliName: CLI_NAME, tty: !!process.stdin.isTTY });
+  return m.verifyCommand(argv, { ownerFile: OWNER_FILE, cliName: CLI_NAME, tty: !!process.stdin.isTTY, base: BASE });
 }
 function writeRelayEnv(mutate) {
   if (!relayenv) throw new Error(`cannot load mobilebar/relayenv.mjs from ${INSTALL_ROOT} — refusing to write ${RELAY_ENV}`);
   mkdirSync(dirname(RELAY_ENV), { recursive: true });
-  const cur = existsSync(RELAY_ENV) ? readFileSync(RELAY_ENV, 'utf8') : '';
-  relayenv.write(RELAY_ENV, mutate(cur, (env, k, v) => relayenv.set(env, k, v), (env, k) => relayenv.unset(env, k)));
+  const next = (cur) => mutate(cur, (env, k, v) => relayenv.set(env, k, v), (env, k) => relayenv.unset(env, k));
+  if (typeof relayenv.update === 'function') relayenv.update(RELAY_ENV, next, { waitMs: 10_000 });
+  else relayenv.write(RELAY_ENV, next(existsSync(RELAY_ENV) ? readFileSync(RELAY_ENV, 'utf8') : ''));
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -249,6 +309,38 @@ async function postJson(path, payload) {
     try { return { http: r.status, body: JSON.parse(text) }; } catch { return { http: r.status, body: null }; }
   } catch { return { http: 0, body: null }; }
 }
+function approvedLine(ec, approver, handle) {
+  if (ec && typeof ec.approvedLine === 'function') return ec.approvedLine(approver, handle);
+  const who = String(approver == null ? '' : approver).replace(/^email:/i, '');
+  return `  Approved by ${showInfra(who)} — ${showInfra(handle)} is now owned by the GitHub account with email ${showInfra(who)}.`;
+}
+
+function moveFrom(to, now = { cred: readEnv('TT_CONNECTOR_CRED') || '', handle: readEnv('TT_HANDLE') || '' }) {
+  const { cred } = now, handle = String(now.handle).toLowerCase();
+  if (!cred || !handle || handle === String(to || '').toLowerCase()) return null;
+  return { handle: /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(handle) ? handle : '', cred };
+}
+
+async function releaseMovedFrom(move) {
+  const dash = `https://${BASE}/dashboard`;
+  if (!move.handle) return [`  ! the handle this box was registered as is not one TermTether can name; remove it on your dashboard: ${dash}`];
+  const auth = credAuth();
+  if (!auth) return [`  ! ${move.handle} was not released: ${credBaseRefusal()}. Remove ${move.handle} on your dashboard.`];
+  let status = 0;
+  try {
+    const r = await fetch(`${auth}/__device/release`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-TT-Cred': move.cred },
+      body: JSON.stringify({ handle: move.handle }), signal: AbortSignal.timeout(8000),
+    });
+    status = r.status;
+  } catch { status = 0; }
+  if (status === 200) return [`  ✓ released ${move.handle}: it no longer reaches this box.`];
+  if (status === 401) return [`  ${move.handle} was already released.`];
+  if (status === 404 || status === 405) return [`  ! TermTether cannot release ${move.handle} from the box yet. Remove ${move.handle} on your dashboard: ${dash}`];
+  return [`  ! could not confirm that ${move.handle} was released (${status ? `HTTP ${status}` : 'no answer'}); it may still be registered.`,
+    `    Remove ${move.handle} on your dashboard: ${dash}`];
+}
+
 async function enrollSupported() {
   try { return (await fetch(`${AUTH}/__enroll/start`, { method: 'GET' })).status === 405; } catch { return false; }
 }
@@ -289,6 +381,7 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
   if (!untrustedText) { console.error(`${CLI_NAME}: cannot load mobilebar/untrusted-text.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); process.exit(1); }
   const ec = await loadEnrollClaim();
   if (!ec) { console.error(`${CLI_NAME}: cannot load mobilebar/enroll-claim.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); process.exit(1); }
+  const commit = await needEnrollCommit('login');
   const envRefusal = tofu.relayEnvRefusal({ path: RELAY_ENV, read: () => readFileSync(RELAY_ENV, 'utf8'), parse: relayenv && relayenv.parse,
     set: relayenv && relayenv.set, access: (d) => accessSync(d, fsConstants.W_OK), cliName: CLI_NAME, handle });
   if (envRefusal.length) { for (const l of envRefusal) console.error(l); process.exit(1); }
@@ -304,7 +397,7 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
   } : null;
 
   const req = ec.ownerRequest({ flag: owner, env: process.env.TT_OWNER, current: readEnv('TT_OWNER') || '', linked: tofu.pinnedIdentity('', ownerRec).linked > 0, enrolled });
-  let claim = ec.decideClaim({ current: readEnv('TT_OWNER') || '', rec: ownerRec, owner: req, accept: acceptNewOwner, tty, enrolled, cliName: CLI_NAME, handle });
+  let claim = ec.decideClaim({ current: readEnv('TT_OWNER') || '', rec: ownerRec, owner: req, accept: acceptNewOwner, tty, enrolled, cliName: CLI_NAME, handle, guests: guestsNow(commit) });
   if (claim.action === 'ask') {
     let yes = false;
     try { yes = await ask(claim.question); } catch { yes = false; }
@@ -321,7 +414,11 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
       if (idm0) idm0.boxIdentity();
       const ep0 = await loadEnrollProof();
       if (ep0 && typeof ep0.enrollStartProof === 'function') startProof = ep0.enrollStartProof(handle, { file: process.env.TT_IDENTITY_FILE || join(CONFIG_DIR, 'box-identity.json') });
-    } catch { startProof = null; }
+    } catch (e) {
+      if (e instanceof MobilebarLoadError) startBlocked(e, 'login');
+      startProof = null;
+      console.error(`  (no box-key proof on this login: ${e && e.message})`);
+    }
     const begun = await postJson('/__enroll/start', ec.startBody({ handle, claim, label: hostname(), os: process.platform, agent: agentVersion(), proof: startProof }));
     const kind = ec.classifyStart(begun);
     if (kind.kind === 'refuse') { for (const l of kind.lines) console.error(l); process.exit(1); }
@@ -360,20 +457,15 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
       const incoming = tofu.incomingPin({ owner: p.owner, ownerEmail: p.owner_email });
       const mismatch = ec.legacyOwnerMismatch(legacyClaim, incoming);
       if (mismatch) { for (const l of mismatch) console.error(l); process.exit(1); }
-      const verdict = await tofu.decide({ current: readEnv('TT_OWNER') || '', rec: ownerRec, incoming, enrolled, accept: acceptNewOwner || !!legacyClaim, ask });
+      const verdict = await tofu.decide({ current: readEnv('TT_OWNER') || '', rec: ownerRec, incoming, enrolled, accept: acceptNewOwner || !!legacyClaim, ask, cliName: CLI_NAME, guests: guestsNow(commit) });
       if (verdict.action === 'refuse') {
-        for (const l of tofu.refusalLines({ pinned: verdict.pinned, incoming, handle, reason: verdict.reason, cliName: CLI_NAME })) console.error(l);
+        for (const l of tofu.refusalLines({ pinned: verdict.pinned, incoming, handle, reason: verdict.reason, cliName: CLI_NAME, warn: verdict.warn || [] })) console.error(l);
         process.exit(1);
-      }
-      if (verdict.dropLink) {
-        try { tofu.removeOwnerRecord(OWNER_FILE); }
-        catch (e) { console.error(`  could not remove the previous owner's GitHub link (${OWNER_FILE}): ${e.code || e.message}; nothing was changed`); process.exit(1); }
-        console.log(`  ! unlinked GitHub ${verdict.pinned.login}: it belonged to the previous owner. Link yours with \`${CLI_NAME} owner link\`.`);
       }
       const notes = [];
       if (verdict.action === 'change') notes.push(`  ! owner changed: ${tofu.describePinned(verdict.pinned)} -> ${showInfra(verdict.pin)} (confirmed on this box)`);
       if (verdict.action === 'adopt') notes.push(`  ! owner pinned: ${showInfra(verdict.pin)} (this enrolled box had none; confirmed on this box)`);
-      return finishLogin(p, verdict, notes);
+      return finishLogin(p, { ...verdict, changed: verdict.action === 'change' }, notes);
     }
     console.error(`\nlogin ${p.status ? showInfra(p.status) : 'failed'}${p.reason ? ': ' + showInfra(p.reason) : ''}`); process.exit(1);
   }
@@ -406,42 +498,34 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
       }
       if (step.kind === 'stop') { for (const l of step.lines) console.error(l); process.exit(1); }
       const p = r.body;
-      const refuseMinted = async () => {
-        let cred = typeof p.credential === 'string' ? p.credential : '';
-        p.credential = '';
-        const minted = !!cred;
-        const sr = minted ? await loadSelfRevoke() : null;
-        const retired = sr ? await sr.selfRevokeMinted(AUTH, { handle, cred }) : false;
-        cred = '';
-        if (retired) console.error(`  The credential this approval issued was retired, so a previous box for "${handle}" (if any) is current again.`);
-        else if (minted) console.error(`  ! Could not confirm the credential this approval issued was retired (nobody on this box holds it). Revoke the newest device for "${handle}" on the dashboard; until then a previous box for it stays superseded.`);
-        process.exit(1);
-      };
       const v = ec.approverVerdict(claim, p.approver, { handle });
       if (!v.ok) {
         for (const l of v.lines) console.error(l);
-        await refuseMinted();
+        await refuseMinted(p);
       }
-      if (claim.confirmAfter) {
-        let yes = false;
-        try { yes = await ask(ec.confirmQuestion(v.approver, handle)); } catch { yes = false; }
-        if (!yes) { for (const l of ec.notConfirmedLines(handle, CLI_NAME)) console.error(l); await refuseMinted(); }
-      }
-      if (claim.dropLink) {
-        try { tofu.removeOwnerRecord(OWNER_FILE); }
-        catch (e) { console.error(`  could not remove the previous owner's GitHub link (${OWNER_FILE}): ${e.code || e.message}; nothing was changed`); await refuseMinted(); }
-        console.log(`  ! unlinked GitHub ${claim.pinned.login}: it belonged to the previous owner. Link yours with \`${CLI_NAME} owner link\`.`);
-      }
+      if (claim.announceAfter) console.log(approvedLine(ec, v.approver, handle));
       const notes = claim.changed ? [`  ! owner changed: ${tofu.describePinned(claim.pinned)} -> ${showInfra(v.pin)} (confirmed on this box)`] : [];
-      return finishLogin(p, { pin: v.pin, backfill: claim.backfill }, notes);
+      return finishLogin(p, { pin: v.pin, backfill: claim.backfill, changed: claim.changed, dropLink: claim.dropLink, pinned: claim.pinned }, notes);
     }
+  }
+
+  async function refuseMinted(p) {
+    let cred = typeof p.credential === 'string' ? p.credential : '';
+    p.credential = '';
+    const minted = !!cred;
+    const sr = minted ? await loadSelfRevoke() : null;
+    const retired = sr ? await sr.selfRevokeMinted(AUTH, { handle, cred }) : false;
+    cred = '';
+    if (retired) console.error(`  The credential this approval issued was retired, so a previous box for "${handle}" (if any) is current again.`);
+    else if (minted) console.error(`  ! Could not confirm the credential this approval issued was retired (nobody on this box holds it). Revoke the newest device for "${handle}" on the dashboard; until then a previous box for it stays superseded.`);
+    process.exit(1);
   }
 
   async function finishLogin(p, verdict, notes) {
     const kinds = hasBoxKinds(p);
     const supLine = kinds ? null : supersededLine({ superseded: p.superseded, supersededRevokeAt: p.supersededRevokeAt, supersededLastRevokeAt: p.supersededLastRevokeAt, handle, appHost: `app.${BASE}` });
+    if (!await commitEnrollment(commit, { handle, cred: p.credential, pin: verdict.pin, changed: verdict.changed, dropLink: verdict.dropLink, pinned: verdict.pinned })) await refuseMinted(p);
     if (supLine) console.log(supLine);
-    saveCred(handle, p.credential, verdict.pin);
     if (kinds) {
       let retired = null;
       if (Number(p.supersededSameBox) > 0) {
@@ -471,15 +555,14 @@ async function login(handle, { acceptNewOwner = false, acceptNewOidc = false, ac
   }
 }
 
-function saveCred(handle, cred, pin) {
-  writeRelayEnv((env, set) => {
+function saveCred(handle, cred, pin, allowed = null) {
+  writeRelayEnv((env, set, unset) => {
     env = set(env, 'TT_HANDLE', handle);
     env = set(env, 'TT_CONNECTOR_CRED', cred);
     if (pin) env = set(env, 'TT_OWNER', pin);
+    if (allowed != null) env = allowed ? set(env, 'TT_ALLOWED_SUBS', allowed) : unset(env, 'TT_ALLOWED_SUBS');
     return env;
   });
-  const owner = pin || readEnv('TT_OWNER') || '';
-  console.log(`\n✓ enrolled "${handle}"${owner ? ` (owner: ${showInfra(owner)})` : ''} — credential saved to ${RELAY_ENV}`);
 }
 const restartCommands = (isMac, macLabel, unit) => (isMac
   ? [['sudo', 'launchctl', 'kickstart', '-k', `system/${macLabel}`]]
@@ -501,12 +584,8 @@ async function restartProxy(why = 'so the owner pin takes effect') {
   }
   if (!ran) return 'the restart command failed (its error is above)';
   if (IS_MAC) return null;
-  let state = 'unknown';
-  for (let i = 0; i < 8; i++) {
-    state = unitState();
-    if (state === 'active') return null;
-    await sleep(400);
-  }
+  const state = unitState();
+  if (state === 'active') return null;
   return `${PROXY_UNIT}.service is "${state}", not active — check: journalctl --user -u ${PROXY_UNIT}`;
 }
 const UPDATE_PHASE_ENV = 'TT_UPDATE_PHASE';
@@ -606,6 +685,39 @@ function installSourceSigningPub() {
   return false;
 }
 
+const depsEnv = () => ({ ...process.env, TT_UPDATE: '1', TT_INSTALL_ROOT: INSTALL_ROOT, NODE_BIN: process.execPath });
+
+function installVendoredDeps(containerDir, barDir) {
+  try {
+    runBash([
+      '. "$1"',
+      'command -v tt_vendor_install >/dev/null || { echo "  (this source predates vendored dependencies: keeping the installed node_modules)"; exit 0; }',
+      'tt_vendor_install "$2" "$3" || exit 1',
+      'tt_ndc_install "$3" "$4"',
+    ].join('\n'), [join(containerDir, 'product.sh'), join(containerDir, 'mobilebar'), barDir, process.execPath], { env: depsEnv() });
+    return true;
+  } catch (e) {
+    console.error(`  ✗ the proxy's dependencies were not installed (${e.message}): Web Push and WebRTC stay on the previous tree until \`${CLI_NAME} update\` succeeds`);
+    return false;
+  }
+}
+
+function refreshVendoredDeps() {
+  const barDir = join(INSTALL_ROOT, 'mobilebar');
+  const roots = shippedSrcRoots({
+    srcEnv: process.env.TERMTETHER_SRC || '',
+    installRoot: INSTALL_ROOT,
+    channel: readEnv('TT_CHANNEL') || '',
+    channelCache: join(homedir(), '.cache', PRODUCT, 'channel', 'src'),
+  });
+  const shipped = vendoredDepsContainer(roots, barDir, (p) => readFileSync(p));
+  if (!shipped) {
+    console.error(`  ✗ no vendored node_modules for ${join(barDir, 'package-lock.json')} in this release's source: Web Push and WebRTC may not work until \`${CLI_NAME} update\` succeeds`);
+    return false;
+  }
+  return installVendoredDeps(shipped, barDir);
+}
+
 async function finishUpdate() {
   console.log('==> checking config (owner pin)');
   try { await ensureConfig(); } catch (e) { console.log('  config check skipped:', e.message); }
@@ -620,6 +732,10 @@ async function finishUpdate() {
     refreshNotifyHooks();
   }
   installSourceSigningPub();
+  if (IS_MAC) {
+    console.log('==> proxy dependencies (vendored in this release; no npm)');
+    if (!refreshVendoredDeps()) process.exitCode = 1;
+  }
   console.log('==> restarting services');
   const quiet = { stdio: ['ignore', 'inherit', 'ignore'] };
   if (IS_MAC) tryRun('pkill', ['-f', join(INSTALL_ROOT, 'mobilebar', 'proxy.mjs')], quiet);
@@ -650,7 +766,7 @@ function updateInstallerEnv(env, resultFile) {
   return out;
 }
 
-async function syncWhenCurrent() {
+async function syncWhenCurrent({ fetched = false } = {}) {
   try {
     await syncConfigWhenCurrent({
       readRelay: () => (existsSync(RELAY_ENV) ? readFileSync(RELAY_ENV, 'utf8') : ''),
@@ -658,6 +774,19 @@ async function syncWhenCurrent() {
       restart: () => restartProxy(),
     });
   } catch (e) { console.log('  config check skipped:', e && e.message); }
+  const m = await loadNdcDoctor();
+  if (!m || !m.repairNdc) return true;
+  return m.repairNdc({
+    state: () => ndcState(m),
+    install: () => {
+      if (fetched) { try { extractChannelSource(channelCache(), runBash); } catch (e) { console.error(`  ⚠ could not extract the verified source (${e.message})`); } }
+      return refreshVendoredDeps();
+    },
+    restart: async () => {
+      if (!IS_MAC) return restartProxy('so WebRTC comes back');
+      return tryRun('pkill', ['-f', join(INSTALL_ROOT, 'mobilebar', 'proxy.mjs')]) ? null : `no running proxy was found — ${restartHint()}`;
+    },
+  });
 }
 
 async function update() {
@@ -666,6 +795,10 @@ async function update() {
   const unattendedDropped = scrubUnattendedEnv(process.env);
   if (unattendedDropped.length && !IS_UPDATE_PHASE2) console.log(scrubbedLine(unattendedDropped, CLI_NAME));
   if (IS_UPDATE_PHASE2) { await finishUpdate(); return; }
+  const lock = join(INSTALL_ROOT, 'update.lock');
+  const holder = takeUpdateLock(lock);
+  if (holder) { console.error(`${CLI_NAME}: another update is running${holder > 0 ? ` (pid ${holder})` : ''} — nothing was changed. Run this again when it has finished.`); process.exit(1); }
+  process.on('exit', () => dropUpdateLock(lock));
   if (IS_MAC) { await macUpdate(); return; }
   console.log(`==> updating ${CLI_NAME} from https://${BASE} …`);
   const SRC = process.env.TERMTETHER_SRC || join(INSTALL_ROOT, 'src');
@@ -676,7 +809,7 @@ async function update() {
       const resultFile = join(dir, 'result');
       return runUpdateStep(() => run('/bin/bash', [tmpInstaller], { env: updateInstallerEnv(process.env, resultFile) }), { cliName: CLI_NAME, resultFile });
     });
-    if (step.current) await syncWhenCurrent();
+    if (step.current && !(await syncWhenCurrent())) process.exit(1);
     if (step.done) process.exit(step.code);
   };
   if (existsSync(localInstaller)) {
@@ -689,7 +822,7 @@ async function update() {
     let fetched = null;
     const pre = runUpdateStep(() => { fetched = fetchChannelSrc(`https://${BASE}/install`, floor, current); }, { cliName: CLI_NAME, label: 'bootstrap source check' });
     if (pre.done) { manual(); process.exit(pre.code); }
-    if (fetched === null) { await syncWhenCurrent(); process.exit(0); }
+    if (fetched === null) process.exit((await syncWhenCurrent({ fetched: true })) ? 0 : 1);
     const verifiedInstaller = join(fetched, 'install.sh');
     if (!existsSync(verifiedInstaller)) { console.error(`${CLI_NAME}: the verified bundle carries no install.sh — refusing`); manual(); process.exit(1); }
     await runPinnedInstaller(verifiedInstaller);
@@ -717,11 +850,18 @@ async function macUpdate() {
       : fetchChannelSrc((/^https?:\/\//.test(ch) ? ch : `https://${BASE}/install`).replace(/\/+$/, ''), floor, current);
   }, { cliName: CLI_NAME, label: 'channel source check' });
   if (step.done) process.exit(step.code);
-  if (src === null) { await syncWhenCurrent(); return; }
+  if (src === null) { if (!(await syncWhenCurrent({ fetched: true }))) process.exitCode = 1; return; }
   const c = join(src, 'container');
   if (!existsSync(join(c, 'mobilebar', 'proxy.mjs'))) { console.error(`${CLI_NAME}: verified source at ${src} has no container/mobilebar — aborting`); process.exit(1); }
+  try {
+    runBash([
+      '. "$1"',
+      'command -v tt_vendor_require >/dev/null || exit 0',
+      'tt_vendor_require "$2"',
+    ].join('\n'), [join(c, 'product.sh'), join(c, 'mobilebar')], { env: depsEnv() });
+  } catch { console.error(`${CLI_NAME}: the update's dependencies are not ready (above) — aborting; nothing was changed`); process.exit(1); }
   for (const f of [...cliFilesFrom((n) => readFileSync(join(c, n), 'utf8')), 'VERSION']) {
-    const s = join(c, f); try { if (existsSync(s)) copyFileSync(s, join(cliDir, f)); } catch (e) { console.log(`  (skip ${f}: ${e.message})`); }
+    const s = join(c, f); try { if (existsSync(s)) { mkdirSync(dirname(join(cliDir, f)), { recursive: true }); copyFileSync(s, join(cliDir, f)); } } catch (e) { console.log(`  (skip ${f}: ${e.message})`); }
   }
   console.log(`==> deploying proxy code -> ${barDir}`);
   run('cp', ['-a', join(c, 'mobilebar') + '/.', barDir + '/']);
@@ -734,16 +874,10 @@ async function macUpdate() {
   } catch (e) { console.log(`  ⚠ stale-module prune failed (${e.message}) — ${barDir} may still hold retired modules`); }
   try { const v = join(c, 'VERSION'); if (existsSync(v)) copyFileSync(v, join(barDir, 'VERSION')); } catch (e) { console.log(`  (skip VERSION: ${e.message})`); }
   try { const k = join(src, 'install', 'source-signing.pub'); if (existsSync(k)) copyFileSync(k, join(barDir, 'source-signing.pub')); } catch (e) { console.log(`  (skip source-signing.pub: ${e.message})`); }
-  tryRun('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: barDir, stdio: 'ignore' });
-  try {
-    runBash([
-      '. "$1"',
-      'command -v tt_ndc_install >/dev/null || exit 0',
-      'tt_ndc_install "$2" "$3"',
-    ].join('\n'), [join(c, 'product.sh'), barDir, process.execPath]);
-  } catch (e) { console.log(`  ⚠ node-datachannel prebuild step failed (${e.message}) — WebRTC may be disabled`); }
+  const depsOk = installVendoredDeps(c, barDir);
   const status = reexecNewCli(join(cliDir, 'termtether.mjs'));
-  if (status !== null) process.exit(status);
+  if (status !== null) process.exit(status || (depsOk ? 0 : 1));
+  if (!depsOk) process.exitCode = 1;
   console.warn(`  ⚠ no updated CLI to hand over to — finishing with the running (older) ${CLI_NAME}.`);
   await finishUpdate();
 }
@@ -763,58 +897,18 @@ function macUpdateFloor() {
   return String(process.env.TT_MIN_VERSION || '').trim();
 }
 
+const channelCache = () => join(homedir(), '.cache', PRODUCT, 'channel');
 function fetchChannelSrc(urlbase, minVersion = String(process.env.TT_MIN_VERSION || ''), installed = '') {
-  const cache = join(homedir(), '.cache', PRODUCT, 'channel');
-  console.log(`  channel: fetching ${urlbase}/source.tgz …`);
-  let u; try { u = new URL(urlbase); } catch { u = null; }
-  if (!u || !/^https?:$/.test(u.protocol)) { console.error(`${CLI_NAME}: TT_CHANNEL is not an http(s) URL — refusing to fetch from it`); process.exit(1); }
-  runBash([
-    'set -euo pipefail',
-    'TT_UMASK0=$(umask); umask 077',
-    'CACHE=$1; URL=$2',
-    'rm -rf "$CACHE"; mkdir -p "$CACHE/dl" "$CACHE/src"',
-    'curl --proto-redir =https --tlsv1.2 -fsSL "$URL/source.tgz" -o "$CACHE/dl/source.tgz"',
-    'curl --proto-redir =https --tlsv1.2 -fsSL "$URL/source.tgz.sig" -o "$CACHE/dl/source.tgz.sig"',
-    'printf \'%s\\n\' "$3" > "$CACHE/dl/pub.pem"',
-    'command -v openssl >/dev/null || { echo "termtether: openssl required to verify the channel source" >&2; exit 1; }',
-    'openssl dgst -sha256 -verify "$CACHE/dl/pub.pem" -signature "$CACHE/dl/source.tgz.sig" "$CACHE/dl/source.tgz" >/dev/null \\',
-    '  || { echo "termtether: channel source SIGNATURE VERIFICATION FAILED — refusing to update from a possibly-tampered source" >&2; exit 1; }',
-    'TIER=$4; MINV=$5; INST=$6',
-    'curl --proto-redir =https --tlsv1.2 -fsSL "$URL/source.manifest.json"     -o "$CACHE/dl/m.json" 2>/dev/null || :',
-    'curl --proto-redir =https --tlsv1.2 -fsSL "$URL/source.manifest.json.sig" -o "$CACHE/dl/m.sig"  2>/dev/null || :',
-    '[ -s "$CACHE/dl/m.json" ] && [ -s "$CACHE/dl/m.sig" ] \\',
-    '  || { echo "termtether: this channel publishes no signed release manifest — refusing to install a bundle with no version or tier binding" >&2; exit 1; }',
-    'openssl dgst -sha256 -verify "$CACHE/dl/pub.pem" -signature "$CACHE/dl/m.sig" "$CACHE/dl/m.json" >/dev/null \\',
-    '  || { echo "termtether: release manifest SIGNATURE VERIFICATION FAILED — refusing this bundle" >&2; exit 1; }',
-    'mfield() { grep -o "\\"$1\\":\\"[^\\"]*\\"" "$CACHE/dl/m.json" | head -1 | sed "s/^\\"$1\\":\\"//; s/\\"$//"; }',
-    'MPURPOSE=$(mfield purpose); MTIER=$(mfield tier); MVER=$(mfield version); MSHA=$(mfield sha256)',
-    '[ "$MPURPOSE" = "agent-release" ] \\',
-    '  || { echo "termtether: the signed document is a \'$MPURPOSE\', not an agent release — refusing" >&2; exit 1; }',
-    '[ "$MTIER" = "$TIER" ] \\',
-    '  || { echo "termtether: this bundle is built for \'$MTIER\' but this box is on \'$TIER\' — a cross-tier bundle is never installed" >&2; exit 1; }',
-    'GOT=$(openssl dgst -sha256 -r "$CACHE/dl/source.tgz" | cut -d" " -f1)',
-    '[ -n "$MSHA" ] && [ "$GOT" = "$MSHA" ] \\',
-    '  || { echo "termtether: source.tgz is NOT the bundle this manifest describes — refusing" >&2; exit 1; }',
-    'if [ -n "$MINV" ]; then',
-    '  if [ -n "$INST" ] && [ "$INST" = "$MVER" ]; then echo "termtether: already on $MVER — nothing to update."; printf "current\\n" > "$CACHE/current"; exit 0; fi',
-    '  vkey() { case "$1" in *[!0-9.]*) return 1;; [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*) ;; *) return 1;; esac; n=$(printf "%s" "$1" | tr -d "."); printf "%s %s" "$(printf "%s" "$n" | cut -c1-8)" "$(printf "%s" "$n" | cut -c9- | sed "s/^0*//; s/^$/0/")"; }',
-    '  A=$(vkey "$MVER") && B=$(vkey "$MINV") \\',
-    '    || { echo "termtether: cannot compare version \'$MVER\' with \'$MINV\' — refusing rather than guessing" >&2; exit 1; }',
-    '  AD=$(printf "%s" "$A" | cut -d" " -f1); AS=$(printf "%s" "$A" | cut -d" " -f2)',
-    '  BD=$(printf "%s" "$B" | cut -d" " -f1); BS=$(printf "%s" "$B" | cut -d" " -f2)',
-    '  [ "$AD" -gt "$BD" ] || { [ "$AD" -eq "$BD" ] && [ "$AS" -gt "$BS" ]; } \\',
-    '    || { echo "termtether: $MVER is not NEWER than the $MINV this box has already accepted (a downgrade) — refusing" >&2; exit 1; }',
-    'fi',
-    'umask "$TT_UMASK0"',
-    'tar xz -C "$CACHE/src" -f "$CACHE/dl/source.tgz"',
-    'echo "  channel: source.tgz + release manifest verified ✓ ($MTIER $MVER) + extracted"',
-  ].join('\n'), [cache, urlbase, SOURCE_SIGNING_PUB, String(BASE || '').toLowerCase(), String(minVersion || ''), String(installed || '')]);
-  if (existsSync(join(cache, 'current'))) return null;
-  return join(cache, 'src');
+  return fetchChannelSource(urlbase, {
+    cache: channelCache(),
+    pub: SOURCE_SIGNING_PUB, tier: String(BASE || '').toLowerCase(),
+    minVersion: String(minVersion || ''), installed: String(installed || ''), relman, runBash,
+  });
 }
 function status() {
   let env = ''; try { env = readFileSync(RELAY_ENV, 'utf8'); } catch { /* empty */ }
-  const g = (k) => { const m = env.match(new RegExp(`^${k}=(.*)$`, 'm')); return m ? m[1].trim() : ''; };
+  const vals = parseEnvFile(env);
+  const g = (k) => vals[k] || '';
   const active = IS_MAC ? 'n/a' : unitState();
   if (!env) { console.log(`${CLI_NAME}  (no ${RELAY_ENV})`); return; }
   console.log(`${CLI_NAME.padEnd(16)} ${active.padEnd(9)} handle=${g('TT_HANDLE') || '-'}  base=${g('RELAY_BASE_DOMAIN') || '-'}  owner=${g('TT_OWNER') ? showInfra(g('TT_OWNER')) : '-'}`);
@@ -910,7 +1004,9 @@ async function cert(force = false) {
   if (!existsSync(keyPath)) run('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', keyPath], quiet);
   chmodSync(keyPath, 0o600);
   run('openssl', ['req', '-new', '-key', keyPath, '-subj', `/CN=${domain}`, '-out', csrPath], quiet);
-  const r = await fetch(`${AUTH}/__acme/order?handle=${encodeURIComponent(handle)}`, {
+  const auth = credAuth();
+  if (!auth) { console.error(`cert: ${credBaseRefusal()}`); return false; }
+  const r = await fetch(`${auth}/__acme/order?handle=${encodeURIComponent(handle)}`, {
     method: 'POST', headers: { 'X-TT-Cred': cred, 'X-TT-Csr': Buffer.from(readFileSync(csrPath, 'utf8')).toString('base64url') },
   });
   const body = await r.text();
@@ -930,7 +1026,9 @@ async function enableE2E() {
 
 const normLogin = (s) => { s = String(s || '').trim().toLowerCase(); return s && (s.includes(':') ? s : 'github:' + s); };
 async function getAuthz(handle, cred) {
-  const r = await fetch(`${AUTH}/__authz?handle=${encodeURIComponent(handle)}`, { headers: { 'x-tt-cred': cred } });
+  const auth = credAuth();
+  if (!auth) throw new Error(credBaseRefusal());
+  const r = await fetch(`${auth}/__authz?handle=${encodeURIComponent(handle)}`, { headers: { 'x-tt-cred': cred } });
   if (!r.ok) throw new Error('authz ' + r.status);
   const body = await r.text();
   try { return JSON.parse(body); } catch { throw new Error('authz answered with a body that is not JSON'); }
@@ -944,31 +1042,11 @@ const bindPromptText = (kind) => [
   '  Accept it only if you know TermTether made this change on purpose. Accept? [y/N] ',
 ].join('\n');
 
-const TEST_IDP_HOST_RE = /^id-test\./i;
-const TEST_TIER_BASE = 'termtether.test';
-const TEST_APEXES = [TEST_TIER_BASE];
+function loadTestIssuer() { return loadMobilebar('test-issuer.mjs'); }
 
-const isTestIdpIssuer = (iss) => {
-  let host = '';
-  try { host = new URL(String(iss || '')).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
-  return TEST_IDP_HOST_RE.test(host) || host === TEST_TIER_BASE || host.endsWith('.' + TEST_TIER_BASE);
-};
+function loadOidcTofu() { return loadMobilebar('oidc-tofu.mjs'); }
 
-const mayPinIssuer = (iss, relayBase) => !isTestIdpIssuer(iss) || TEST_APEXES.includes(String(relayBase || '').trim().toLowerCase());
-
-async function loadOidcTofu() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'oidc-tofu.mjs')).href, new URL('./mobilebar/oidc-tofu.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
-
-async function loadSaasOidcPin() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'saas-oidc-pin.mjs')).href, new URL('./mobilebar/saas-oidc-pin.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
+function loadSaasOidcPin() { return loadMobilebar('saas-oidc-pin.mjs'); }
 
 async function ensureConfig(autoLogin = true, opts = {}) {
   const handle = readEnv('TT_HANDLE'), cred = readEnv('TT_CONNECTOR_CRED');
@@ -992,8 +1070,14 @@ async function ensureConfig(autoLogin = true, opts = {}) {
       console.warn(`    (Set TT_PIN_FROM_AUTHZ=1 to accept the registry's answer for an automated enroll.)`);
       return;
     }
-    writeRelayEnv((env, set) => set(env, 'TT_OWNER', ownerSub));
-    console.log(`  ✓ pinned owner: ${showInfra(ownerSub)}   ← trust root, from ${opts.ownerAuthenticated ? 'this owner-authenticated login' : 'TT_PIN_FROM_AUTHZ'}`);
+    // SAFETY: decided before the lock; another enrollment may have pinned an owner since. Under the lock its TT_OWNER stays: infra's answer only fills a gap (dev#1862).
+    let first = '';
+    writeRelayEnv((env, set) => {
+      first = relayenv.parse(env).TT_OWNER || '';
+      return first ? env : set(env, 'TT_OWNER', ownerSub);
+    });
+    if (first) console.log(`  ✓ config OK (another command pinned the owner first: ${showInfra(first)}; left as it is)`);
+    else console.log(`  ✓ pinned owner: ${showInfra(ownerSub)}   ← trust root, from ${opts.ownerAuthenticated ? 'this owner-authenticated login' : 'TT_PIN_FROM_AUTHZ'}`);
   } else {
     console.log(link ? `  ✓ config OK (owner pinned by the GitHub link, ${link}; \`${CLI_NAME} login ${handle}\` writes it as TT_OWNER)` : '  ✓ config OK (owner pinned)');
   }
@@ -1008,6 +1092,9 @@ async function ensureConfig(autoLogin = true, opts = {}) {
     const pins = []; const pin = (k, v) => pins.push([k, v]); let mismatch = false; let refusedSaaSOidc = false;
     const curIss = readEnv('TT_OIDC_ISSUER'), curAud = readEnv('TT_OIDC_AUD');
     const fileBase = readEnv('RELAY_BASE_DOMAIN') || BASE;
+    const testIssuer = await loadTestIssuer();
+    if (!testIssuer) throw new Error('cannot load mobilebar/test-issuer.mjs from this install; refusing to pin an OIDC issuer it cannot classify. Re-run the installer.');
+    const { mayPinIssuer } = testIssuer;
     if (!mayPinIssuer(az.oidc.issuer, BASE) || !mayPinIssuer(az.oidc.issuer, fileBase)) {
       const shownBase = mayPinIssuer(az.oidc.issuer, BASE) ? fileBase : BASE;
       console.warn(`  ⚠ /__authz offered a TEST IdP issuer (${showInfra(az.oidc.issuer)}) to a box on ${shownBase} — REFUSING to pin it.`);
@@ -1234,20 +1321,22 @@ function proxyCfg(key) {
 
 async function pinReport() {
   const out = { state: 'off', lines: [] };
-  const bootPin = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'bootstrap-pin.mjs')).href).catch(() => null);
+  const bootPin = await loadMobilebar('bootstrap-pin.mjs', { installedOnly: true });
   if (!bootPin) { out.state = 'error'; out.lines.push('  ? bootstrap pin: cannot load the checker from this install'); return out; }
 
   const pinChannel = proxyCfg('TT_CHANNEL');
-  if (!bootPin.pinEnabled(BASE, proxyCfg('TT_BOOTSTRAP_PIN'), pinChannel)) {
-    const owned = bootPin.tierForUpdateChannel(pinChannel);
-    if (owned && !bootPin.channelMatchesBase(owned, BASE)) {
-      out.lines.push(`  - bootstrap pin: not enforced — TT_CHANNEL is for ${owned} but RELAY_BASE is ${BASE} (TT_BOOTSTRAP_PIN=1 to force)`);
+  const decision = bootPin.pinDecision(BASE, proxyCfg('TT_BOOTSTRAP_PIN'), pinChannel);
+  if (!decision.on) {
+    if (decision.why === 'opted-out') {
+      out.lines.push(`  ! ${bootPin.pinOptedOutLine(BASE)}`);
+    } else if (decision.why === 'self-hosted') {
+      out.lines.push(`  ⚠ ${bootPin.pinSelfHostedLine(BASE)}`);
     } else {
-      out.lines.push(`  - bootstrap pin: not enforced for ${BASE} (TT_BOOTSTRAP_PIN=1 to enable)`);
+      out.lines.push(`  - bootstrap pin: not enforced — TT_CHANNEL is for ${decision.owned} but RELAY_BASE is ${BASE} (TT_BOOTSTRAP_PIN=1 to force)`);
     }
     return out;
   }
-  if (typeof bootPin.pinOptOutIgnored === 'function' && bootPin.pinOptOutIgnored(BASE, proxyCfg('TT_BOOTSTRAP_PIN'))) {
+  if (bootPin.pinOptOutIgnored(BASE, proxyCfg('TT_BOOTSTRAP_PIN'))) {
     out.lines.push(`  ! bootstrap pin: ${bootPin.pinOptOutIgnoredLine(BASE)}`);
   }
 
@@ -1255,7 +1344,7 @@ async function pinReport() {
   try { agentPin = bootPin.parsePin(readFileSync(join(INSTALL_ROOT, 'mobilebar', 'bootstrap-pin.json'), 'utf8'), BASE); } catch { /* empty */ }
   try { agentVer = readFileSync(join(INSTALL_ROOT, 'mobilebar', 'VERSION'), 'utf8').trim(); } catch { /* empty */ }
 
-  const pinSet = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'pinset.mjs')).href).catch(() => null);
+  const pinSet = await loadMobilebar('pinset.mjs', { installedOnly: true });
   let accepted = null, pinsetNote = '';
   if (!pinSet) {
     pinsetNote = '  - pin set: this install predates the signed pin set (no pinset.mjs) — the agent file is the only source';
@@ -1291,6 +1380,7 @@ async function pinReport() {
     out.lines.push(`  ✗ bootstrap pin: nothing pins ${BASE} — neither this agent (${agentVer || 'unknown'}) nor any accepted pin set — so the box is REFUSING every new peer.`);
     out.lines.push('    A tier with no entry cannot be verified, so it fail-closes rather than guess. Run `' + CLI_NAME + ' update`;');
     out.lines.push('    if that does not fix it, this tier was never pinned and the agent needs one before it can serve.');
+    if (decision.tier === 'self-hosted') out.lines.push(`    ${BASE} is not a TermTether tier, so no release pins it: remove TT_BOOTSTRAP_PIN=1 from relay.env to run this box unpinned.`);
     return out;
   }
 
@@ -1360,11 +1450,7 @@ function installedPeers() {
     .filter((n) => n !== PRODUCT && /^termtether(-[a-z0-9-]+)?$/.test(n))
     .sort()
     .map((n) => {
-      let channel = '';
-      try {
-        const m = readFileSync(join(homedir(), '.config', n, 'relay.env'), 'utf8').match(/^TT_CHANNEL=(.*)$/m);
-        if (m) channel = m[1].trim();
-      } catch (e) { /* empty */ }
+      const channel = readEnvEarly(join(homedir(), '.config', n, 'relay.env'), 'TT_CHANNEL') || '';
       const opts = { srcEnv: '', installRoot: join(share, n), channel, product: n };
       const container = resolveContainer({ isMac: IS_MAC, find: (f) => shippedContainer(f, opts) });
       return { product: n, container };
@@ -1395,7 +1481,9 @@ function helperDrift() {
       return { cid, raw };
     });
   } catch (e) { /* empty */ }
-  return driftReport({ helpers, legacyCids: legacyClientCids(records), cliName: CLI_NAME, installerScript: installer, isMac: IS_MAC });
+  const drift = driftReport({ helpers, legacyCids: legacyClientCids(records), cliName: CLI_NAME, installerScript: installer, isMac: IS_MAC });
+  const opt = agentOptionCheck({ home: homedir(), executable: isExecFile, cliName: CLI_NAME });
+  return { lines: [...drift.lines, ...opt.lines], degraded: drift.degraded || opt.degraded, fixable: drift.fixable || opt.fixable };
 }
 
 const LD_DIR = '/Library/LaunchDaemons';
@@ -1441,7 +1529,12 @@ const TERM_NOTICE_PATH = () => join(process.env.TT_HOME || homedir(), '.config',
 function readTermNotice() { try { return parseTermNotice(readFileSync(TERM_NOTICE_PATH(), 'utf8')); } catch { return null; } }
 function writeTermNotice(n) {
   const p = TERM_NOTICE_PATH();
-  try { mkdirSync(dirname(p), { recursive: true }); writeFileSync(`${p}.tmp`, JSON.stringify(n) + '\n'); renameSync(`${p}.tmp`, p); return true; } catch { return false; }
+  try {
+    mkdirSync(dirname(p), { recursive: true });
+    return writeFileAtomic(p, JSON.stringify(n) + '\n');
+  } catch {
+    return false;
+  }
 }
 function clearTermNotice(kind) {
   const cur = readTermNotice();
@@ -1483,31 +1576,26 @@ function ttydVersionCheck() {
   return ttydVersionReport({ bin, versionText, isMac: IS_MAC, setup: existsSync(setup) ? `bash ${setup}` : '' });
 }
 
-function ttydOwnerConfigRead() {
-  const root = process.env.TT_TTYD_SYSROOT || '';
-  const dropIns = [];
-  for (const d of ['/etc/systemd/system/ttyd.service.d', '/run/systemd/system/ttyd.service.d']) {
-    let names = [];
-    try { names = readdirSync(root + d).filter((n) => n.endsWith('.conf')).sort(); } catch { /* empty */ }
-    for (const n of names) dropIns.push(`${d}/${n}`);
+function runningTtydCheck() {
+  const { bin } = terminalTtyd();
+  if (IS_MAC || !bin) return { lines: [], degraded: false };
+  const env = { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}` };
+  const { pid, path } = parseTermShow(output(process.env.TT_SYSTEMCTL || 'systemctl',
+    ['--user', 'show', '-p', 'MainPID', '-p', 'ExecStart', `${PATHS.termUnit}.service`], { env }));
+  let same = null;
+  if (pid) {
+    try {
+      const disk = readFileSync(bin);
+      if (disk.subarray(0, 4).toString('latin1') === '\x7fELF') same = disk.equals(readFileSync(join(process.env.TT_PROC_ROOT || '/proc', String(pid), 'exe')));
+    } catch { /* empty */ }
   }
-  let etcUnitLink = null;
-  try {
-    const st = lstatSync(root + '/etc/systemd/system/ttyd.service');
-    etcUnitLink = st.isSymbolicLink() ? readlinkSync(root + '/etc/systemd/system/ttyd.service') : '';
-  } catch { /* empty */ }
-  let conffileMd5 = null;
-  const cf = output('dpkg-query', ['-W', '-f=${Conffiles}\n', 'ttyd']);
-  if (cf) for (const l of cf.split('\n')) { const f = l.trim().split(/\s+/); if (f[0] === '/etc/default/ttyd') { conffileMd5 = f[1]; break; } }
-  let defaultMd5 = null;
-  let defaultUnreadable = false;
-  try { defaultMd5 = createHash('md5').update(readFileSync(root + '/etc/default/ttyd')).digest('hex'); } catch (e) { defaultUnreadable = !(e && e.code === 'ENOENT'); }
-  return ttydOwnerConfig({ dropIns, etcUnitLink, conffileMd5, defaultMd5, defaultUnreadable });
+  return runningTtydReport({ pid, path, bin, same, previous: bin === join(INSTALL_ROOT, 'ttyd-previous', 'ttyd'), termUnit: PATHS.termUnit, cliName: CLI_NAME });
 }
+
 function distroTtydCheck() {
   const proc = process.env.TT_PROC_ROOT || '/proc';
   let unit = null;
-  const shown = output(process.env.TT_SYSTEMCTL || 'systemctl', ['show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', '-p', 'MainPID', 'ttyd.service']);
+  const shown = output(process.env.TT_SYSTEMCTL || 'systemctl', ['show', '-p', 'ActiveState', 'ttyd.service']);
   if (shown) unit = Object.fromEntries(shown.split('\n').map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
   const listening = new Set();
   for (const f of ['net/tcp', 'net/tcp6']) for (const p of listenPorts(safeRead(join(proc, f)))) listening.add(p);
@@ -1519,27 +1607,7 @@ function distroTtydCheck() {
     const argv = (safeRead(join(proc, pid, 'cmdline')) || '').split('\0').filter(Boolean);
     if (argv.length) ttyds.push({ pid: Number(pid), argv });
   }
-  const marker = parseTtydPkgMarker(safeRead(join(process.env.TT_HOME || homedir(), ...TTYD_PKG_MARKER)));
-  let ownerConfig = unit && unit.LoadState && unit.LoadState !== 'not-found' ? ttydOwnerConfigRead() : [];
-  if (unit && unit.LoadState && unit.LoadState !== 'not-found') {
-    const root = process.env.TT_TTYD_SYSROOT || '';
-    const dropIns = [];
-    const unitFiles = [];
-    for (const d of ['/etc/systemd/system.control/ttyd.service.d', '/run/systemd/system.control/ttyd.service.d']) {
-      let names = [];
-      try { names = readdirSync(root + d).filter((n) => n.endsWith('.conf')).sort(); } catch { /* empty */ }
-      for (const n of names) dropIns.push(`${d}/${n}`);
-    }
-    for (const p of ['/etc/systemd/system.control/ttyd.service', '/run/systemd/system.control/ttyd.service']) {
-      try {
-        const st = lstatSync(root + p);
-        const link = st.isSymbolicLink() ? readlinkSync(root + p) : '';
-        if (link !== '/dev/null') unitFiles.push(p);
-      } catch { /* empty */ }
-    }
-    if (dropIns.length || unitFiles.length) ownerConfig = [...ownerConfig, ...ttydOwnerConfig({ dropIns, unitFiles })];
-  }
-  return distroTtydReport(distroTtydState({ unit, listening, ttyds, marker, ownerConfig }), { isMac: IS_MAC });
+  return distroTtydReport(distroTtydState({ unit, listening, ttyds }), { isMac: IS_MAC });
 }
 
 function mobilebarPlistEnv() {
@@ -1547,7 +1615,7 @@ function mobilebarPlistEnv() {
   return plistEnvDict(safeRead(join(LD_DIR, `${MAC_LABEL}.plist`)) || '');
 }
 async function applySessionPinFromPinset() {
-  const pinSet = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'pinset.mjs')).href).catch(() => null);
+  const pinSet = await loadMobilebar('pinset.mjs', { installedOnly: true });
   if (!pinSet || typeof pinSet.planSessionPinApply !== 'function') {
     console.log('  · session pin: this agent has no pinset.sessionJwks — skipping');
     return;
@@ -1709,12 +1777,7 @@ function configDeliveryCheck() {
   });
   return { lines: [...base.lines, ...shadow.lines], degraded: base.degraded || shadow.degraded };
 }
-async function loadTmuxSocket() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'tmux-socket.mjs')).href, new URL('./mobilebar/tmux-socket.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
+function loadTmuxSocket() { return loadMobilebar('tmux-socket.mjs'); }
 
 const ATTACH_PROBE = 'sock="$2"\nHOME="$3"\neval "$1"\n'
   + 'printf "%s\\n" "a:${TM[*]:1}" "t:$term_dir" "c:$term_dir/clients" "w:$term_dir/last-ws" "l:$lock_name" "h:$halt_file" "r:$resurrect_default"\n';
@@ -1772,24 +1835,16 @@ async function restoreOutcomeCheck() {
       stuck = wd.findStuckRestores(procs, { maxAgeS: wd.RESTORE_LATE_S });
       stuckLines = wd.stuckRestoreLines(stuck);
     }
-  } catch { /* empty */ }
+  } catch (e) { stuckLines = [`  ? restore watchdog: ${e && e.message}`]; }
   return { ...r, lines: [...r.lines, ...stuckLines, ...staleSpinnerLines(stale)], staleSpinners: stale.length, stuckRestores: stuck.length };
 }
 
-const DOCTOR_TMUX_CANDIDATES = ['/opt/homebrew/bin/tmux', '/home/linuxbrew/.linuxbrew/bin/tmux', '/usr/local/bin/tmux', '/snap/bin/tmux', '/usr/bin/tmux'];
-async function loadTmuxKept() {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'tmux-kept.mjs')).href, new URL('./mobilebar/tmux-kept.mjs', import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
+async function doctorTmuxCandidates() {
+  const m = await loadMobilebar('tmux-resolve.mjs');
+  return m && Array.isArray(m.TMUX_CANDIDATES) ? [...m.TMUX_CANDIDATES] : [];
 }
+function loadTmuxKept() { return loadMobilebar('tmux-kept.mjs'); }
 
-async function loadMobilebar(name) {
-  for (const u of [pathToFileURL(join(INSTALL_ROOT, 'mobilebar', name)).href, new URL(`./mobilebar/${name}`, import.meta.url).href]) {
-    try { return await import(u); } catch { /* empty */ }
-  }
-  return null;
-}
 async function restoreAlarmMods() {
   const [alarm, store] = await Promise.all([loadMobilebar('restore-alarm.mjs'), loadMobilebar('restore-alarm-store.mjs')]);
   if (!alarm || !store) throw new Error('mobilebar/restore-alarm.mjs could not be loaded');
@@ -1830,7 +1885,7 @@ async function tmuxTopologyCheck() {
   for (const k of ['clientsDir', 'lastWsFile', 'resurrectDir']) exists[k] = existsSync(resolved[k]);
 
   const kept = (await loadTmuxKept())?.keptTmux(home) || null;
-  const tmuxBin = process.env.TT_TMUX || kept || DOCTOR_TMUX_CANDIDATES.find((p) => existsSync(p)) || 'tmux';
+  const tmuxBin = process.env.TT_TMUX || kept || (await doctorTmuxCandidates()).find((p) => existsSync(p)) || 'tmux';
   let server = { state: 'no-tmux' };
   if (output(tmuxBin, ['-V'])) {
     const sp = output(tmuxBin, [...resolved.args, 'display-message', '-p', '#{socket_path}']);
@@ -1871,6 +1926,7 @@ async function enroll(argv) {
   if (!tofu || typeof tofu.relayEnvRefusal !== 'function') { console.error(`${CLI_NAME}: cannot load mobilebar/owner-tofu.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); process.exit(1); }
   const ec = await loadEnrollClaim();
   if (!ec) { console.error(`${CLI_NAME}: cannot load mobilebar/enroll-claim.mjs from ${INSTALL_ROOT} — run \`${CLI_NAME} update\``); process.exit(1); }
+  const commit = await needEnrollCommit('enroll');
   const home = process.env.TT_HOME || homedir();
   const got = await es.redeemOrResume({
     home, product: PRODUCT, ticket: parsed.session ? '' : ticket, base: BASE, fetchImpl: globalThis.fetch,
@@ -1904,9 +1960,19 @@ async function enroll(argv) {
     try { return await rl.question(q); } finally { rl.close(); }
   } : null;
   const ask = tty ? async (q) => tofu.isYes(await answer(q)) : null;
-  // SAFETY: infra's owner_hint pins nothing on an ownerless box without a y typed here ([y/N]; Enter is no).
+  // SAFETY: on a ticketed setup infra's owner_hint is the claimed owner (approverVerdict holds the approver to it);
   if (typeof ec.ownerHintStep !== 'function') { console.error(`${CLI_NAME}: mobilebar/enroll-claim.mjs in ${INSTALL_ROOT} is out of date — run \`${CLI_NAME} update\``); process.exit(1); }
-  const typed = ec.ownerRequest({ flag: parsed.owner || undefined, env: process.env.TT_OWNER, current: readEnv('TT_OWNER') || '', linked: tofu.pinnedIdentity('', ownerRec).linked > 0, enrolled });
+  const envOwner = String(process.env.TT_OWNER || '').trim();
+  if (envOwner) {
+    const want = String(session.owner_hint || '').toLowerCase();
+    if (envOwner.replace(/^email:/i, '').toLowerCase() !== want) {
+      console.error(`\n✗ enroll REFUSED: TT_OWNER in the environment names ${showInfra(envOwner)}, but this setup command was made by ${want ? showInfra(want) : 'an account TermTether did not name'}.`);
+      console.error('  A setup command\'s owner is always the account that made it. Nothing was changed, and the setup session is kept.');
+      console.error(`  Unset TT_OWNER and run:  ${CLI_NAME} enroll --session`);
+      process.exit(1);
+    }
+  }
+  const typed = ec.ownerRequest({ flag: parsed.owner || undefined, env: '', current: readEnv('TT_OWNER') || '', linked: tofu.pinnedIdentity('', ownerRec).linked > 0, enrolled });
   const hint = ec.ownerHintStep({ hint: session.owner_hint, req: typed, current: readEnv('TT_OWNER') || '', rec: ownerRec, tty, cliName: CLI_NAME, handle: session.handle });
   if (hint.action === 'refuse') { for (const l of hint.lines) console.error(l); process.exit(1); }
   let req = hint.owner;
@@ -1916,7 +1982,7 @@ async function enroll(argv) {
     if (!yes) { for (const l of hint.lines) console.error(l); process.exit(1); }
     req = hint.yes;
   }
-  let claim = ec.decideClaim({ current: readEnv('TT_OWNER') || '', rec: ownerRec, owner: req, accept: parsed.acceptNewOwner, tty, enrolled, cliName: CLI_NAME, handle: session.handle });
+  let claim = ec.decideClaim({ current: readEnv('TT_OWNER') || '', rec: ownerRec, owner: req, accept: parsed.acceptNewOwner, tty, enrolled, cliName: CLI_NAME, handle: session.handle, guests: guestsNow(commit) });
   if (claim.action === 'ask') {
     let yes = false;
     try { yes = await ask(claim.question); } catch { yes = false; }
@@ -1926,13 +1992,39 @@ async function enroll(argv) {
     console.log(`  --accept-new-owner: replacing the pinned owner ${tofu.describePinned(claim.pinned)} with ${showInfra(claim.pin)} once that account approves`);
   }
   if (claim.action === 'refuse' || claim.action === 'probe') { for (const l of claim.lines) console.error(l); process.exit(1); }
+  if (typeof ec.madeByLine === 'function') console.log(`\n${ec.madeByLine(session.owner_hint)}`);
+  const move = process.env.TT_STALE_CRED === '1' ? null : moveFrom(session.handle);
+  if (move) {
+    const from = move.handle || 'another handle';
+    if (!credAuth()) {
+      console.error(`\n✗ not moved: ${credBaseRefusal()}.`);
+      console.error('  Nothing was changed, and the setup session is kept. Use the setup command from your own dashboard tile.');
+      process.exit(1);
+    }
+    const q = `  This box is registered as ${from}. Move it to ${showInfra(session.handle)}? ${from} stops working on this box. [y/N] `;
+    if (!tty) {
+      console.error(`\n✗ not moved: this box is registered as ${from}, and moving it to ${showInfra(session.handle)} needs a yes typed at a terminal.`);
+      console.error(`  Nothing was changed, and the setup session is kept. In a terminal run:  ${CLI_NAME} enroll --session`);
+      process.exit(1);
+    }
+    let yes = false;
+    try { yes = ec.hintYes ? ec.hintYes(await answer(q)) : /^(y|yes)$/i.test(String(await answer(q)).trim()); } catch { yes = false; }
+    if (!yes) {
+      console.log(`  Not moved. This box stays registered as ${from}; nothing was changed, and the setup session is kept.`);
+      process.exit(0);
+    }
+  }
   let startProof = null;
   try {
     const idm0 = await loadBoxIdentity();
     if (idm0) idm0.boxIdentity();
     const ep0 = await loadEnrollProof();
     if (ep0 && typeof ep0.enrollStartProof === 'function') startProof = ep0.enrollStartProof(session.handle, { file: process.env.TT_IDENTITY_FILE || join(CONFIG_DIR, 'box-identity.json') });
-  } catch { startProof = null; }
+  } catch (e) {
+    if (e instanceof MobilebarLoadError) startBlocked(e, 'enroll', ' The setup session is kept.');
+    startProof = null;
+    console.error(`  (no box-key proof on this login: ${e && e.message})`);
+  }
   const startBody = (sig, sigAt) => {
     const b = ec.startBody({ handle: session.handle, claim, label: hostname(), os: process.platform, agent: agentVersion(), proof: startProof });
     delete b.handle;
@@ -1971,7 +2063,8 @@ async function enroll(argv) {
   }
   if (begun.http === 403) {
     try { es.deleteSession(dir); } catch { /* empty */ }
-    console.error(pointerOf(begun.body && begun.body.reason));
+    const closed = got.resumed && typeof es.closedSessionMessage === 'function';
+    console.error(closed ? es.closedSessionMessage(BASE) : pointerOf(begun.body && begun.body.reason));
     process.exit(1);
   }
   const sb = begun.body && typeof begun.body === 'object' ? begun.body : null;
@@ -2026,21 +2119,15 @@ async function enroll(argv) {
     if (again.length) { for (const l of again) console.error(l); await refuseMinted(p.credential, pollHandle); process.exit(1); }
     const v = ec.approverVerdict(claim, p.approver, { handle: pollHandle });
     if (!v.ok) { for (const l of v.lines) console.error(l); await refuseMinted(p.credential, pollHandle); process.exit(1); }
-    if (claim.confirmAfter) {
-      let yes = false;
-      try { yes = await ask(ec.confirmQuestion(v.approver, pollHandle)); } catch { yes = false; }
-      if (!yes) { for (const l of ec.notConfirmedLines(pollHandle, CLI_NAME)) console.error(l); await refuseMinted(p.credential, pollHandle); process.exit(1); }
-    }
-    if (claim.dropLink) {
-      try { tofu.removeOwnerRecord(OWNER_FILE); }
-      catch (e) { console.error(`  could not remove the previous owner's GitHub link (${OWNER_FILE}): ${e.code || e.message}; nothing was changed`); await refuseMinted(p.credential, pollHandle); process.exit(1); }
-      console.log(`  ! unlinked GitHub ${claim.pinned.login}: it belonged to the previous owner. Link yours with \`${CLI_NAME} owner link\`.`);
-    }
+    if (claim.announceAfter) console.log(approvedLine(ec, v.approver, pollHandle));
     const kinds = hasBoxKinds(p);
     const supLine = kinds ? null : supersededLine({ superseded: p.superseded, supersededRevokeAt: p.supersededRevokeAt, supersededLastRevokeAt: p.supersededLastRevokeAt, handle: pollHandle, appHost: `app.${BASE}` });
+    if (!await commitEnrollment(commit, { handle: pollHandle, cred: p.credential, pin: v.pin, changed: claim.changed, dropLink: claim.dropLink, pinned: claim.pinned })) { await refuseMinted(p.credential, pollHandle); process.exit(1); }
     if (supLine) console.log(supLine);
-    saveCred(pollHandle, p.credential, v.pin);
     try { es.deleteSession(dir); } catch { /* empty */ }
+    if (move && String(pollHandle).toLowerCase() !== move.handle) {
+      for (const l of await releaseMovedFrom(move)) console.log(l);
+    }
     if (kinds) {
       let retired = null;
       if (Number(p.supersededSameBox) > 0 && ep) retired = await ep.retirePrevious(AUTH, { handle: pollHandle, cred: p.credential });
@@ -2083,16 +2170,18 @@ else if (cmd === 'fingerprint') process.exit(await identityCmd('fingerprint'));
 else if (cmd === 'verify') process.exit(await verifyCmd(ARGS.slice(1)));
 else if (cmd === 'collab') process.exit(await collabCmd(ARGS.slice(1)));
 else if (cmd === 'local') process.exit(await localCmd(ARGS.slice(1)));
-else if (cmd === 'quickstart') process.exit(await quickstartCmd(ARGS.slice(1)));
+else if (cmd === 'highlights' || cmd === 'quickstart') process.exit(await quickstartCmd(ARGS.slice(1)));
 else if (cmd === 'sync') process.exit(await syncCmd(ARGS.slice(1)));
+else if (cmd === 'social') process.exit(await socialCmd(ARGS.slice(1)));
+else if (cmd === 'chat') process.exit(await chatCmd(ARGS.slice(1)));
 else if (cmd === 'status') {
   status();
   try {
     const r = await pinReport();
     if (r.state === 'pass') console.log('  bootstrap pin: OK');
-    else if (r.state === 'off') console.log('  bootstrap pin: not enforced');
+    else if (r.state === 'off') console.log(r.lines.some((l) => /^\s*⚠/.test(l)) ? `  ⚠ bootstrap pin: not enforced on a self-hosted base (no release pins it); run \`${CLI_NAME} doctor\`` : '  bootstrap pin: not enforced');
     else console.log(`  bootstrap pin: ${r.state.toUpperCase()} — refusing new peers; run \`${CLI_NAME} doctor\``);
-  } catch { /* empty */ }
+  } catch (e) { console.log(`  ? bootstrap pin: check failed: ${e.message}`); }
   try {
     const r = await restoreOutcomeCheck();
     const summary = (r.lines || []).find((l) => /restore outcome:/.test(l)) || (r.lines || [])[0];
@@ -2101,15 +2190,15 @@ else if (cmd === 'status') {
     if (spin) console.log(spin.replace(/^\s+/, '  '));
     const stuck = (r.lines || []).find((l) => /restore stuck:/.test(l));
     if (stuck) console.log(stuck.replace(/^\s+/, '  '));
-  } catch { /* empty */ }
+  } catch (e) { console.log(`  ? restore outcome: check failed: ${e.message}`); }
   try {
     const a = await restoreAlarmCheck();
     if (a.alarm) console.log(a.lines[0].replace(/^\s+/, '  '));
-  } catch { /* empty */ }
+  } catch (e) { console.log(`  ? restore alarm: check failed: ${e.message}`); }
   try {
     const g = await saveGapCheck();
     if (g.alarm) console.log(g.lines[0].replace(/^\s+/, '  '));
-  } catch { /* empty */ }
+  } catch (e) { console.log(`  ? resurrect save: check failed: ${e.message}`); }
 }
 else if (cmd === 'doctor') {
   const jsonMode = ARGS.includes('--json');
@@ -2207,7 +2296,7 @@ else if (cmd === 'doctor') {
     const m = await loadCollabSetup();
     if (!m) console.log(`  ? collab: cannot load mobilebar/collab-setup.mjs — run \`${CLI_NAME} update\``);
     else {
-      const r = m.collabDoctorReport({ file: m.boxIdentityPath(), cliName: CLI_NAME });
+      const r = m.collabDoctorReport({ file: m.boxIdentityPath() });
       for (const l of r.lines) console.log(l);
       if (r.degraded) bad = true;
       if (r.degraded && cur) cur.failed = true;
@@ -2226,8 +2315,7 @@ else if (cmd === 'doctor') {
   } catch (e) { console.log('  ? bootstrap pin: check failed:', e.message); }
   open('pin-alarm');
   try {
-    const alarm = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'pin-alarm.mjs')).href)
-      .catch(() => import(new URL('./mobilebar/pin-alarm.mjs', import.meta.url).href)).catch(() => null);
+    const alarm = await loadMobilebar('pin-alarm.mjs');
     let doc = null;
     try { doc = readFileSync(join(CONFIG_DIR, 'pin-alarm.json'), 'utf8'); } catch { /* empty */ }
     const fwdOn = !/^(0|off|false|no)$/i.test(String(proxyCfg('TT_FWD_PIN') || '').trim());
@@ -2289,6 +2377,18 @@ else if (cmd === 'doctor') {
     if (r.alarm) bad = true;
     if (r.alarm && cur) cur.failed = true;
   } catch (e) { console.log('  ? resurrect save: check failed:', e.message); }
+  close();
+  console.log('checking agent hooks…');
+  open('agent-hooks');
+  let hooksFixable = false;
+  const hooksNow = () => HOOK_HARNESSES.map((h) => agentHooksCheck(h, { home: homedir(), env: process.env }));
+  try {
+    for (const r of hooksNow()) {
+      const line = agentHooksLine(r, { home: homedir(), cli: CLI_NAME });
+      if (line) console.log(line);
+      if (r.state === 'missing' || r.state === 'replaced') hooksFixable = true;
+    }
+  } catch (e) { console.log('  ? agent hooks: check failed:', e.message); }
   let daemonState = '';
   close();
   console.log('checking terminal daemon (socket, owner, no TCP)…');
@@ -2322,6 +2422,7 @@ else if (cmd === 'doctor') {
     for (const l of r.lines) console.log(l);
     if (r.degraded) bad = true;
     if (r.degraded && cur) cur.failed = true;
+    for (const l of runningTtydCheck().lines) console.log(l);
   } catch (e) { console.log('  ? ttyd version: check failed:', e.message); }
   close();
   console.log('checking the terminal\'s prerequisites (tmux, ttyd)…');
@@ -2329,12 +2430,29 @@ else if (cmd === 'doctor') {
   try {
     const { bin, defined } = terminalTtyd();
     const onPath = String(process.env.PATH || '').split(':').filter(Boolean).map((d) => join(d, 'tmux'));
-    const tmux = [...DOCTOR_TMUX_CANDIDATES, ...onPath].find((p) => existsSync(p)) || null;
+    const tmux = [...(await doctorTmuxCandidates()), ...onPath].find((p) => existsSync(p)) || null;
     const r = prereqReport({ hasTerminal: defined, tmux, ttydBin: bin, ttydExists: Boolean(bin && existsSync(bin)), cliName: CLI_NAME, base: BASE });
     for (const l of r.lines) console.log(l);
     if (r.degraded) bad = true;
     if (r.degraded && cur) cur.failed = true;
   } catch (e) { console.log('  ? prerequisites: check failed:', e.message); }
+  close();
+  console.log('checking the tmux config…');
+  open('tmux-config');
+  try {
+    const td = await loadMobilebar('tmux-conf-doctor.mjs');
+    const ts = await loadMobilebar('tmux-shared-conf.mjs');
+    if (!td || !ts) throw new Error(`mobilebar/tmux-conf-doctor.mjs is not installed — run \`${CLI_NAME} update\``);
+    const home = process.env.TT_HOME || homedir();
+    let conf = null;
+    try { conf = readFileSync(join(home, '.tmux.conf'), 'utf8'); } catch { /* empty */ }
+    const r = td.tmuxConfReport({
+      conf, cliName: CLI_NAME,
+      status: conf === null ? null : ts.sharedStatus({ platform: IS_MAC ? 'darwin' : 'linux', home, conf }),
+      linked: existsSync(join(home, '.tmux', 'termtether.linked')),
+    });
+    for (const l of r.lines) console.log(l);
+  } catch (e) { console.log('  ? tmux config: check failed:', e.message); }
   let lingerValue = null;
   let lingerUser = '';
   if (!IS_MAC) {
@@ -2342,8 +2460,8 @@ else if (cmd === 'doctor') {
     console.log('checking voice audio…');
     open('voice-audio');
     try {
-      const vd = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'voice-doctor.mjs')).href)
-        .catch(() => import(new URL('./mobilebar/voice-doctor.mjs', import.meta.url).href));
+      const vd = await loadMobilebar('voice-doctor.mjs');
+      if (!vd) throw new Error(`mobilebar/voice-doctor.mjs is not installed — run \`${CLI_NAME} update\``);
       const onPath = (c) => String(process.env.PATH || '').split(':').filter(Boolean).some((d) => existsSync(join(d, c)));
       const tmuxEnv = async () => {
         const mod = await loadTmuxSocket();
@@ -2351,7 +2469,7 @@ else if (cmd === 'doctor') {
         const home = homedir();
         const resolved = mod.resolveTmuxSocket({ socket: process.env[mod.SOCKET_ENV_KEY] || readEnv(mod.SOCKET_ENV_KEY) || '', home });
         const kept = (await loadTmuxKept())?.keptTmux(home) || null;
-        const bin = process.env.TT_TMUX || kept || DOCTOR_TMUX_CANDIDATES.find((x) => existsSync(x)) || 'tmux';
+        const bin = process.env.TT_TMUX || kept || (await doctorTmuxCandidates()).find((x) => existsSync(x)) || 'tmux';
         return output(bin, [...resolved.args, 'show-environment', '-g']) || null;
       };
       const env = await tmuxEnv();
@@ -2374,7 +2492,7 @@ else if (cmd === 'doctor') {
       if (r.degraded && cur) cur.failed = true;
     } catch (e) { console.log('  ? terminal units: check failed:', e.message); }
     close();
-    console.log('checking for the ttyd package\'s own listener (TCP :7681)…');
+    console.log('checking for a distro ttyd service (TCP :7681)…');
     open('distro-ttyd');
     try {
       const r = distroTtydCheck();
@@ -2409,6 +2527,15 @@ else if (cmd === 'doctor') {
     if (r.degraded) bad = true;
     if (r.degraded && cur) cur.failed = true;
   } catch (e) { console.log('  ? node runtime: check failed:', e.message); }
+  close();
+  console.log('checking WebRTC (node-datachannel)…');
+  open('webrtc');
+  try {
+    const r = await webrtcCheck();
+    for (const l of r.lines) console.log(l);
+    if (r.degraded) bad = true;
+    if (r.degraded && cur) cur.failed = true;
+  } catch (e) { console.log('  ? WebRTC: check failed:', e.message); }
   if (!IS_MAC) {
     close();
     console.log('checking the proxy unit for TT_CLI…');
@@ -2447,8 +2574,8 @@ else if (cmd === 'doctor') {
   if (!IS_MAC) {
     try {
       open('wsl');
-      const wd = await import(pathToFileURL(join(INSTALL_ROOT, 'mobilebar', 'wsl-doctor.mjs')).href)
-        .catch(() => import(new URL('./mobilebar/wsl-doctor.mjs', import.meta.url).href));
+      const wd = await loadMobilebar('wsl-doctor.mjs');
+      if (!wd) throw new Error(`mobilebar/wsl-doctor.mjs is not installed — run \`${CLI_NAME} update\``);
       const wslExec = (file, args) => outputStatus(file, args, { timeout: 3000 });
       const fetchDate = async () => {
         const r = await fetch(`${AUTH}/`, { method: 'HEAD', signal: AbortSignal.timeout(3000) });
@@ -2470,7 +2597,7 @@ else if (cmd === 'doctor') {
   if (jsonMode) emitJson();
   try {
     const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) && !isUnattended(process.env) && !process.env.TT_DOCTOR_NO_FIX;
-    const fixes = [...doctorFixes({ lingerValue, daemonState, helpersFixable, user: lingerUser, cliName: CLI_NAME, isMac: IS_MAC, termUnit: PATHS.termUnit, selfArgv: [process.execPath, fileURLToPath(import.meta.url)] }), ...wslFixes];
+    const fixes = [...doctorFixes({ lingerValue, daemonState, helpersFixable, hooksFixable, hooksOk: () => hooksNow().every((r) => r.state !== 'missing' && r.state !== 'replaced'), user: lingerUser, cliName: CLI_NAME, isMac: IS_MAC, termUnit: PATHS.termUnit, selfArgv: [process.execPath, fileURLToPath(import.meta.url)] }), ...wslFixes];
     let closed = false;
     const done = await offerDoctorFixes({
       fixes, interactive,
@@ -2570,5 +2697,5 @@ else if (cmd === '--help' || cmd === '-h' || cmd === 'help') { console.log(topUs
 else { console.error(topUsage()); process.exit(2); }
 
 function topUsage() {
-  return `usage: ${CLI_NAME} <login <handle> [--owner you@example.com] [--accept-new-owner] [--accept-new-oidc] [--accept-bind-change] | enroll [--session] [--owner you@example.com] | owner <link [--force]|refresh|unlink|status> | share <add [--role co-owner|standard|read-only] [--notify] <email:x|github:x>|role <email:x|github:x> <role>|rm <email:x|github:x>|ls> | identity [--words|--qr|--pair|--json] | fingerprint (same as identity) | verify <on|off|status|delete> | collab <setup|off|peers|trust|forget|ls|show|watch|purge> | local <on [--port N]|off|open [--print]|status|rotate> | quickstart [status|--rearm] | sync <status|requests|confirm <handle>|remove <handle>|admit <fingerprint>|on|off> | box-mcp [--daemon|audit|install|enable|disable|status|register|unregister] | fleet <wait <task_id>...|watch> [--json] | status | doctor [--ack-restore] [--json] | cert | update | repair | uninstall [--yes] [--keep-config] [--purge] [--undo-outside]>\n  termtether.io uses the termtether command; termtether.dev uses termtether-dev\n  enroll reads the setup ticket from stdin. A terminal prompts for it and does not echo it.\n  uninstall removes this product's units and files. It asks before removing ~/.config. --yes skips that question and undoes outside changes recorded in outside-changes.tsv. --keep-config leaves ~/.config. --purge also removes shared helpers when no other TermTether product is installed. --undo-outside also removes the Claude Code and Codex CLIs that ledger recorded. Without that flag those CLIs are kept.\n\n${registerHelpLine(CLI_NAME)}\n  ${CLI_NAME} box-mcp --help     every box-mcp word`;
+  return `usage: ${CLI_NAME} <login <handle> [--owner you@example.com] [--accept-new-owner] [--accept-new-oidc] [--accept-bind-change] | enroll [--session] [--owner you@example.com] | owner <link [--force]|refresh|unlink|status> | share <add [--role co-owner|standard|read-only] [--notify] <email:x|github:x>|role <email:x|github:x> <role>|rm <email:x|github:x>|ls> | identity [--words|--qr|--pair|--json] | fingerprint (same as identity) | verify <on|off|status|delete> | collab <setup|off|peers|trust|forget|ls|show|watch|purge> | local <on [--port N]|off|open [--print]|status|rotate> | highlights [status|--rearm] | sync <status|requests|confirm <handle>|remove <handle>|admit <fingerprint>|on|off> | chat <status|retention <days>|opt-out <on|off>> | box-mcp [--daemon|audit|install|enable|disable|status|register|unregister] | fleet <wait <task_id>...|watch> [--json] | status | doctor [--ack-restore] [--json] | cert | update | repair | uninstall [--yes] [--keep-config] [--purge] [--undo-outside]>\n  termtether.io uses the termtether command; termtether.dev uses termtether-dev\n  enroll reads the setup ticket from stdin. A terminal prompts for it and does not echo it.\n  uninstall removes this product's units and files. It asks before removing ~/.config. --yes skips that question and undoes outside changes recorded in outside-changes.tsv. --keep-config leaves ~/.config. --purge also removes shared helpers when no other TermTether product is installed. --undo-outside also removes the Claude Code and Codex CLIs that ledger recorded. Without that flag those CLIs are kept.\n\n${registerHelpLine(CLI_NAME)}\n  ${CLI_NAME} box-mcp --help     every box-mcp word`;
 }

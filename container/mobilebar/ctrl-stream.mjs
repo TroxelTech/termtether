@@ -18,10 +18,11 @@ export function boxMemory() {
 export const CTRL_BOX_BUF_MAX = ctrlBoxBufMax(boxMemory());
 export const CTRL_UPLOAD_IDLE_MS = 60 * 1000;
 
-export function createUploadBody() {
+export function createUploadBody(onEmpty = () => {}) {
   let ctl = null, closed = false;
   const stream = new ReadableStream({
     start(c) { ctl = c; },
+    pull() { onEmpty(); },
     cancel() { closed = true; },
   }, new ByteLengthQueuingStrategy({ highWaterMark: 0 }));
   return {

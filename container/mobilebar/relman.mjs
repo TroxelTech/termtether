@@ -67,7 +67,10 @@ function check({ raw, sig, pub, tier, minVersion = '', payloadSha256 = null, req
     return fail('bad-signature', String((e && e.message) || e));
   }
   if (!sigOk) return fail('bad-signature');
+  return readFields({ raw, base, minVersion, payloadSha256, requirePayload, now });
+}
 
+function readFields({ raw, base, minVersion, payloadSha256, requirePayload, now }) {
   let j;
   try { j = JSON.parse(docBytes(raw).toString('utf8')); } catch (e) { return fail('bad-json', String((e && e.message) || e)); }
   if (!j || typeof j !== 'object' || Array.isArray(j)) return fail('bad-json');
@@ -108,6 +111,14 @@ function check({ raw, sig, pub, tier, minVersion = '', payloadSha256 = null, req
     ok: true, reason: '', detail: '',
     release: { v: j.v, tier: base, version, sha256, size: Number(j.size) || 0, issued: String(j.issued) },
   };
+}
+
+// SAFETY: Only for bytes whose signature the caller verified against the pinned release key; anything else must use verifyRelease.
+export function readVerifiedRelease({ raw, tier, minVersion = '', payloadSha256 = null, now = Date.now() } = {}) {
+  if (!raw || !raw.length) return fail('no-manifest');
+  const base = String(tier || '').toLowerCase();
+  if (!base) return fail('no-tier');
+  return readFields({ raw, base, minVersion, payloadSha256, requirePayload: true, now });
 }
 
 export function verifyRelease(opts) {

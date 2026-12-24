@@ -21,6 +21,7 @@ export function createLeasePool(max) {
 export function parseLeaseFrame(m) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
   const keys = Object.keys(m);
+  if (keys.length === 3 && keys.includes('type') && keys.includes('app') && keys.includes('ui') && m.type === 'bg' && m.app === true && m.ui === true) return 'ui';
   if (keys.length === 2 && keys.includes('type') && keys.includes('app') && m.type === 'bg' && m.app === true) return 'app';
   if (keys.length !== 1 || keys[0] !== 'type') return null;
   return m.type === 'bg' || m.type === 'fg' ? m.type : null;

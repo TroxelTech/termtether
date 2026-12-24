@@ -64,7 +64,7 @@ export const storedPushSubs = (list, opts) =>
 
 export function pushOwnerOnlyKind(m) {
   if (!m || typeof m !== 'object') return '';
-  if (m.ownerOnly === 'pin-alarm' || m.ownerOnly === 'sign-out-all' || m.ownerOnly === 'collab') return m.ownerOnly;
+  if (m.ownerOnly === 'pin-alarm' || m.ownerOnly === 'sign-out-all' || m.ownerOnly === 'collab' || m.ownerOnly === 'social') return m.ownerOnly;
   if (m.tag === 'tt-pin-alarm') return 'pin-alarm';
   if (m.tag === 'tt-sign-out-all') return 'sign-out-all';
   return '';

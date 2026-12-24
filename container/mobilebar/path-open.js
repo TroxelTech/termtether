@@ -158,7 +158,7 @@
       const mk = (tag, css, text) => { const n = document.createElement(tag); n.style.cssText = css; if (text) n.textContent = text; return n; };
       try {
         const old = document.getElementById('tt-path-confirm'); if (old) old.remove();
-        el = mk('div', 'position:fixed;left:50%;bottom:72px;transform:translateX(-50%);z-index:2147483600;box-sizing:border-box;width:min(92vw,460px);display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:10px;background:#1d2029;color:#e6e6e6;border:1px solid #333a47;box-shadow:0 6px 24px rgba(0,0,0,.45);font:14px/1.35 system-ui,sans-serif');
+        el = mk('div', 'position:fixed;left:50%;bottom:72px;transform:translateX(-50%);z-index:2147483647;box-sizing:border-box;width:min(92vw,460px);display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:10px;background:#1d2029;color:#e6e6e6;border:1px solid #333a47;box-shadow:0 6px 24px rgba(0,0,0,.45);font:14px/1.35 system-ui,sans-serif');
         el.id = 'tt-path-confirm'; el.className = 'tt-bar'; el.setAttribute('role', 'alertdialog');
         const row = mk('label', 'display:flex;gap:8px;align-items:center' + (jailed ? ';opacity:.6' : ''));
         box = mk('input', 'margin:0;width:16px;height:16px'); box.type = 'checkbox'; box.checked = false; box.disabled = jailed;
@@ -256,7 +256,7 @@
       fetch('/__termtether/pathstat', {
         method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ c: p.cands, cid: p.cid, x: p.x, y: p.y }),
-      }).then((r) => r.json()).then((d) => {
+      }).then((r) => { if (r.status === 503) throw new Error('http 503'); return r.json(); }).then((d) => {
         cache.put(p.key, d && d.ok ? d : null, Date.now());
         if (p.key === hoverKey) setHover(!!(d && d.ok));
         const w = late.get(p.key); late.delete(p.key);

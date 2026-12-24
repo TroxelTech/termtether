@@ -44,13 +44,15 @@ export function scopeRunner({ platform = '', env = {}, exists = () => false } = 
   return [...(env.TT_SYSTEMD_RUN ? [env.TT_SYSTEMD_RUN] : []), ...SYSTEMD_RUN_CANDIDATES].find((p) => exists(p)) || '';
 }
 
+export const SCOPE_WEIGHTS = Object.freeze(['-p', 'CPUWeight=200', '-p', 'IOWeight=200']);
+
 export function spawnPlan({ tmux, argv, cmd = argv, runner = '', id = '' }) {
   if (!runner || !startsServer(cmd)) return { file: tmux, args: argv, scoped: false };
   const unit = `termtether-tmux-${String(id).replace(/[^A-Za-z0-9_-]/g, '') || 'server'}`;
   return {
     file: runner,
     args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`,
-      '--description=termtether tmux server (started for the proxy, outside its cgroup)', '--', tmux, ...argv],
+      '--description=termtether tmux server (started for the proxy, outside its cgroup)', ...SCOPE_WEIGHTS, '--', tmux, ...argv],
     scoped: true,
   };
 }

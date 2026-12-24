@@ -304,7 +304,7 @@ function settingsHarness({ owner, parent } = {}) {
     onTap: (btn, fn) => { btn._click = fn; },
     twoTap: null,
     isOwnerUi: () => owner === true,
-    ownerUiShows: (key, isOwner) => isOwner === true || ['share', 'signOutAll', 'boxSettings', 'updates', 'notifs', 'usage', 'telemetry', 'feedback', 'aiModel', 'aiFix', 'aiRead', 'collab', 'agents', 'channels', 'boxMcp'].indexOf(key) < 0,
+    ownerUiShows: (key, isOwner) => isOwner === true || ['share', 'signOutAll', 'boxSettings', 'updates', 'notifs', 'telemetry', 'feedback', 'aiModel', 'aiFix', 'aiRead', 'collab', 'agents', 'channels', 'boxMcp'].indexOf(key) < 0,
   };
   over.twoTap = new Function('onTap', 'toast', 'setTimeout', 'clearTimeout', grab(TB, 'twoTap') + '\nreturn twoTap;')(
     over.onTap, over.toast, over.setTimeout, over.clearTimeout);

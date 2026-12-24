@@ -1,6 +1,7 @@
 
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { foldIdentity } from './ident-fold.mjs';
+import { issuedAt, timeProblem } from './session-claims.mjs';
 
 export const HDN_TYP = 'tt-hdn';
 
@@ -48,7 +49,7 @@ function verifySig(hdr, parts, key) {
   } catch { return false; }
 }
 
-function verifyInner(tok, { issuer, auds, keys, now, idClaim, onUnknownKid }) {
+function verifyInner(tok, { issuer, auds, keys, now, idClaim, onUnknownKid, onBadTime }) {
   const d = decodeJwt(tok);
   if (!d) return null;
   // SAFETY: A bind wrapper is never accepted as the identity itself; only the third-party-signed inner token names the user.
@@ -64,13 +65,17 @@ function verifyInner(tok, { issuer, auds, keys, now, idClaim, onUnknownKid }) {
   const want = auds instanceof Set ? auds : new Set(auds || []);
   if (!got.some((a) => want.has(String(a)))) return null;
   const ts = Number(now) || Math.floor(Date.now() / 1000);
-  const exp = Number(d.payload.exp);
+  const bad = timeProblem(d.payload, ts);
+  if (bad && typeof onBadTime === 'function') onBadTime(bad);
   // SAFETY: exp is required and must be finite, so a token without a usable expiry cannot stay valid forever.
-  if (d.payload.exp == null || !Number.isFinite(exp) || ts > exp) return null;
-  if (d.payload.nbf && ts + 60 < Number(d.payload.nbf)) return null;
+  if (!Number.isFinite(d.payload.exp) || ts > d.payload.exp) return null;
+  if (d.payload.nbf != null && !(Number.isFinite(d.payload.nbf) && ts + 60 >= d.payload.nbf)) return null;
+  // SAFETY: a token dated more than 5 minutes ahead is refused until its date comes near, so it cannot be used now to pass sign-out-all cutoffs.
+  const iat = issuedAt(d.payload, ts);
+  if (iat === null) return null;
   const sub = oidcIdentity(d.payload, idClaim);
   if (!sub) return null;
-  return { sub, iat: Number(d.payload.iat) || 0 };
+  return { sub, iat };
 }
 
 export function verifyAccessToken(tok, opts = {}) {
@@ -91,9 +96,8 @@ export function verifyAccessToken(tok, opts = {}) {
       // SAFETY: When the box knows its own origin, the wrapper's aud must equal it exactly, so a wrapper minted for another box's origin is refused.
       if (hdnAud && String(d.payload.aud || '') !== hdnAud) return null;
       const ts = Number(opts.now) || Math.floor(Date.now() / 1000);
-      const wexp = Number(d.payload.exp);
       // SAFETY: The wrapper's own exp is required too, so a wrapper cannot outlive its validity by riding the inner token.
-      if (d.payload.exp == null || !Number.isFinite(wexp) || ts > wexp) return null;
+      if (!Number.isFinite(d.payload.exp) || ts > d.payload.exp) return null;
       return verifyInner(d.payload.at, opts);
     }
     if (d.payload.typ !== HDN_TYP || typeof d.payload.at !== 'string') return null;

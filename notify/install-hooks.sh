@@ -95,6 +95,10 @@ rewrite_claude_hooks() {
           (.hooks.Stop // []) as $n
           | if ([ $n[]? | .. | objects | .command? // empty ] | index($cmd)) != null then $n
             else $n + [{hooks:[{type:"command", command:$cmd}]}] end)
+      | .hooks.PermissionRequest = (
+          (.hooks.PermissionRequest // []) as $n
+          | if ([ $n[]? | .. | objects | .command? // empty ] | index($cmd)) != null then $n
+            else $n + [{hooks:[{type:"command", command:$cmd}]}] end)
       | .hooks.SessionEnd = (
           (.hooks.SessionEnd // []) as $n
           | if ([ $n[]? | .. | objects | .command? // empty ] | index($opt)) != null then $n
@@ -105,6 +109,7 @@ rewrite_claude_hooks() {
       hooks: {
         Notification: [{hooks:[{type:"command", command:$cmd}]}],
         Stop: [{hooks:[{type:"command", command:$cmd}]}],
+        PermissionRequest: [{hooks:[{type:"command", command:$cmd}]}],
         SessionEnd: [{hooks:[{type:"command", command:$opt}]}]
       }
     }' > "$settings"

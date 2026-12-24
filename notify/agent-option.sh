@@ -18,7 +18,7 @@ live_harness() {
       (try fromjson catch empty)
       | select(type == "object" and .pane == $p and .server_pid == $pid)
       | select(.harness == "claude" or .harness == "codex" or .harness == "grok")
-      | select(.state == "idle" or .state == "working" or .state == "needs-approval" or .state == "waiting-input" or .state == "ended")
+      | select(.state == "idle" or .state == "working" or .state == "needs-approval" or .state == "waiting-input" or .state == "limited" or .state == "ended")
       | [.harness, .state, (.session // "")] | @tsv
     ' 2>/dev/null | tail -n 1 || true
   )"
@@ -80,10 +80,18 @@ tt_outer_agent() {
     }
     { p = $1; pp[p] = $2; kids[$2] = kids[$2] " " p; $1 = ""; $2 = ""; args[p] = $0 }
     END {
-      found = ""
+      found = ""; near = ""
+      p = start; hops = 0
+      while (p != "" && p + 0 > 1 && (p in args) && hops < 64) {
+        w = who(args[p])
+        if (w == "|") break
+        if (w != "") { if (near == "") near = " " p; if (mode != "pane") found = w }
+        if (p + 0 == stop + 0) break
+        p = pp[p]; hops++
+      }
       if (mode == "pane") {
         # Breadth first from the pane process: the first agent found is the shallowest.
-        if (!(stop in args)) { print ""; exit }
+        if (!(stop in args)) { print near; exit }
         q[1] = stop; head = 1; tail = 1
         while (head <= tail && tail < 4096) {
           p = q[head]; head++
@@ -94,17 +102,8 @@ tt_outer_agent() {
           m = split(kids[p], c, " ")
           for (j = 1; j <= m; j++) { tail++; q[tail] = c[j] }
         }
-        print found; exit
       }
-      p = start; hops = 0
-      while (p != "" && p + 0 > 1 && (p in args) && hops < 64) {
-        w = who(args[p])
-        if (w == "|") break
-        if (w != "") found = w
-        if (p + 0 == stop + 0) break
-        p = pp[p]; hops++
-      }
-      print found
+      print found near
     }' 2>/dev/null || true
 }
 
@@ -121,6 +120,7 @@ case "$op" in
     if [ -n "${GROK_HOOK_EVENT:-}" ] && [ "$name" != grok ]; then exit 0; fi
     ppane="$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)"
     if [ "$name" = codex ]; then outer="$(tt_outer_agent "$ppane" pane)"; else outer="$(tt_outer_agent "$ppane")"; fi
+    outer="${outer%% *}"
     case "$outer" in
       "$name"|'?') ;;
       '') [ "$name" = claude ] && exit 0 ;;

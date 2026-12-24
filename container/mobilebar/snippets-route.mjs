@@ -7,7 +7,7 @@ import { isMcpRequest } from './mcp-token.mjs';
 const snippetStore = createSnippetStore({ file: `${CONFIG_DIR}/snippets.json` });
 
 export function serveSnippets(req, res) {
-  if (req.method === 'POST') return readJsonBody(req, (m) => mcpGate(req, res, m) || json(res, snippetStore.apply(m)));
+  if (req.method === 'POST') return readJsonBody(req, res, (m) => mcpGate(req, res, m) || json(res, snippetStore.apply(m)));
   json(res, { snippets: snippetStore.read() });
 }
 

@@ -2,8 +2,9 @@
 import { displayWidth } from './display-width.mjs';
 
 const URLCH = /[\w.~:/?#[\]@!$&'()*+,;=%-]/;
-const URL_RUN = /(?:https?:\/\/|www\.)(?:[^\s"'`<>()[\]{}]|\([^\s"'`<>()[\]{}]*\))+/g;
-const MD_LINK = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s]|\([^()\s]*\))+)\)/g;
+const URL_RUN = /(?:https?:\/\/|www\.)(?:[^\s"'`<>()[\]{}\u2500-\u257f]|\([^\s"'`<>()[\]{}\u2500-\u257f]*\))+/g;
+const MD_LINK = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s\u2500-\u257f]|\([^()\s\u2500-\u257f]*\))+)\)/g;
+const BOX_EDGE = /[\u2500-\u257f]/;
 const MD_WRAPPED = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s]|\([^()\s]*\)?)*)$/;
 const ROW_SCHEME = /https?:\/\/|www\.|\]\(https?/i;
 
@@ -88,7 +89,7 @@ export function linkTargetOnLine(line, col, opts) {
   for (const m of s.matchAll(URL_RUN)) {
     const a = m.index, b = a + m[0].length;
     if (i < a || i >= b) continue;
-    if (b >= s.length) return { ask: true };
+    if (b >= s.length || BOX_EDGE.test(s[b])) return { ask: true };
     const url = safeOpenUrl(m[0]);
     return url ? { url } : null;
   }

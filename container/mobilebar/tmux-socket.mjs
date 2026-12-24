@@ -1,4 +1,6 @@
 
+import { withoutBoxArg } from './box-arg.mjs';
+
 export const SOCKET_ENV_KEY = 'TT_TMUX_SOCKET';
 
 export const SOCKET_NAME_RE = /^[A-Za-z0-9._-]{1,32}$/;
@@ -49,10 +51,7 @@ export function resolveTmuxSocket({ socket = '', home = '' } = {}) {
 }
 
 export function withSocketArg(url, socket) {
-  const s = String(url || '');
-  const q = s.indexOf('?');
-  const base = q < 0 ? s : s.slice(0, q);
-  const parts = (q < 0 ? '' : s.slice(q + 1)).split('&').filter((p) => p && !/^arg=sock(?::|%3a)/i.test(p));
+  const { base, parts } = withoutBoxArg(url, 'sock');
   const name = normaliseSocket(socket);
   if (name) parts.push('arg=sock:' + name);
   return parts.length ? `${base}?${parts.join('&')}` : base;

@@ -1,5 +1,5 @@
 import { JSON_HEADERS, jsonFail } from './http-util.mjs';
-import { tmuxRun } from './tmux.mjs';
+import { tmuxRun, tmuxErrorFrom } from './tmux.mjs';
 import { paneIdOk } from './pane-target.mjs';
 import { registerRoutes } from './route-registry.mjs';
 
@@ -67,7 +67,10 @@ export function serveCapture(req, res, run = tmuxRun) {
   if (q.error) return jsonFail(res, 400, q.error);
   run(captureArgv(q), (err, out) => {
     const tooBig = err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-    if (err && !tooBig) return jsonFail(res, 404, 'no-pane', { tag: 'capture', err });
+    if (err && !tooBig) {
+      const code = tmuxErrorFrom(err, ['capture-pane']).code;
+      return code === 'pane-gone' || code === 'no-server' ? jsonFail(res, 404, 'no-pane', { tag: 'capture', err }) : jsonFail(res, 500, 'tmux', { tag: 'capture', err });
+    }
     const text = capCaptureText(selectCaptureLines(out, q));
     res.writeHead(200, TEXT_HEADERS);
     res.end(text);

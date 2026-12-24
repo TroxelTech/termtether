@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import '../scratch-home.mjs';
 import { callerIsOwner, eventForGuest, RELAYED_NO_CALLER } from './owner-guard.mjs';
 import { createEventBus } from './event-bus.mjs';
 import { createSseRegistry } from './sse-registry.mjs';
+import { createCtrlEvents } from './ctrl-events.mjs';
 import { normSub, evalSub } from './authz.mjs';
 import { foldSubject } from './ident-fold.mjs';
 import { JSON_HEADERS } from './http-util.mjs';
@@ -66,6 +68,34 @@ test('the live stream: notifs lists never reach a guest; an agent event loses it
   assert.deepEqual(g.map((f) => f.type), ['event', 'automode', 'openfiles'], 'no notifs frame for a guest');
   assert.deepEqual(g[0], { type: 'event', win: 'main:1', winName: 'api', kind: 'stop', ts: 3 });
   assert.ok(!guest.res.written.join('').includes('secret'), 'nothing owner-only on the guest\'s wire');
+});
+
+test('chat: the owner\'s stream and ctrl channel get the sender and message id; a guest, co-owner or unverified caller gets nothing on either', async () => {
+  const events = createCtrlEvents();
+  const sseClients = createSseRegistry();
+  const h = createEventBus({
+    sseClients, JSON_HEADERS,
+    serveWindowsData: async () => WINDOWS, pruneNotifsWith: () => {}, notifList: () => NOTIFS,
+    autoModeOn: () => true, readAutoSums: () => SUMS,
+    liveSessions: { track: () => () => {} }, ownerSubs: () => OWNER_SET, events,
+  });
+  const owner = subscriber({ tls: true, subject: 'github:Owner' });
+  const guests = [subscriber({ tls: true, subject: 'github:friend' }), subscriber({ relayedSub: RELAYED_NO_CALLER }), subscriber({ tls: true })];
+  for (const s of [owner, ...guests]) h.serveEvents(s.req, s.res);
+  await settle();
+  const ctrl = { owner: [], friend: [], none: [] };
+  events.subscribe((f) => ctrl.owner.push(f), 'github:owner');
+  events.subscribe((f) => ctrl.friend.push(f), 'github:friend');
+  events.subscribe((f) => ctrl.none.push(f), '');
+  for (const s of [owner, ...guests]) s.res.written.length = 0;
+  h.sseBroadcast({ type: 'chat', what: 'message', from: 7, id: '01JABC', text: 'secret words' });
+  h.sseBroadcast({ type: 'chat', what: 'presence' });
+  h.sseBroadcast({ type: 'social', state: 'on' });
+  assert.deepEqual(frames(owner.res).map((f) => f.type + ':' + (f.what || '')), ['chat:message', 'chat:presence', 'social:']);
+  for (const g of guests) assert.deepEqual(g.res.written, [], 'a guest stream carries no chat or social frame');
+  assert.deepEqual(ctrl.owner, [{ type: 'box-event', what: 'chat', kind: 'message', from: 7, id: '01JABC' }, { type: 'box-event', what: 'chat', kind: 'presence' }]);
+  assert.deepEqual(ctrl.friend, []);
+  assert.deepEqual(ctrl.none, []);
 });
 
 test('relayed subscribers are judged the same way; no verified caller is a guest (fail closed)', async () => {

@@ -300,8 +300,21 @@ self.addEventListener('push', (event) => {
   }));
 });
 
-// Tapping the notification (or an action) deep-links into the app — the toolbar reads ?win= and
-// switches to that window. Reuses an open window if any.
+// Hand the tap to the page in an open window, which switches there without a reload: a navigation would drop the
+// live connection and whatever is typed and not sent. The page answers on the port. No answer in TAP_MS (no toolbar
+// there yet, or an older one) is false, and the window is navigated instead.
+const TAP_MS = 2500;
+function _ttHandTap(c, win, play) {
+  return new Promise((done) => {
+    const ch = new MessageChannel();
+    const end = (ok) => { clearTimeout(t); try { ch.port1.close(); } catch (e) {} done(ok); };
+    const t = setTimeout(() => end(false), TAP_MS);
+    ch.port1.onmessage = () => end(true);
+    try { c.postMessage({ type: 'tt-win', win, play }, [ch.port2]); } catch (e) { end(false); }
+  });
+}
+// Tapping the notification (or an action) deep-links into the app: an open window of that box takes the tap
+// (_ttHandTap), else the toolbar reads ?win= after a navigation. Reuses an open window if any.
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
@@ -309,7 +322,15 @@ self.addEventListener('notificationclick', (event) => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const handle = data.handle || (all[0] && _ttHandleFromClient(all[0])) || '';
     const url = _ttClickUrl({ ...data, handle: handle }, event.action);
-    for (const c of all) { try { await c.focus(); if (data.win && 'navigate' in c) await c.navigate(url); return; } catch (e) {} }
+    // A window already on this box first: another box's page could only be navigated.
+    const here = (c) => !handle || _ttHandleFromClient(c) === handle;
+    for (const c of [...all.filter(here), ...all.filter((x) => !here(x))]) {
+      try {
+        await c.focus();
+        if (data.win && !(here(c) && await _ttHandTap(c, data.win, event.action === 'play')) && 'navigate' in c) await c.navigate(url);
+        return;
+      } catch (e) {}
+    }
     await self.clients.openWindow(_ttTopUrl(url, self.location.hostname));
   })());
 });

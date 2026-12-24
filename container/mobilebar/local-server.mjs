@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { guardRequest, JSON_HEADERS, safeEqual } from './http-util.mjs';
+import { BodyError, guardRequest, JSON_HEADERS, readBody, replyBodyError, safeEqual } from './http-util.mjs';
 import { LOCAL_HOST, NONCE_RE, SESSION_TTL_MS, checkSession, checkToken, mintSession, newSessionKey, proofFor, readLocalState, readToken, redeemCode, revokeSessions } from './local-mode.mjs';
 import { APP_CSP, APP_JS, assembleLocalApp, defaultLocalAssets, publicFields } from './local-page.mjs';
 
@@ -78,6 +78,12 @@ function send(res, status, headers, body) {
   res.end(body);
 }
 const sendJson = (res, status, o) => send(res, status, JSON_HEADERS, JSON.stringify(o));
+function bodyFail(res, e, log) {
+  if (e instanceof BodyError) return replyBodyError(res, e);
+  try { log(`[termtether/local] body route FAILED: ${e && e.message}`); } catch { /* empty */ }
+  if (!res.headersSent) return sendJson(res, 500, { ok: false, error: 'internal' });
+  res.destroy();
+}
 
 function hostHeaderCount(req) {
   let n = 0;
@@ -126,19 +132,15 @@ export function createLocalHandler({ authority, token, redeem, session, offer = 
     if (path === '/__local/boot.js') return get ? send(res, 200, { 'content-type': 'text/javascript; charset=utf-8' }, BOOT_JS) : only('GET');
     if (path === '/__local/redeem') {
       if (req.method !== 'POST') return only('POST');
-      let body = '';
-      let over = false;
-      req.setEncoding('utf8');
-      req.on('data', (c) => { body += c; if (body.length > MAX_REDEEM_BODY) { over = true; req.destroy(); } });
-      req.on('error', () => {});
-      req.on('end', () => {
-        if (over) return;
-        let code = '';
-        try { code = String(JSON.parse(body).code || ''); } catch { /* empty */ }
+      readBody(req, { max: MAX_REDEEM_BODY, json: true }).catch((e) => {
+        if (e.status === 413) throw e;
+        return null;
+      }).then((m) => {
+        const code = m && typeof m === 'object' ? String(m.code || '') : '';
         const t = token();
         if (!t || !redeem(code)) return sendJson(res, 403, { ok: false, error: 'expired or used', message: expired });
         return send(res, 200, { ...JSON_HEADERS, 'set-cookie': sessionCookie(cookieName, session.mint(t)) }, JSON.stringify({ ok: true }));
-      });
+      }).catch((e) => bodyFail(res, e, log));
       return;
     }
     const t = token();
@@ -193,20 +195,10 @@ export function createLocalHandler({ authority, token, redeem, session, offer = 
     if (path === OFFER_PATH) {
       if (req.method !== 'POST') return only('POST');
       if (typeof offer !== 'function') return sendJson(res, 503, { ok: false, error: 'rtc-off' });
-      const chunks = [];
-      let size = 0;
-      let over = false;
-      req.on('data', (c) => {
-        if (over) return;
-        size += c.length;
-        if (size > MAX_OFFER_BODY) { over = true; chunks.length = 0; sendJson(res, 413, { ok: false, error: 'too-large' }); req.resume(); return; }
-        chunks.push(c);
-      });
-      req.on('error', () => {});
-      req.on('end', async () => {
-        if (over) return;
-        let m = null;
-        try { m = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* empty */ }
+      readBody(req, { max: MAX_OFFER_BODY, json: true }).catch((e) => {
+        if (e.status === 413) throw e;
+        return null;
+      }).then(async (m) => {
         if (!stillAdmitted()) return sendJson(res, 403, { ok: false, error: 'session', message: expired });
         if (!m || typeof m !== 'object' || typeof m.sdp !== 'string' || !m.sdp) return sendJson(res, 400, { ok: false, error: 'bad-offer' });
         try {
@@ -216,7 +208,7 @@ export function createLocalHandler({ authority, token, redeem, session, offer = 
           try { log(`[termtether/local] offer FAILED: ${e && e.message}`); } catch { /* empty */ }
           return sendJson(res, 500, { ok: false, error: 'offer-failed' });
         }
-      });
+      }).catch((e) => bodyFail(res, e, log));
       return;
     }
     return sendJson(res, 404, { ok: false, error: 'no such endpoint' });

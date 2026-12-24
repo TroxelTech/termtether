@@ -6,9 +6,12 @@ for _f in /etc/termtether/site.env "$CFGDIR/site.env" /etc/termtether/notify.env
   # shellcheck disable=SC1090
   [ -f "$_f" ] && . "$_f"
 done
-if [ -f "$CFGDIR/relay.env" ]; then
-  [ -n "${TT_HANDLE:-}" ] || TT_HANDLE="$(sed -n 's/^TT_HANDLE=//p' "$CFGDIR/relay.env" | head -1)"
-  [ -n "${RELAY_BASE_DOMAIN:-}" ] || RELAY_BASE_DOMAIN="$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$CFGDIR/relay.env" | head -1)"
+helper="$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/../notify/termtether-product-dirs.sh"
+# shellcheck source=../notify/termtether-product-dirs.sh
+[ -f "$helper" ] && . "$helper"
+if [ -f "$CFGDIR/relay.env" ] && command -v tt_env_get >/dev/null 2>&1; then
+  [ -n "${TT_HANDLE:-}" ] || TT_HANDLE="$(tt_env_get "$CFGDIR/relay.env" TT_HANDLE)"
+  [ -n "${RELAY_BASE_DOMAIN:-}" ] || RELAY_BASE_DOMAIN="$(tt_env_get "$CFGDIR/relay.env" RELAY_BASE_DOMAIN)"
 fi
 BASE_URL="${TT_BASE_URL:-}"
 [ -z "$BASE_URL" ] && [ -n "${TT_HANDLE:-}" ] && [ -n "${RELAY_BASE_DOMAIN:-}" ] && BASE_URL="https://sh.${RELAY_BASE_DOMAIN}/${TT_HANDLE}"
@@ -20,10 +23,7 @@ mkdir -p "$SHARE_DIR"
 if [ $# -eq 0 ]; then
   body="$(jq -nc --arg p "$PWD" --arg pane "${TMUX_PANE:-}" '{path:$p,pane:$pane}' 2>/dev/null)"
   sock=""
-  helper="$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/../notify/termtether-product-dirs.sh"
-  if [ -f "$helper" ]; then
-    # shellcheck source=../notify/termtether-product-dirs.sh
-    . "$helper"
+  if command -v tt_proxy_socket_for >/dev/null 2>&1; then
     sock="$(tt_proxy_socket_for "$CFGDIR")" || sock=""
   fi
   if [ -n "$body" ] && [ -n "$sock" ] && curl -fsS -m3 --unix-socket "$sock" -X POST -H 'content-type: application/json' \
@@ -40,6 +40,17 @@ jail="$(printf '%s' "${TT_FS_JAIL:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lo
 case "$jail" in 1|on|true|yes) jail=1 ;; *) jail= ;; esac
 jail_home="$(readlink -f "$HOME" 2>/dev/null || printf '%s' "$HOME")"
 in_home() { [ "$jail_home" = / ] || [ "$1" = "$jail_home" ] || case "$1" in "$jail_home"/*) true ;; *) false ;; esac; }
+urlenc() {
+  local LC_ALL=C s="$1" i c n h out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      [A-Za-z0-9_.~-]) out+="$c" ;;
+      *) printf -v n '%d' "'$c"; printf -v h '%%%02X' $((n & 255)); out+="$h" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 for f in "$@"; do
   if [ ! -e "$f" ]; then echo "not found: $f" >&2; continue; fi
   real=$(readlink -f "$f")
@@ -48,6 +59,6 @@ for f in "$@"; do
     echo "dl: warning: $real is outside \$HOME and TT_FS_JAIL is on here, so this link will answer 403 (copy it under \$HOME to share it)" >&2
   fi
   ln -sfn "$real" "$SHARE_DIR/$base"
-  enc=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$base")
+  enc="$(urlenc "$base")"
   echo "${BASE_URL}/files/$enc"
 done

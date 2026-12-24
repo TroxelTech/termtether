@@ -10,7 +10,7 @@
   try { const v = window.localStorage.getItem(SORT_KEY); if (SORTS.indexOf(v) >= 0) sortBy = v; } catch (e) {}
   const NOWARN_KEY = 'ttFilesNoDeleteWarn';
   let clip = null, dragging = null;
-  let busy = false, asking = false;
+  let busy = false, asking = false, modal = 0;
   function exclusive(work) {
     if (busy) return false;
     busy = true;
@@ -34,18 +34,19 @@
         if (!ov) return;
         const r = ok ? { value: inp ? inp.value.trim() : '', checked: !!(ck && ck.checked) } : null;
         if (ov.parentNode) ov.parentNode.removeChild(ov);
-        ov = null;
+        ov = null; modal--;
         try { if (back && back.focus) back.focus(); } catch (e) {}
         resolve(r);
       };
       const okB = h('button', { class: 'ttfbtn' + (o.danger ? ' ttfdanger' : ''), type: 'button', text: o.ok, on: { click: () => { if (!inp || inp.value.trim()) finish(true); } } });
-      const noB = h('button', { class: 'ttfbtn', type: 'button', text: 'Cancel', on: { click: () => finish(false) } });
+      const noB = h('button', { class: 'ttfbtn', type: 'button', text: o.cancel || 'Cancel', on: { click: () => finish(false) } });
       if (o.value != null) {
         inp = h('input', { type: 'text', attrs: { 'aria-label': o.label || o.title, autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' }, on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); okB.click(); } } } });
         inp.value = o.value;
       }
       if (o.check) ck = h('input', { type: 'checkbox' });
-      const stops = [inp, ck, noB, okB].filter(Boolean);
+      const linesEl = h('div', { class: 'ttfdd', attrs: Object.assign({ id: id + 'd' }, o.scroll ? { tabindex: '0', role: 'group', 'aria-labelledby': id + 't' } : {}) }, ...(o.lines || []).map((l) => h('div', { text: l })));
+      const stops = [o.scroll ? linesEl : null, inp, ck, noB, okB].filter(Boolean);
       ov = h('div', {
         class: 'ttfov',
         on: {
@@ -61,12 +62,12 @@
         },
       }, h('div', { class: 'ttfdlg', attrs: { role: o.danger ? 'alertdialog' : 'dialog', 'aria-modal': 'true', 'aria-labelledby': id + 't', 'aria-describedby': id + 'd' } },
         h('div', { class: 'ttfdt', text: o.title, attrs: { id: id + 't' } }),
-        h('div', { class: 'ttfdd', attrs: { id: id + 'd' } }, ...(o.lines || []).map((l) => h('div', { text: l }))),
+        linesEl,
         inp,
         ck ? h('label', { class: 'ttfdck' }, ck, h('span', { text: o.check })) : null,
         h('div', { class: 'ttfdb' }, noB, okB)));
       css();
-      document.body.appendChild(ov);
+      document.body.appendChild(ov); modal++;
       const first = inp || (o.danger ? noB : okB);
       try { first.focus(); } catch (e) {}
       if (inp) { try { inp.setSelectionRange(0, o.select == null ? inp.value.length : o.select); } catch (e) {} }
@@ -85,9 +86,11 @@
     + '.ttgotx:before{content:"";height:16px}.ttgotl{flex:1 0 auto}.ttfkbd{opacity:.6;font-size:11px;padding-left:6px}.ttfcount{flex:1;font-size:12px;color:var(--tttext);padding:0 4px}'
     + '.ttfck{width:13px;height:13px;flex:none;border:1px solid var(--ttmute);border-radius:3px;display:grid;place-items:center}'
     + '.ttfck svg{width:11px;height:11px;visibility:hidden}.ttsel .ttfck svg{visibility:visible}'
+    + '.ttfckb{flex:none;width:19px;margin:0 -3px;align-self:stretch;display:grid;place-items:center}@media (pointer:coarse){.ttfckb{width:32px;margin:0 -6px}}'
+    + '.ttfwrap{flex-wrap:wrap}.ttfwrap .ttfcount{white-space:nowrap}'
     + '.ttfres .ttfrel{color:var(--ttdim);font-size:11px;overflow:hidden;text-overflow:ellipsis;max-width:55%;flex:0 1 auto}'
     + '.ttrow.ttdrop{outline:1px dashed var(--ttaccent,#6af);outline-offset:-1px}.ttfchip.ttfwarn{color:var(--ttred)}'
-    + '.ttfov{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.45);display:grid;place-items:center;padding:16px}'
+    + '.ttfov{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);display:grid;place-items:center;padding:16px}'
     + '.ttfdlg{background:var(--ttpop,var(--ttbg,#1e1f22));color:var(--tttext,#eee);border:1px solid var(--ttline2,#444);border-radius:8px;padding:14px;'
     + 'width:min(440px,100%);box-sizing:border-box;display:flex;flex-direction:column;gap:10px;font:13px/1.4 system-ui,sans-serif}'
     + '.ttfdt{font-weight:600;font-size:14px}.ttfdd{color:var(--ttdim,#aaa);overflow-wrap:anywhere;display:flex;flex-direction:column;gap:2px;max-height:40vh;overflow:auto}'
@@ -95,7 +98,7 @@
     + '.ttfdck{display:flex;gap:6px;align-items:center;color:var(--ttdim,#aaa)}.ttfdb{display:flex;justify-content:flex-end;gap:8px}'
     + '.ttfbtn{background:var(--ttraise,transparent);color:inherit;border:1px solid var(--ttline2,#444);border-radius:4px;padding:5px 12px;font:inherit;cursor:pointer;min-height:30px}'
     + '.ttfbtn.ttfdanger{background:var(--ttred,#c33);border-color:var(--ttred,#c33);color:#fff}'
-    + '.ttfbtn:focus-visible,.ttfchip:focus-visible,.ttfdlg input:focus-visible{outline:2px solid var(--ttaccent,#6af);outline-offset:1px}';
+    + '.ttfbtn:focus-visible,.ttfchip:focus-visible,.ttfdd:focus-visible,.ttfdlg input:focus-visible{outline:2px solid var(--ttaccent,#6af);outline-offset:1px}';
   function css() {
     if (!document.head || document.getElementById('ttfilescss')) return;
     const st = document.createElement('style'); st.id = 'ttfilescss'; st.textContent = CSS; document.head.appendChild(st);
@@ -220,14 +223,33 @@
     }
     const folderOf = (n) => (n.dir ? n.fp : (n.parent || top).fp);
     function openPaths() { const o = []; const w = (n) => (n.kids || []).forEach((k) => { if (k.dir && k.open) { o.push(k.fp); w(k); } }); w(top); return o; }
-    function refresh(focus, also) { if (gone) return; vs.focus = focus || ''; cfg.go(root.path, openPaths().concat(also || [])); }
-    function pickedNodes() { const o = []; const w = (n) => (n.kids || []).forEach((k) => { if (picked.has(k.fp)) o.push(k); if (k.kids) w(k); }); w(top); return o; }
+    function refresh(focus, also) { if (gone) return null; vs.focus = focus || ''; return cfg.go(root.path, openPaths().concat(also || [])); }
+    function pickedNodes() { const o = []; const w = (n) => (n.kids || []).forEach((k) => { if (picked.has(k.fp)) o.push(k); else if (k.kids) w(k); }); w(top); return o; }
     const targets = (n) => (vs.selecting && picked.has(n.fp) ? pickedNodes() : [n]);
-    function report(res, verb) {
-      const bad = res.filter((r) => !r[1].ok), good = res.filter((r) => r[1].ok);
-      if (bad.length) api.toast('Could not ' + ({ Moved: 'move', Copied: 'copy', Deleted: 'delete', Uploaded: 'upload' }[verb] || verb.toLowerCase()) + ' ' + bad[0][0].name + ': ' + bad[0][1].error + (bad.length > 1 ? ' (and ' + plural(bad.length - 1, 'other') + ')' : ''));
-      else if (good.length) api.toast(verb + ' ' + (good.length === 1 ? good[0][0].name : plural(good.length, 'item')));
-      return good.length ? good[good.length - 1][1].path : '';
+    const LIST_MAX = 20;
+    function report(res, verb, relist, retry) {
+      const bad = res.filter((r) => !r[1].ok), n = res.length;
+      if (!bad.length || n === 1) {
+        if (bad.length) api.toast('Could not ' + { Moved: 'move', Copied: 'copy', Deleted: 'delete', Uploaded: 'upload' }[verb] + ' ' + bad[0][0].name + ': ' + bad[0][1].error);
+        else api.toast(verb + ' ' + (n === 1 ? res[0][0].name : plural(n, 'item')));
+        relist();
+        return;
+      }
+      const lines = bad.slice(0, LIST_MAX).map((r) => r[0].name + ': ' + r[1].error);
+      if (bad.length > LIST_MAX) lines.push('… and ' + (bad.length - LIST_MAX) + ' more');
+      const ask = () => dialog({ title: verb + ' ' + (n - bad.length) + ' of ' + n + ' items', lines, scroll: true, ok: 'Try again (' + bad.length + ')', cancel: 'Close', danger: verb === 'Deleted' }).then((r) => {
+        const at = document.activeElement;
+        if (vs.live && (!at || at === document.body || !document.body.contains(at))) vs.live.focus();
+        if (r) retry(bad.map((x) => x[0]));
+      });
+      Promise.resolve(relist()).then(ask, ask);
+    }
+    function batch(verb, items, fn, after) {
+      const m = vs.live;
+      if (!exclusive(() => each(items, fn).then((res) => {
+        const good = res.filter((r) => r[1].ok), a = after(res, good.length ? good[good.length - 1][1].path : '');
+        report(res, verb, () => (m && vs.live === m ? m.refresh(a[0], a[1]) : null), (left) => batch(verb, left, fn, after));
+      }))) api.toast('Still working on the last change');
     }
     function newFolder(dir) {
       dialog({ title: 'New folder', lines: ['In ' + dir], value: 'New folder', label: 'Folder name', ok: 'Create' }).then((r) => {
@@ -254,7 +276,8 @@
       if (!list.length) return;
       const one = list.length === 1, MAX = 6;
       const lines = list.slice(0, MAX).map((n) => n.fp + (n.dir ? '/ and everything in it' : ''));
-      if (list.length > MAX) lines.push('… and ' + plural(list.length - MAX, 'more item'));
+      const more = list.slice(MAX), dirs = more.filter((n) => n.dir).length;
+      if (more.length) lines.push('… and ' + plural(more.length, 'more item') + (dirs ? ', including ' + plural(dirs, 'folder') + ' and everything in ' + (dirs === 1 ? 'it' : 'them') : ''));
       lines.push('This deletes ' + (one ? 'it' : 'them') + ' on the box, as rm does. It cannot be undone here.');
       if (asking || busy) return;
       asking = true;
@@ -264,11 +287,10 @@
           if (!r) return;
           if (r.checked) setNoWarn(true);
           const parent = (list[0].parent || top).fp;
-          exclusive(() => each(list, (n) => api.fsop({ op: 'delete', path: n.fp })).then((res) => {
+          batch('Deleted', list, (n) => api.fsop({ op: 'delete', path: n.fp }), (res) => {
             res.forEach((x) => { if (x[1].ok) picked.delete(x[0].fp); });
-            report(res, 'Deleted');
-            refresh(parent === root.path ? '' : parent);
-          }));
+            return [parent === root.path ? '' : parent];
+          });
         }, () => { asking = false; });
     }
     function setClip(cut, list) {
@@ -280,11 +302,11 @@
     function transfer(items, dir, copy) {
       const todo = items.filter((it) => copy || it.fp.slice(0, it.fp.lastIndexOf('/')) !== dir);
       if (!todo.length) return;
-      if (!exclusive(() => each(todo, (it) => api.fsop({ op: copy ? 'copy' : 'move', path: it.fp, to: dir })).then((res) => {
+      batch(copy ? 'Copied' : 'Moved', todo, (it) => api.fsop({ op: copy ? 'copy' : 'move', path: it.fp, to: dir }), (res, last) => {
         if (!copy && clip && clip.cut) { const left = clip.items.filter((it) => res.some((x) => x[0].fp === it.fp && !x[1].ok)); clip = left.length ? { cut: true, items: left } : null; }
         if (!copy) res.forEach((x) => { if (x[1].ok) picked.delete(x[0].fp); });
-        refresh(report(res, copy ? 'Copied' : 'Moved'), [dir]);
-      }))) api.toast('Still working on the last change');
+        return [last || res[0][0].fp, [dir]];
+      });
     }
     function paste(dir) { if (clip) transfer(clip.items, dir, !clip.cut); }
     function upload(dt, dir) {
@@ -299,10 +321,9 @@
       }
       if (skipped.length) api.toast('Not uploaded: ' + skipped.join(', '));
       if (!files.length) return;
-      const run = () => each(files, (f) => api.uploadTo(f, dir)).then((res) => { refresh(report(res, 'Uploaded'), [dir]); });
       if (busy) { api.toast('Still working on the last change'); return; }
       api.toast('Uploading ' + (files.length === 1 ? files[0].name : plural(files.length, 'file')) + ' to ' + dir + '…');
-      exclusive(run);
+      batch('Uploaded', files, (f) => api.uploadTo(f, dir), (res, last) => [last, [dir]]);
     }
 
     function ops(n) {
@@ -338,7 +359,8 @@
       else if (k === 'ArrowLeft') {
         if (n && n.dir && n.open) setOpen(n, false);
         else { const p = n ? n.parent : row._ttparent; if (p) go(all.find((r) => r._ttfp === p.fp)); }
-      } else if (k === 'Enter' || k === ' ') row.click();
+      } else if (k === ' ' && n && vs.selecting) { focusFp = n.fp; tick(n); }
+      else if (k === 'Enter' || k === ' ') row.click();
       else if (n && (k === 'ContextMenu' || (k === 'F10' && e.shiftKey))) menuAt(n, row);
       else if (n && k === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey) rename(n);
       else if (n && k === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) { if (!e.repeat) del(targets(n)); }
@@ -354,7 +376,7 @@
     }
     const pad = (x, level) => { x.style.paddingLeft = (level * 12 - 4) + 'px'; return x; };
     function row(n, pos, size) {
-      const sel = vs.selecting && !n.dir, on = sel && picked.has(n.fp);
+      const sel = vs.selecting, on = sel && picked.has(n.fp);
       const r = h('div', {
         class: 'ttrow ttfile' + (n.open ? ' ttopen' : '') + (on ? ' ttsel' : ''), title: n.fp,
         attrs: Object.assign({ role: 'treeitem', tabindex: '-1', draggable: 'true', 'aria-level': n.level, 'aria-setsize': size, 'aria-posinset': pos },
@@ -371,12 +393,13 @@
           dragend: () => { dragging = null; },
         },
       },
-      h('span', { class: 'tttw' }, n.dir ? icon('chev') : sel ? h('span', { class: 'ttfck' }, icon('check')) : null),
+      h('span', { class: 'tttw' }, n.dir ? icon('chev') : null),
+      sel ? h('span', { class: 'ttfckb', attrs: { 'aria-hidden': 'true' }, on: n.dir ? { click: (e) => { e.stopPropagation(); go(r); tick(n); } } : {} }, h('span', { class: 'ttfck' }, icon('check'))) : null,
       h('span', { class: 'ttico' + (n.dir ? ' ttdir' : '') }, icon(n.dir ? 'folder' : 'file')),
       h('span', { class: 'ttname', text: n.name }),
       n.dir ? null : h('span', { class: 'ttmeta', text: sortBy === 'date' && n.ent.mtime ? when(n.ent.mtime) : api.fmtBytes(n.ent.size) }),
       h('span', { class: 'ttacts' },
-        n.dir ? (cfg.openIn ? iconBtn('newwin', 'Open a new window here', () => cfg.openIn(n.fp, 'window')) : null)
+        sel ? null : n.dir ? (cfg.openIn ? iconBtn('newwin', 'Open a new window here', () => cfg.openIn(n.fp, 'window')) : null)
           : iconBtn('download', 'Download', () => api.dlFile(n.fp, n.name)),
         iconBtn('more', n.dir ? 'More folder actions' : 'More file actions', () => menuAt(n, r))));
       r._ttfp = n.fp; r._ttname = n.name; r._ttn = n;
@@ -424,7 +447,7 @@
       all.forEach((r) => r.setAttribute('tabindex', r === cur ? '0' : '-1'));
       const hit = wantFocus && cur && cur._ttfp === focusFp;
       if (hit) wantFocus = false;
-      if (cur && (had || hit)) { try { cur.focus(); } catch (e) {} }
+      if (cur && (had || hit) && !modal) { try { cur.focus(); } catch (e) {} }
     }
 
     const view = host.parentNode;
@@ -452,23 +475,22 @@
       if (!root.uploads || root.uploads !== root.path) crumbLine.appendChild(h('button', { class: 'ttfchip', type: 'button', text: 'Uploads', title: root.uploads || 'The upload folder', on: { click: () => cfg.go('') } }));
     }
     function downloadPicked() {
-      const list = [];
-      const w = (n) => (n.kids || []).forEach((k) => { if (!k.dir && picked.has(k.fp)) list.push(k); if (k.kids) w(k); });
-      w(top);
-      if (!list.length) return;
-      api.toast('Downloading ' + list.length + ' file' + (list.length === 1 ? '' : 's') + '…');
-      list.reduce((p, n) => p.then(() => { if (!gone) return api.dlFile(n.fp, n.name); }).catch(() => {}), Promise.resolve());
+      const list = pickedNodes(), files = list.filter((n) => !n.dir), dirs = list.filter((n) => n.dir);
+      if (files.length) api.toast('Downloading ' + plural(files.length, 'file') + '…');
+      files.concat(dirs).reduce((p, n) => p.then(() => { if (!gone) return n.dir ? api.dlZip(n.fp) : api.dlFile(n.fp, n.name); }).catch(() => {}), Promise.resolve());
     }
     function setSelecting(on) { vs.selecting = on; picked.clear(); paint(); bar(); }
     function bar() {
       if (gone) return;
       const had = barEl.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : '';
       while (tools.firstChild) tools.removeChild(tools.firstChild);
+      tools.classList.toggle('ttfwrap', vs.selecting && !finder);
       if (finder) { tools.appendChild(finder.box); return; }
       if (vs.selecting) {
         tools.appendChild(iconBtn('x', 'Done selecting', () => setSelecting(false)));
-        tools.appendChild(h('span', { class: 'ttfcount', text: picked.size ? picked.size + ' selected' : 'Tick files to download', attrs: { 'aria-live': 'polite' } }));
-        if (picked.size) {
+        const count = pickedNodes().length;
+        tools.appendChild(h('span', { class: 'ttfcount', text: count ? count + ' selected' : 'Tick files or folders', attrs: { 'aria-live': 'polite' } }));
+        if (count) {
           tools.appendChild(iconBtn('download', 'Download selected', downloadPicked));
           const chip = (text, label, fn) => tools.appendChild(h('button', { class: 'ttfchip', type: 'button', text, title: label, attrs: { 'aria-label': label }, on: { click: fn } }));
           chip('Cut', 'Cut selected', () => setClip(true, pickedNodes()));
@@ -624,6 +646,7 @@
       view.addEventListener('keydown', onViewKey);
     }
     paintCrumbs(); showPath(); bar();
+    const me = vs.live = { refresh, focus: focusRow };
     return {
       el,
       openPaths,
@@ -632,6 +655,7 @@
       destroy() {
         closeFinder(false);
         gone = true;
+        if (vs.live === me) vs.live = null;
         if (el.parentNode) el.parentNode.removeChild(el);
         if (barEl.parentNode) barEl.parentNode.removeChild(barEl);
         if (view) view.removeEventListener('keydown', onViewKey);

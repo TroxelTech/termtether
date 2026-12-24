@@ -20,4 +20,4 @@ at boot.
 - **Updating:**
   1. Re-vendor from the npm tarball.
   2. Update the hashes above.
-  3. Re-run `container/third-party-notices.test.mjs`.
+  3. Check that `sha256sum html-to-image.js` prints the SHA-256 above.

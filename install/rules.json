@@ -1,0 +1,23 @@
+{
+  "ticket": {
+    "why": "A dashboard setup ticket is the prefix and then 32 random bytes in unpadded base64url, which is always 43 characters. The installers check the shape before they send it, and install.sh puts it into a JSON body with printf, so the alphabet must stay this strict.",
+    "prefix": "tte_",
+    "chars": "A-Za-z0-9_-",
+    "length": 43
+  },
+  "proxyPort": {
+    "why": "A new product's proxy gets the first port from `first` that no other termtether unit or daemon claims and that is not reserved.",
+    "first": 4020,
+    "reserved": [
+      {
+        "port": 4021,
+        "why": "ttyd listened on 127.0.0.1:4021 before it moved to a Unix socket. A box whose move is still blocked, another account's terminal that has not been updated, or a macOS daemon whose plist cannot be parsed can still hold it, and a proxy port is never worth that fight."
+      }
+    ]
+  },
+  "keyedSlot": {
+    "why": "An old install kept its config in ~/.config/termtether/<base slug>/. The installers lift these files and directories into the product's own tree, never overwriting one that is already there.",
+    "files": ["relay.env", "site.env", "webpush.env", "notify.env"],
+    "dirs": ["tls"]
+  }
+}

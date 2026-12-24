@@ -2,20 +2,8 @@ import { defaultHttpPort, defaultProxyPort } from './box-mcp-path.mjs';
 
 const HAS = (v) => v != null && String(v) !== '';
 
-export function parseEnvFile(text) {
-  const env = Object.create(null);
-  const KEY_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
-  for (const line of String(text == null ? '' : text).split('\n')) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const m = KEY_RE.exec(t);
-    if (!m) continue;
-    let v = m[2].trim();
-    if (v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) v = v.slice(1, -1);
-    env[m[1]] = v;
-  }
-  return env;
-}
+import { parseEnvFile } from './envfile.mjs';
+export { parseEnvFile };
 
 export function layeredKey(key, env, site, fallback) {
   const e = env[key];

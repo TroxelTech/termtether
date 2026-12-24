@@ -4,7 +4,7 @@ export function channelCdn(relayBase) {
   if (!base) return { origin: '', prefix: '' };
   if (base === 'termtether.io') return { origin: 'https://get.termtether.io', prefix: '' };
   if (base === 'termtether.dev' || base.endsWith('.termtether.dev')) {
-    return { origin: 'https://get.termtether.io', prefix: '/dev' };
+    return { origin: 'https://get.termtether.dev', prefix: '' };
   }
   if (base === 'qa.termtether.io' || base.endsWith('.qa.termtether.io')) {
     return { origin: 'https://get.termtether.io', prefix: '/qa' };
@@ -12,8 +12,11 @@ export function channelCdn(relayBase) {
   return { origin: `https://get.${base}`, prefix: '' };
 }
 
+const DEV_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*termtether\.dev\.?$/i;
 export function isDevTier(relayBase) {
-  return channelCdn(relayBase).prefix === '/dev';
+  if (typeof relayBase !== 'string') return false;
+  const host = relayBase.trim();
+  return host.length <= 254 && DEV_HOST_RE.test(host);
 }
 
 

@@ -10,7 +10,7 @@ export function createTermTable() {
       try { return !!cur.live(); } catch { return false; }
     },
     claim(cid, closer, { inst = '', prev = '', live = () => true, peer = null, sub = '' } = {}) {
-      if (!cid) return { displaced: null, stalePeer: null, release() {} };
+      if (!cid) return { displaced: null, stalePeer: null, release: () => false };
       const prior = table.get(cid);
       const entry = { closer, inst, live, peer, sub };
       table.set(cid, entry);
@@ -23,7 +23,7 @@ export function createTermTable() {
       return {
         displaced: prior ? prior.closer : null,
         stalePeer,
-        release() { if (table.get(cid) === entry) table.delete(cid); },
+        release() { return table.get(cid) === entry && table.delete(cid); },
       };
     },
     size: () => table.size,

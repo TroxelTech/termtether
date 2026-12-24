@@ -12,7 +12,30 @@
     let seq = 0;
     let sibs = [];
     let T = null, tree = null, gone = false;
-    if (api.loadFilesTree) api.loadFilesTree().then((m) => { if (gone || !m) return; T = m; if (cur) paint(cur); }, () => {});
+    const TREE_WAIT = 1500;
+    let waiting = !!api.loadFilesTree, waitT = 0, swapDue = false, down = false;
+    const settled = () => { clearTimeout(waitT); if (!waiting || gone) return; waiting = false; if (cur) paint(cur); };
+    const menuUp = () => !!document.getElementById('termtethermenu');
+    const TAP_GAP = 300;
+    const onRelease = (e) => { down = false; setTimeout(trySwap, /^pointer/.test(e.type) ? TAP_GAP : 0); };
+    const RELEASE = ['pointerup', 'pointercancel', 'keyup', 'click'];
+    const unhook = () => RELEASE.forEach((t) => document.removeEventListener(t, onRelease, true));
+    function trySwap() {
+      if (!swapDue || gone) { unhook(); return; }
+      if (down || menuUp()) return;
+      swapDue = false; unhook();
+      if (cur && !tree && T) paint(cur);
+    }
+    if (waiting) {
+      waitT = setTimeout(settled, TREE_WAIT);
+      api.loadFilesTree().then((m) => {
+        if (m) {
+          T = m;
+          if (!waiting && !gone && cur && !tree) { swapDue = true; RELEASE.forEach((t) => document.addEventListener(t, onRelease, true)); trySwap(); }
+        }
+        settled();
+      }, settled);
+    }
     host.setTitle('Files');
     host.acts.appendChild(iconBtn('upload', 'Upload here', () => { if (cur) api.pickFiles(cur.path); }));
     host.acts.appendChild(iconBtn('download', 'Download this folder (zip)', () => { if (cur) api.dlZip(cur.path); }));
@@ -24,6 +47,9 @@
       on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); const v = pathIn.value.trim(); if (v) load(v); } } },
     });
     const list = h('div', { class: 'ttscroll' });
+    const LIFT = ['pointerup', 'pointercancel'];
+    const lift = () => { down = false; LIFT.forEach((t) => document.removeEventListener(t, lift, true)); };
+    list.addEventListener('pointerdown', () => { down = true; LIFT.forEach((t) => document.addEventListener(t, lift, true)); }, true);
     host.body.appendChild(h('label', { class: 'ttflt' }, icon('folder'), pathIn));
     host.body.appendChild(list);
 
@@ -32,17 +58,17 @@
     function fileMenu(e, fp, name, dir, ent, ops) {
       const pv = dir ? null : previewOf(fp, ent);
       const items = dir
-        ? [['Open', () => load(fp)],
+        ? [['Open', () => load(fp)], null,
           ['Open shell here in new window', () => openIn(fp, 'window')],
           ['Open shell here in split right', () => openIn(fp, 'right')],
-          ['Open shell here in split below', () => openIn(fp, 'below')],
+          ['Open shell here in split down', () => openIn(fp, 'below')], null,
           ['Upload here…', () => api.pickFiles(fp)], ['Download as zip', () => api.dlZip(fp)], ['Copy path', () => api.copyText(fp)]]
-        : [...(pv ? [['Preview', () => api.preview(pv, sibs)]] : []),
+        : [...(pv ? [['Preview', () => api.preview(pv, sibs)], null] : []),
           ['Open in new window', () => openIn(fp, 'window')],
           ['Open in split right', () => openIn(fp, 'right')],
-          ['Open in split below', () => openIn(fp, 'below')],
+          ['Open in split down', () => openIn(fp, 'below')], null,
           ['Download', () => api.dlFile(fp, name)], ['Copy path', () => api.copyText(fp)]];
-      ctx.menu(e.clientX, e.clientY, ops ? items.concat(ops) : items);
+      ctx.menu(e.clientX, e.clientY, ops ? items.concat([null], ops) : items);
     }
     const atBtn = (e) => {
       const b = e && e.currentTarget && e.currentTarget.getBoundingClientRect ? e.currentTarget.getBoundingClientRect() : null;
@@ -84,7 +110,14 @@
       });
     }
     let retryPath = '';
-    const retry = window.__ttShellRetry.make({ attempt: () => load(retryPath), onConn: api.onConn });
+    const R = window.__ttShellRetry;
+    const retry = R.make({ attempt: () => load(retryPath), onConn: api.onConn, onLink: failed });
+    function failed(f) {
+      clear(list);
+      if (f.wait) { list.appendChild(R.note(f.text)); return; }
+      list.appendChild(h('div', { class: 'ttnote ttwarn', text: 'Could not list files: ' + f.cause + ' — retrying in ' + f.secs + 's' }));
+      list.appendChild(h('button', { class: 'ttlink', type: 'button', text: '↻ Retry', on: { click: () => retry.retryNow() } }));
+    }
     function load(path, expand) {
       const my = ++seq;
       if (!cur) { clear(list); list.appendChild(h('div', { class: 'ttnote', text: 'Loading…' })); }
@@ -93,20 +126,17 @@
         retry.ok();
         if (path === '~' && !(d && d.ok)) return load('');
         if (!d || !d.ok) { api.toast('Cannot open: ' + ((d && d.error) || 'failed')); if (!cur) { clear(list); list.appendChild(h('div', { class: 'ttnote ttwarn', text: 'Cannot open this folder' })); } return; }
-        cur = d; paint(d, expand);
+        cur = d; if (!waiting) paint(d, expand);
       }, (e) => {
         if (my !== seq) return;
         if (cur) { api.toast('Cannot open folder'); return; }
         retryPath = path || '';
-        const f = retry.failed(e);
-        clear(list);
-        list.appendChild(h('div', { class: 'ttnote ttwarn', text: 'Could not list files: ' + f.cause + ' — retrying in ' + f.secs + 's' }));
-        list.appendChild(h('button', { class: 'ttlink', type: 'button', text: '↻ Retry', on: { click: () => retry.retryNow() } }));
+        failed(retry.failed(e));
       });
     }
     load(ctx.path || '~');
     return {
-      unmount() { seq++; gone = true; retry.stop(); if (tree) tree.destroy(); },
+      unmount() { seq++; gone = true; clearTimeout(waitT); swapDue = false; unhook(); lift(); retry.stop(); if (tree) tree.destroy(); },
       focus() { try { pathIn.focus(); } catch (e) {} },
       open(path) { load(path || ''); },
     };

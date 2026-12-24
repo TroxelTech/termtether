@@ -140,6 +140,22 @@ export function helperRefreshPlan({ isMac = false, containerDir = '' } = {}) {
 }
 
 export const NOTIFY_HOOKS_INSTALLER = 'notify/install-hooks.sh';
+
+export const AGENT_OPTION_HELPER = 'termtether-agent-option';
+export function agentOptionCheck({ home = '', executable = () => false, cliName = 'termtether' } = {}) {
+  const paths = [`${String(home).replace(/\/+$/, '')}/.local/bin/${AGENT_OPTION_HELPER}`, `/usr/local/bin/${AGENT_OPTION_HELPER}`];
+  const found = paths.find((p) => executable(p));
+  if (found) return { lines: [`  ✓ ${AGENT_OPTION_HELPER}: installed (${found})`], degraded: false, fixable: false };
+  return {
+    lines: [
+      `  ✗ ${AGENT_OPTION_HELPER}: NOT INSTALLED (looked in ${paths.join(' and ')}).`,
+      '      The agent hooks and the Claude title hook cannot name their panes, so the box cannot tell agent panes apart.',
+      `      Fix: \`${cliName} update\` (it re-runs ${NOTIFY_HOOKS_INSTALLER}).`,
+    ],
+    degraded: true,
+    fixable: true,
+  };
+}
 export function notifyHooksRefreshPlan({ isMac = false, srcRoot = '', env = {} } = {}) {
   if (!isMac || !srcRoot) return null;
   const runEnv = { ...env };

@@ -1,6 +1,8 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { callerIsOwner, ownerOnlyRefused, OWNER_ONLY_BODY, RELAYED_NO_CALLER, requestRole, READ_ONLY_BODY } from './owner-guard.mjs';
 import { ROLE_READ_ONLY } from './share-role-gate.mjs';
 import { isOwnerOnly, ownerOnlyRoutes, classify, methodAllowed, readOnlyAllowed, managerRoutes, strictOwnerOnlyRoutes, knownRoutes, readOnlyAllowRoutes } from './route-policy.mjs';
@@ -9,6 +11,8 @@ import { normSub } from './authz.mjs';
 import { safeEqual, sameOrigin, JSON_HEADERS } from './http-util.mjs';
 import { PUBLIC_PATHS } from './public-paths.mjs';
 import { mcpTokenOffered, mcpRefusal } from './mcp-token.mjs';
+import { loadPrivateParts, servePartList } from './private-parts.mjs';
+import { dispatchRoutes } from './route-registry.mjs';
 
 const PROXY = readFileSync(new URL('./proxy.mjs', import.meta.url), 'utf8');
 const RTC = readFileSync(new URL('./rtc.mjs', import.meta.url), 'utf8');
@@ -158,10 +162,11 @@ test('OWNER_ONLY is exactly the issue\'s list (plus /rewrite/models), all classi
     '/__termtether/autoupdate', '/__termtether/dev-usage', '/__termtether/handles', '/__termtether/revoke-all',
     '/__termtether/rewrite', '/__termtether/rewrite/models', '/__termtether/say', '/__termtether/shell-talk',
     '/__termtether/server-update',
+    '/__termtether/sys-job',
     '/__termtether/settings', '/__termtether/share', '/__termtether/subscribe', '/__termtether/summary',
     '/__termtether/collab/setup',
     '/__termtether/telemetry',
-    '/__termtether/feedback', '/__termtether/mute', '/__termtether/notifs', '/__termtether/quiet', '/__termtether/usage',
+    '/__termtether/feedback', '/__termtether/mute', '/__termtether/notifs', '/__termtether/quiet',
     '/__termtether/automode',
     '/__termtether/status',
     '/__termtether/mcp/audit',
@@ -174,6 +179,11 @@ test('OWNER_ONLY is exactly the issue\'s list (plus /rewrite/models), all classi
     '/__termtether/tmux.conf',
     '/__termtether/quickstart',
     '/__termtether/agent-cost',
+    '/__termtether/metrics',
+    '/__termtether/social',
+    '/__termtether/chat',
+    '/__termtether/chat-read',
+    '/__termtether/parts',
   ].sort());
   for (const p of ownerOnlyRoutes()) assert.ok(classify(p), `${p} is owner-only but unclassified`);
   assert.equal(isOwnerOnly('/__termtether/share?x=1'), false, 'bare paths only — the dispatcher strips the query');
@@ -189,14 +199,25 @@ test('the owner set is the owner\'s identities (+ bootstrap stand-in); never the
   assert.doesNotMatch(fn, /shares/, 'a guest can never be an owner');
 });
 
-test('/notifs, /mute, /quiet, /usage, /feedback — owner in (mixed case, both transports), guest 403', () => {
-  const ROUTES = ['/__termtether/notifs', '/__termtether/mute', '/__termtether/quiet', '/__termtether/usage', '/__termtether/feedback'];
+test('/notifs, /mute, /quiet, /feedback — owner in (mixed case, both transports), guest 403', () => {
+  const ROUTES = ['/__termtether/notifs', '/__termtether/mute', '/__termtether/quiet', '/__termtether/feedback'];
   for (const p of ROUTES) {
     assert.equal(send(box('github:Owner'), { path: p, method: POST_OK(p), tls: true }).reached, true, `owner refused on ${p}`);
     assert.equal(send(box(null), relay('github:Owner')(p, POST_OK(p))).reached, true, `relayed owner refused on ${p}`);
     const g = send(box('github:carol'), { path: p, method: POST_OK(p), tls: true });
     assert.deepEqual([g.reached, g.status, g.body], [false, 403, OWNER_ONLY_BODY], p);
     assert.equal(send(box(null), relay('github:carol')(p, POST_OK(p))).status, 403, `relayed guest on ${p}`);
+  }
+});
+
+test('/chat — GET and POST, owner in on both transports, guest 403 on both (CHAT.md §7)', () => {
+  const p = '/__termtether/chat';
+  for (const method of ['GET', 'POST']) {
+    assert.equal(send(box('github:Owner'), { path: p, method, tls: true }).reached, true, `owner refused ${method}`);
+    assert.equal(send(box(null), relay('github:Owner')(p, method)).reached, true, `relayed owner refused ${method}`);
+    const g = send(box('github:carol'), { path: p, method, tls: true });
+    assert.deepEqual([g.reached, g.status, g.body], [false, 403, OWNER_ONLY_BODY], `guest ${method}`);
+    assert.equal(send(box(null), relay('github:carol')(p, method)).status, 403, `relayed guest ${method}`);
   }
 });
 
@@ -237,13 +258,13 @@ test('/box-mcp: owner in on both transports (mixed case), guest and nameless rel
 
 test('rtc.mjs hands the ctrl bridge the box-derived transport of THIS peer connection', () => {
   assert.match(RTC, /^import \{[^}]*\bpcTransport\b[^}]*\} from '\.\/box-link\.mjs';$/m);
-  assert.match(RTC, /if \(label === 'ctrl'\) bridgeControl\(ctrlDc = dc, [^\n]*, \(\) => pcTransport\(pc\), \(\) => authedRole\);/);
-  assert.match(RTC, /function bridgeControl\([^\n]*, transport = \(\) => 'turn', currentRole = \(\) => 'read-only'\) \{/);
+  assert.match(RTC, /if \(label === 'ctrl'\) bridgeControl\(ctrlDc = dc, [^\n]*, \(\) => pcTransport\(pc\), \(\) => authedRole, boxMetrics\);/);
+  assert.match(RTC, /function bridgeControl\([^\n]*, transport = \(\) => 'turn', currentRole = \(\) => 'read-only', metrics = null\) \{/);
 });
 
 
 const methodFor = (p) => (methodAllowed(p, 'GET') ? 'GET' : 'POST');
-const relayable = (p) => !['/__termtether/push', '/__termtether/winevent'].includes(p)
+const relayable = (p) => !['/__termtether/push', '/__termtether/winevent', '/__termtether/question-over', '/__termtether/chat-read'].includes(p)
   && (!p.startsWith('/__termtether/collab/') || p === '/__termtether/collab/transcript' || p === '/__termtether/collab/setup');
 
 test('read-only, deny by default: EVERY classified route except the allowlist answers 403 read-only (passthrough and relay)', () => {
@@ -265,7 +286,7 @@ test('read-only, deny by default: EVERY classified route except the allowlist an
 });
 
 test('read-only: every input and tmux route the spec names is refused, whatever the method', () => {
-  const INPUT = ['/send', '/win', '/select', '/last', '/exitcopy', '/open', '/snippets', '/restore-alarm', '/lint', '/find', '/upload',
+  const INPUT = ['/send', '/win', '/select', '/last', '/exitcopy', '/open', '/snippets', '/restore-alarm', '/lint', '/upload',
     '/approve', '/forwards', '/prefs', '/ls', '/dl', '/zip', '/pview', '/pzip', '/pathstat', '/openfiles', '/share', '/settings', '/say', '/rewrite', '/summary']
     .map((p) => '/__termtether' + p);
   for (const p of INPUT) {
@@ -284,7 +305,7 @@ test('read-only /subscribe: still the owner guard\'s share-cap decision (no cap:
   assert.deepEqual([r.reached, r.status, r.body], [false, 403, OWNER_ONLY_BODY]);
 });
 
-test('co-owner: reaches every MANAGER route, is refused every OWNER_ONLY route (AI included, Q47); standard reaches neither', () => {
+test('co-owner: reaches every MANAGER route, is refused every OWNER_ONLY route (AI included); standard reaches neither', () => {
   for (const [h, req] of [[box('github:cora'), (p) => ({ path: p, method: methodFor(p), tls: true })], [box(null), (p) => relay('github:cora')(p, methodFor(p))]]) {
     for (const p of managerRoutes()) assert.equal(send(h, req(p)).reached, true, `co-owner on ${p}`);
     for (const p of strictOwnerOnlyRoutes().filter(relayable)) {
@@ -332,4 +353,43 @@ test('passthrough: a browser-sent x-termtether-role is ignored (only the verifie
 test('a token-authed local tool is the owner for roles too; the MCP token is not a role caller', () => {
   assert.equal(send(box(null), { path: '/__termtether/send', method: 'POST', headers: { 'x-termtether-token': PUSH_TOKEN } }).reached, true);
   assert.equal(requestRole({ _ttMcp: true, headers: {} }, { owners: OWNER_SET }), null);
+});
+
+const partDirs = [];
+after(() => { for (const d of partDirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+async function loadPart(name) {
+  const dir = mkdtempSync(join(tmpdir(), 'tt-og-parts-'));
+  partDirs.push(dir);
+  mkdirSync(join(dir, name));
+  writeFileSync(join(dir, name, 'part.mjs'), "export function register(a) {\n  a.route('list', (req, res) => { res.writeHead(200); res.end('{\"ok\":true}'); });\n  a.pagePart('view.js');\n}\n");
+  writeFileSync(join(dir, name, 'view.js'), 'window.__ogPart = 1;\n');
+  writeFileSync(join(dir, name, 'budget.json'), JSON.stringify({ 'view.js': { raw: 100, gzip: 100, brotli: 100 } }));
+  const r = await loadPrivateParts({ relayBase: 'termtether.dev', dir, log: () => {} });
+  assert.deepEqual(r.loaded, [name]);
+}
+function partRequest(sub, path, headers = {}) {
+  const r = send(box(sub), { path, tls: !!sub, headers });
+  if (!r.reached) return r;
+  const res = { status: 0, body: '', writeHead(s) { this.status = s; }, end(b) { this.body = b == null ? '' : String(b); } };
+  if (dispatchRoutes(r.req, res, path) === false && path === '/__termtether/parts') servePartList(r.req, res);
+  return { reached: true, status: res.status, body: res.body };
+}
+
+test('optional parts: a part route and /parts reach the owner and the owner\'s local tool; every guest role and the MCP are refused', async () => {
+  await loadPart('ogpart');
+  const MCP = { 'x-termtether-mcp-token': 'm'.repeat(64), 'x-termtether-sub': 'forged' };
+  for (const p of ['/__termtether/p/ogpart/list', '/__termtether/p/ogpart/view.js', '/__termtether/parts']) {
+    const own = partRequest('github:Owner', p);
+    assert.deepEqual([own.reached, own.status], [true, 200], `owner ${p}`);
+    assert.equal(partRequest(null, p, { 'x-termtether-token': PUSH_TOKEN }).reached, true, `the owner's local tool ${p}`);
+    for (const guest of ['github:cora', 'github:carol']) {
+      const g = partRequest(guest, p);
+      assert.deepEqual([g.reached, g.status, g.body], [false, 403, OWNER_ONLY_BODY], `${guest} ${p}`);
+    }
+    const ro = partRequest('github:rita', p);
+    assert.deepEqual([ro.reached, ro.status, ro.body], [false, 403, READ_ONLY_BODY], `read-only ${p}`);
+    const m = partRequest(null, p, MCP);
+    assert.deepEqual([m.reached, m.status], [false, 403], `MCP ${p}`);
+  }
+  assert.deepEqual(JSON.parse(partRequest('github:Owner', '/__termtether/p/ogpart/list').body), { ok: true });
 });

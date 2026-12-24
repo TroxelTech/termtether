@@ -53,3 +53,14 @@ export function displayWidth(str) {
   for (const { segment } of SEG.segment(String(str || ''))) w += clusterWidth(segment);
   return w;
 }
+
+export function indexAtColumn(str, col) {
+  const s = String(str || '');
+  if (!(col >= 0)) return 0;
+  let w = 0;
+  for (const { segment, index } of SEG.segment(s)) {
+    w += clusterWidth(segment);
+    if (w > col) return index + 1;
+  }
+  return 0;
+}

@@ -956,6 +956,18 @@ export function classifyShellDanger(command, depth = 0) {
   return { flag: reasons.length > 0, reasons };
 }
 
+export function shellCommandNames(command, depth = 0) {
+  if (depth > 6) return [];
+  const parsed = parseShell(String(command ?? '')), out = [];
+  for (const st of [...parsed.statements, ...parsed.extra]) for (const sg of st.stages) {
+    const info = inspect(sg.argv);
+    if (info.lookup) continue;
+    if (info.name) out.push(info.name);
+    for (const s of [wrappedScript(info), ...sshScripts(info)]) if (s) out.push(...shellCommandNames(s, depth + 1));
+  }
+  return out;
+}
+
 export function singleShellCommand(command, max = 400, depth = 0) {
   if (/[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(String(command ?? ''))) {
     return { ok: false, error: 'not-one-command' };

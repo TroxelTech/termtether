@@ -29,22 +29,22 @@ const TEXT_NAMES = new Set([
   'procfile', 'vagrantfile', 'justfile', 'cmakelists.txt', '.bashrc', '.zshrc', '.profile', '.bash_profile',
   '.gitconfig', '.npmrc', '.nvmrc', '.tmux.conf', '.vimrc', '.gitattributes', '.dockerignore',
 ]);
-export const ACTIVE = new Set([
-  '.html', '.htm', '.xhtml', '.xht', '.shtml', '.mht', '.mhtml', '.hta', '.svg', '.svgz', '.xml', '.xsl', '.xslt',
-  '.rdf', '.js', '.mjs', '.cjs', '.wasm', '.swf',
+export const SOURCE = new Set([
+  '.html', '.htm', '.xhtml', '.xht', '.shtml', '.svg', '.xml', '.xsl', '.xslt', '.rdf', '.js', '.mjs', '.cjs',
 ]);
+export const ACTIVE = new Set(['.mht', '.mhtml', '.hta', '.svgz', '.wasm', '.swf']);
 
 export function viewKind(name) {
   const base = nodePath.basename(String(name || '')).toLowerCase();
   const ext = nodePath.extname(base);
   if (ACTIVE.has(ext)) return { kind: null, active: true };
+  if (SOURCE.has(ext)) return { kind: 'text', mime: 'text/plain; charset=utf-8', source: true };
   if (IMAGE[ext]) return { kind: 'image', mime: IMAGE[ext] };
   if (ext === '.pdf') return { kind: 'pdf', mime: 'application/pdf' };
   if (MEDIA[ext]) return { kind: 'media', mime: MEDIA[ext] };
   if (MARKDOWN.has(ext)) return { kind: 'markdown', mime: 'text/plain; charset=utf-8' };
   if (TEXT_EXT.has(ext) || TEXT_NAMES.has(base)) return { kind: 'text', mime: 'text/plain; charset=utf-8' };
-  if (!ext || /^\.\d+$/.test(ext)) return { kind: 'sniff' };
-  return { kind: null };
+  return { kind: 'sniff' };
 }
 
 export function looksText(buf) {
@@ -126,12 +126,12 @@ export async function dirBudget(dir, caps) {
   return { ok: true, files, bytes };
 }
 
-export async function escHtmlYielding(text, slice) {
+export async function escHtmlYielding(text, slice, esc = escHtml) {
   const n = slice || 65536, s = String(text);
-  if (s.length <= n) return escHtml(s);
+  if (s.length <= n) return esc(s);
   const parts = [];
   for (let i = 0; i < s.length; i += n) {
-    parts.push(escHtml(s.slice(i, i + n)));
+    parts.push(esc(s.slice(i, i + n)));
     await new Promise((r) => setImmediate(r));
   }
   return parts.join('');
@@ -182,7 +182,7 @@ export function createPathRoutes(d) {
   }
   function kindOf(path) {
     const k = viewKind(path);
-    if (k.kind !== 'sniff') return k;
+    if (k.kind !== 'sniff' && !k.source) return k;
     const b = head(path, 4096);
     return b && looksText(b) ? { kind: 'text', mime: 'text/plain; charset=utf-8' } : { kind: null };
   }
@@ -254,7 +254,7 @@ export function createPathRoutes(d) {
         res.writeHead(200, H('text/html; charset=utf-8', { 'content-length': Buffer.byteLength(html), 'content-disposition': contentDisposition('inline', name + '.html'), ...(how ? { 'x-tt-md-render': how } : {}) }));
         res.end(req.method === 'HEAD' ? undefined : html);
       };
-      const asText = (how) => escHtmlYielding(text).then((e) => send('<pre>' + e + '</pre>', 'text', how));
+      const asText = (how) => escHtmlYielding(text, 0, d.escSlice).then((e) => send('<pre>' + e + '</pre>', 'text', how));
       const fail = () => { if (!res.headersSent) plain(res, 500, 'render error', H('text/plain; charset=utf-8')); };
       if (!asMarkdown) return asText().catch(fail);
       return md.render(text).then((r) => (r.ok ? send(r.html, 'markdown', 'worker') : asText('fallback-' + r.reason))).catch(fail);

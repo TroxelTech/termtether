@@ -1,86 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, cpSync, utimesSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, cpSync, utimesSync } from 'node:fs';
 import { generateKeyPairSync } from 'node:crypto';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { output } from './hostexec.mjs';
+import { createCliBox, CLI } from './cli-box-kit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CLI = join(HERE, 'termtether.mjs');
-const root = mkdtempSync(join(tmpdir(), 'tt-login-oidc-'));
-test.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch { /* empty */ } });
-
-const FAKEBIN = join(root, 'bin');
-mkdirSync(FAKEBIN);
-for (const b of ['sudo', 'launchctl', 'tmux', 'journalctl', 'loginctl']) writeFileSync(join(FAKEBIN, b), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-writeFileSync(join(FAKEBIN, 'systemctl'), `#!/bin/sh
-for a in "$@"; do
-  case "$a" in
-    *ActiveEnterTimestamp*)
-      if [ -n "$MOCK_PROXY_ACTIVE_ENTER" ]; then
-        printf '%s\\n' "$MOCK_PROXY_ACTIVE_ENTER"
-        exit 0
-      fi
-      ;;
-  esac
-done
-exit 1
-`, { mode: 0o755 });
-const PRELOAD = join(root, 'mock-fetch.mjs');
-writeFileSync(PRELOAD, `
-import { appendFileSync } from 'node:fs';
-// MOCK_TTY=1 makes the run look like the update's tmux pane (stdin/stdout are a TTY there; spawnSync's are pipes).
-if (process.env.MOCK_TTY === '1') for (const s of [process.stdin, process.stdout]) Object.defineProperty(s, 'isTTY', { value: true, configurable: true });
-// MOCK_OWNER (unset = the email owner) names the owner both the device poll and /__authz answer with.
-const mockOwner = process.env.MOCK_OWNER || null;
-globalThis.fetch = async (url) => {
-  const u = String(url);
-  appendFileSync(process.env.MOCK_LOG, u + '\\n');
-  const json = (o, status = 200) => ({ ok: status < 300, status, text: async () => JSON.stringify(o), json: async () => o });
-  if (u.includes('/__device/start')) return json({ poll_id: 'p1', verification_uri: 'https://github.com/login/device', user_code: 'WDJB-MJHT', expires_in: 899, interval: 0.01 });
-  if (u.includes('/__device/poll')) return json({ status: 'authorized', handle: 'h', credential: 'NEWCRED', superseded: 0, owner: mockOwner, owner_email: mockOwner ? null : 'owner@x.io' });
-  // MOCK_BIND unset = no bindJwk member at all; set (even to '') = served as that string.
-  const bind = 'MOCK_BIND' in process.env ? { bindJwk: process.env.MOCK_BIND } : {};
-  // MOCK_HDN_AUD: the same rule for oidc.hdnAud.
-  const hdn = 'MOCK_HDN_AUD' in process.env ? { hdnAud: process.env.MOCK_HDN_AUD } : {};
-  // a 200 whose body is not JSON. r.json() would quote it; getAuthz must not.
-  if (u.includes('/__authz') && process.env.MOCK_AUTHZ_RAW != null) return { ok: true, status: 200, text: async () => process.env.MOCK_AUTHZ_RAW, json: async () => JSON.parse(process.env.MOCK_AUTHZ_RAW) };
-  if (u.includes('/__authz')) return json({ owner: mockOwner || 'email:owner@x.io', active: true, subs: [], oidc: { issuer: process.env.MOCK_ISS, aud: process.env.MOCK_AUD, ...bind, ...hdn } });
-  return json({ error: 'mocked out' }, 503);
-};
-`);
+const kit = createCliBox({ prefix: 'tt-login-oidc-' });
+const { root, box } = kit;
+test.after(kit.cleanup);
+const run = (cfg, argv, { iss = B, aud = AUD_A, ...opts } = {}) => kit.run(cfg, argv, { iss, aud, ...opts });
 
 const A = 'https://a.cloudflareaccess.com', B = 'https://evil.example';
 const AUD_A = 'aud-a', AUD_B = 'aud-b';
 const pinned = ({ iss = A, aud = AUD_A, extra = '', base = 'termtether.io' } = {}) => `RELAY_BASE_DOMAIN=${base}\nTT_HANDLE=h\nTT_CONNECTOR_CRED=OLDCRED\n`
   + 'TT_OWNER=email:owner@x.io\n' + (iss ? `TT_OIDC_ISSUER=${iss}\n` : '') + (aud ? `TT_OIDC_AUD=${aud}\n` : '') + extra;
 
-let n = 0;
-function box(relayEnv) {
-  const cfg = join(root, 'cfg-' + (++n));
-  mkdirSync(cfg, { recursive: true, mode: 0o700 });
-  writeFileSync(join(cfg, 'relay.env'), relayEnv, { mode: 0o600 });
-  return cfg;
-}
-function run(cfg, argv, { iss = B, aud = AUD_A, env = {}, cli = CLI, input = '' } = {}) {
-  const log = cfg + '.fetch.log';
-  writeFileSync(log, '');
-  const r = spawnSync(process.execPath, ['--import', PRELOAD, cli, ...argv], {
-    encoding: 'utf8', input,
-    env: { ...process.env, HOME: root, TT_CONFIG_DIR: cfg, TT_RELAY_ENV: join(cfg, 'relay.env'), TT_INSTALL_ROOT: join(root, 'no-install'), TT_SITE_ENV: '',
-      NO_COLOR: '1', MOCK_LOG: log, MOCK_ISS: iss, MOCK_AUD: aud, TT_PIN_FROM_AUTHZ: '', TT_AUTO_UPDATE: '', TMUX: '', TMUX_TMPDIR: join(root, 'no-tmux'),
-      MOCK_PROXY_ACTIVE_ENTER: `@${Math.floor(Date.now() / 1000) + 86400 * 365}`,
-      PATH: FAKEBIN + ':' + process.env.PATH, XDG_RUNTIME_DIR: join(root, 'no-bus'), ...env },
-    timeout: 60000,
-  });
-  r.fetched = readFileSync(log, 'utf8');
-  r.env = existsSync(join(cfg, 'relay.env')) ? readFileSync(join(cfg, 'relay.env'), 'utf8') : '';
-  r.key = (k) => { const m = new RegExp(`^${k}=(.*)$`, 'm').exec(r.env); return m ? m[1] : null; };
-  return r;
-}
 const login = (cfg, opts = {}) => run(cfg, ['login', 'h', ...(opts.flags || [])], opts);
 
 test('claim: a changed OIDC issuer/aud from infra is refused unless confirmed on the box — login with the same owner refuses a changed OIDC issuer without on-box confirmation', () => {

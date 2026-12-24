@@ -127,16 +127,22 @@
     try { return await st.inflight; } finally { st.inflight = null; }
   }
 
+  let watching = false;
   function watch() {
+    if (watching) return true;
     const c = window.__termtetherConn;
     if (!c || typeof c.subscribe !== 'function') return false;
+    watching = true;
     c.subscribe((s) => {
       if (s && s.phase === 'connected') loopReset();
       else if (s && s.phase === 'signin') check('signin', false);
     });
     return true;
   }
-  if (!watch()) later(watch, 0);
+  if (!watch()) {
+    later(watch, 0);
+    try { window.addEventListener('tt-conn-ready', () => { try { watch(); } catch (e) {} }); } catch (e) {}
+  }
 
   window.__ttOriginRekey = { check };
   window.__ttOriginRekeyCore = { ownHash, lookupUrl, verdict, plan, loopStep, MIN_GAP_MS, GO_MS, LOOP_MAX, LOOP_MS };

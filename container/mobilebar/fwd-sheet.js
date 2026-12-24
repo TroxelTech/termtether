@@ -28,6 +28,7 @@
   }
   function shareLine(s) {
     const when = (ms) => { try { return new Date(ms).toLocaleString(); } catch (e) { return String(ms); } };
+    if (s.unsaved) return 'Shared link · stopped, but not saved: a restart brings it back. Revoke it again';
     if (!s.redeemed) return 'Shared link · not opened yet · works until ' + when(s.expires || 0);
     return 'Shared link · opened ' + when(s.redeemed) + (s.used && s.used !== s.redeemed ? ' · last used ' + when(s.used) : '');
   }
@@ -66,7 +67,7 @@
     return r.json();
   });
   const routePost = (body) => fetch('/__termtether/forwards', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    .then((r) => r.json().catch(() => ({})));
+    .then((r) => r.json().catch(() => ({})).then((d) => (r.status === 503 && d && d.error === 'unreachable' ? { ok: false, error: 'Could not reach this TermTether' } : d)));
 
   const NOTE = 'Open a web app running on this TermTether (for example Netdata on port 19999) in its own browser tab. Only ports you add here are reachable, only by people this TermTether allows, and each opens on its own separate origin.';
 
@@ -296,6 +297,45 @@
       return box;
     }
 
+    function syncLine(p, st, target) {
+      if (!p.via && !p.nosync) return null;
+      const ln = el('div', 'ttfwdsync'); ln.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px;padding:4px 4px 0;color:var(--ttmute,inherit)';
+      if (p.via) {
+        const w = p.via.words || 'another of your boxes';
+        const chip = el('span', 'ttfwdvia', 'From ' + w);
+        chip.title = 'Added on your box ' + w + ' by box sync. On this box it forwards this box\'s own ' + target + '.';
+        chip.style.cssText = 'padding:1px 6px;border:1px solid var(--ttline2,#444);border-radius:9px';
+        ln.appendChild(chip);
+      }
+      if (p.nosync) {
+        ln.appendChild(el('span', 'ttfwdlocal', 'This box only'));
+        if (st.syncing) {
+          const b = textBtn('Sync again', 'Sync ' + target + ' with your other boxes again');
+          d.onTap(b, () => post({ op: 'resync', key: p.key }).then(after('Syncing ' + target + ' again')));
+          ln.appendChild(b);
+        }
+      }
+      return ln;
+    }
+    const AWAY_WHY = { denied: 'this box never forwards that port', unresolved: 'host not found here', full: 'list full here', unreadable: 'list unreadable here', held: 'waiting for you' };
+    function awayList(rows) {
+      const box = el('div', 'ttfwdaway'); box.style.cssText = 'font-size:12px;padding:4px;color:var(--ttmute,inherit)';
+      box.appendChild(el('div', null, 'From your other boxes, not on this box:'));
+      for (const r of rows) {
+        const ln = el('div', 'ttfwdawayrow'); ln.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px';
+        ln.appendChild(el('span', null, (r.name ? r.name + ' — ' : '') + r.target + ' (' + (AWAY_WHY[r.why] || 'not applied') + ')'));
+        if (r.why === 'held') {
+          const yes = textBtn('Forward here', 'Forward ' + r.target + ' on this box');
+          const no = textBtn('Not here', 'Keep ' + r.target + ' off this box');
+          d.onTap(yes, () => post({ op: 'adopt', key: r.key }).then(after('Forwarding ' + r.target)));
+          d.onTap(no, () => post({ op: 'dismiss', key: r.key }).then(after('Kept ' + r.target + ' off this box')));
+          ln.appendChild(yes); ln.appendChild(no);
+        }
+        box.appendChild(ln);
+      }
+      return box;
+    }
+
     function paint(st) {
       last = st;
       if (sharing && !(st && st.canShare && (st.ports || []).some((p) => String(!p.target || p.target === String(p.port) ? p.port : p.target) === sharing.key && p.label === sharing.label))) endShare();
@@ -335,7 +375,15 @@
         }
         const rm = iconButton(doc, 'x', '×', 'Stop forwarding ' + what, 'c7it');
         rm.style.color = 'var(--ttmute)';
-        confirmIcon(rm, 'Stop forwarding ' + what, '✕ Stop — Confirm?', 'Open tabs for this app stop working', () => post({ op: 'remove', port: key }).then(after('Stopped forwarding ' + what)));
+        const rmHint = st.syncing && !p.nosync
+          ? 'Stop forwarding ' + (p.name || what) + ' on this box and on your other boxes that sync HTTP forwarding rules? Links and shared links to it stop working.'
+          : 'Open tabs for this app stop working';
+        confirmIcon(rm, 'Stop forwarding ' + what, '✕ Stop — Confirm?', rmHint, () => post({ op: 'remove', port: key }).then(after('Stopped forwarding ' + what)));
+        if (p.unsaved) {
+          const off = el('div', 'ttfwdunsaved', label + ': stopped, but not saved. A restart brings it back. Stop it again'); off.style.cssText = 'flex:1 1 auto;min-width:0;padding:4px;overflow-wrap:anywhere;color:var(--ttmute,inherit)';
+          row.appendChild(off); row.appendChild(rm); wrap.appendChild(row); list.appendChild(wrap);
+          continue;
+        }
         let wb = null;
         if (p.warn) {
           const wt = '⚠ ' + p.warn;
@@ -357,8 +405,11 @@
         }
         const tl = tlsLine(p, key, what);
         if (tl) wrap.appendChild(tl);
+        const sl = syncLine(p, st, local ? 'port ' + p.port : where);
+        if (sl) wrap.appendChild(sl);
         list.appendChild(wrap);
       }
+      if (Array.isArray(st.synced) && st.synced.length) list.appendChild(awayList(st.synced));
       const empty = !st.ports.length;
       if (!formOpen && !empty) { if (focusEl) focusEl.focus(); return; }
       const form = el('div', 'ttfwdform'); form.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:4px';
@@ -426,21 +477,22 @@
     }
 
     const R = window.__ttShellRetry;
-    const conn = d.onConn || ((fn) => { const c = window.__termtetherConn; return c && c.subscribe ? c.subscribe(fn) : () => {}; });
     let retry = null;
     const live = () => root.isConnected !== false;
     const stopRetry = () => { if (retry) { retry.stop(); retry = null; } };
+    function failed(f) {
+      list.textContent = '';
+      if (f && f.wait) { list.appendChild(R.note(f.text)); return; }
+      list.appendChild(el('div', 'ttnote ttwarn', 'Could not reach this TermTether' + (f ? ': ' + f.cause + ' — retrying in ' + f.secs + 's' : '.')));
+      if (retry) { const b = textBtn('↻ Retry', 'Retry loading HTTP forwarding'); d.onTap(b, () => retry && retry.retryNow()); list.appendChild(b); }
+    }
     function reload() {
       return Promise.resolve().then(get).then((st) => { stopRetry(); paint(st); }, (e) => {
         if (!live()) { stopRetry(); return; }
         const cause = R ? R.causeText(e) : '';
         if (last) { d.toast('Could not reach this TermTether' + (cause ? ': ' + cause : '')); return; }
-        if (R && !retry) retry = R.make({ attempt: () => (live() ? reload() : stopRetry()), onConn: conn });
-        const f = retry && retry.failed(e);
-        list.textContent = '';
-        const n = el('div', 'ttnote ttwarn', 'Could not reach this TermTether' + (f ? ': ' + f.cause + ' — retrying in ' + f.secs + 's' : '.'));
-        list.appendChild(n);
-        if (retry) { const b = textBtn('↻ Retry', 'Retry loading HTTP forwarding'); d.onTap(b, () => retry && retry.retryNow()); list.appendChild(b); }
+        if (R && !retry) retry = R.make({ attempt: () => (live() ? reload() : stopRetry()), onConn: d.onConn, onLink: (f) => (live() ? failed(f) : stopRetry()) });
+        failed(retry && retry.failed(e));
       });
     }
     reload();

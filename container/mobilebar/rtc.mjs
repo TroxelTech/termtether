@@ -10,14 +10,14 @@ import { ownerTag } from './client-owner.mjs';
 import { RELAYED_NO_CALLER } from './owner-guard.mjs';
 import { authRefusedFrame } from './owner-hint.mjs';
 import { SHARED_TERM_DIR, TMUX_SOCKET, ttydUpstream, CONFIG_DIR, RELAY_BASE } from './config.mjs';
-import { isTestTierBase, stunUrls, testTierTurn } from './test-tier.mjs';
+import { tierPolicy, stunUrls, staticTurn } from './tier-policy.mjs';
 import { issueGrant, withGrantArg } from './ttyd-grant.mjs';
 import { usage, isTtydInput } from './dev-usage.mjs';
 import { wsDial, upstreamDownReason } from './ttyd-upstream.mjs';
 let ttydDownLoggedAt = 0;
 import { revokedCtrlFrame, ROLE_CHANGED } from './live-revoke.mjs';
 import { createReadOnlyInputFilter, withRoleArg } from './readonly-term.mjs';
-import { parseRole, leastRole, ROLE_READ_ONLY, READ_ONLY_ANY_WORKSPACE } from './share-role-gate.mjs';
+import { parseRole, leastRole, ROLE_READ_ONLY, ROLE_OWNER, READ_ONLY_ANY_WORKSPACE } from './share-role-gate.mjs';
 import { createOutputCoalescer } from './term-coalesce.mjs';
 import { wireTermBackpressure } from './term-backpressure.mjs';
 import { readTermAck } from './term-ack.mjs';
@@ -25,13 +25,15 @@ import { createTermCompressor, createSwitchLog, Z_OPTIN } from './term-compress.
 import { APP_LEASE, BG_LEASE_MS, bgLeaseMax, createLeasePool, parseLeaseFrame } from './bg-lease.mjs';
 import { boxAlerts } from './alert-feed.mjs';
 import { boxEvents } from './ctrl-events.mjs';
+import { boxMetrics } from './netdata-feed.mjs';
 import { bridgeForward } from './fwd-relay.mjs';
 import { channelVerdict, offerFingerprint } from './fwd-peer.mjs';
 import { createPeerBudget, pendingSaturationNotice, unknownLabelNotice, pendingCapOf, MAX_PENDING_PEERS } from './fwd-budget.mjs';
 import { CTRL_MAX_UPLOADS, CTRL_MAX_REQUESTS, CTRL_PEER_BUF_MAX, CTRL_UPLOAD_IDLE_MS, CTRL_BOX_BUF_MAX, ctrlBoxQueue, createUploadBody, pumpResponse, createCapLog, loopbackFailure } from './ctrl-stream.mjs';
 import { createLinkBook, linkKey, reapLine, reapNotice, pcTransport } from './box-link.mjs';
 import { createVoiceHub, voiceEnabled } from './voice.mjs';
-import { clientTty, tmuxP } from './tmux.mjs';
+import { clientFormat, clientTty, tmuxOut } from './tmux.mjs';
+import { createTabRecords, LEFT_FMT } from './tab-record.mjs';
 import { spawn, execFile } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 
@@ -54,11 +56,12 @@ const RTC_BIND = (() => {
 })();
 if (RTC_BIND) console.log('[termtether/rtc] binding ICE to', RTC_BIND, '(escape hatch; disables non-bound direct paths)');
 
-const TEST_TIER = isTestTierBase(RELAY_BASE);
-const STUN = stunUrls(RELAY_BASE, process.env, ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']);
+const TIER = tierPolicy(RELAY_BASE);
+const STATIC_TURN = TIER.turn === 'static';
+const STUN = stunUrls(TIER, process.env);
 
 function turnCred(caller) {
-  if (TEST_TIER) return testTierTurn(RELAY_BASE, process.env);
+  if (STATIC_TURN) return staticTurn(TIER, process.env);
   return coturnCred({ secret: process.env.TT_TURN_SECRET, urls: process.env.TT_TURN_URL, ttl: process.env.TT_TURN_TTL, caller });
 }
 
@@ -100,7 +103,7 @@ const cfTurn = createCfTurn({
 });
 async function cloudflareIce(caller, who = {}) {
   const kid = process.env.TT_CF_TURN_KEY_ID, tok = process.env.TT_CF_TURN_TOKEN;
-  if (TEST_TIER || !kid || !tok) return null;
+  if (STATIC_TURN || !kid || !tok) return null;
   const got = await cfTurn.get({ kid, tok, ttl: process.env.TT_CF_TURN_TTL, caller, sub: who.sub || '', iat: who.iat || 0 });
   if (!got) return null;
   if (got.stale) console.error('[termtether/rtc] cloudflare TURN: serving a STALE cached credential (past its reuse window by ' + Math.round(got.staleFor / 1000) + 's)');
@@ -109,7 +112,7 @@ async function cloudflareIce(caller, who = {}) {
 
 export async function clientIceConfig(caller, who = {}) {
   const iceServers = [{ urls: STUN }];
-  const cfConfigured = !TEST_TIER && !!(process.env.TT_CF_TURN_KEY_ID && process.env.TT_CF_TURN_TOKEN);
+  const cfConfigured = !STATIC_TURN && !!(process.env.TT_CF_TURN_KEY_ID && process.env.TT_CF_TURN_TOKEN);
   const got = await cloudflareIce(caller, who), cf = got && got.server; if (cf) iceServers.push(cf);
   const t = turnCred(caller); if (t) iceServers.push({ urls: t.urls, username: t.username, credential: t.credential });
   const registered = ['cloudflare', 'coturn'], configured = [], minted = [], failed = [];
@@ -178,7 +181,7 @@ export const clearTermBp = (key) => termBpBook.clear(key);
 export const linkBp = (key) => termBpBook.take(key);
 const reapLog = reapNotice();
 export const boxLink = (key) => linkBook.get(key);
-const voiceHub = voiceEnabled(process.env) ? createVoiceHub({ ndc: nodeDataChannel, iceStrings, tmuxP, clientTty, ownerTag, spawn, execFile, readFileSync, readdirSync }) : null;
+const voiceHub = voiceEnabled(process.env) ? createVoiceHub({ ndc: nodeDataChannel, iceStrings, tmuxOut, clientTty, ownerTag, spawn, execFile, readFileSync, readdirSync }) : null;
 
 function peerLifecycle({ closePc, idleMs = PEER_IDLE_MS, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, onLeaseEnd = () => {} }) {
   let live = 0, idle = null, closed = false, leaseUntil = 0, leasable = false;
@@ -266,12 +269,13 @@ export async function handleOffer(offerSdp, offerCandidates = [], opts = {}) {
     const life = peerLifecycle({ closePc, onLeaseEnd: () => bgLeases.release() });
     const onLease = (kind) => {
       if (kind === 'fg') { life.foreground(); return null; }
-      if (kind === 'app') {
-        if (!life.leased() && !bgLeases.acquire()) return { type: 'lease', ok: false, app: true };
+      if (kind === 'app' || kind === 'ui') {
+        const tag = kind === 'ui' ? { ui: true } : { app: true };
+        if (!life.leased() && !bgLeases.acquire()) return { type: 'lease', ok: false, ...tag };
         const had = life.leased();
         const g = life.appLease(APP_LEASE);
-        if (!g) { if (!had) bgLeases.release(); return { type: 'lease', ok: false, app: true }; }
-        return { type: 'lease', ok: true, ms: g.ms, app: true };
+        if (!g) { if (!had) bgLeases.release(); return { type: 'lease', ok: false, ...tag }; }
+        return { type: 'lease', ok: true, ms: g.ms, ...tag };
       }
       if (life.leased()) return { type: 'lease', ok: true, ms: 0 };
       if (!bgLeases.acquire()) return { type: 'lease', ok: false };
@@ -284,7 +288,7 @@ export async function handleOffer(offerSdp, offerCandidates = [], opts = {}) {
     if (voiceHub && via !== 'fwd') voice = voiceHub.forPeer({ sub: () => authedSub, ...(ownIce ? { ice } : {}) });
     const bridgeTerm = (dc) => {
       const role = leastRole(authedRole, roleFor(authedSub, opts));
-      const args = { ...termArgsFromDc(dc, opts), sub: authedSub, readOnly: role === ROLE_READ_ONLY };
+      const args = { ...termArgsFromDc(dc, opts), sub: authedSub, readOnly: role === ROLE_READ_ONLY, owner: role === ROLE_OWNER };
       if (terms.clash(args.cid, args)) { refuseClash(dc, args.cid); return; }
       bridgeToTtyd(pc, dc, life.termOpened(), { ...args, peer: { pc, close: closePc, terms: life.liveTerms } });
     };
@@ -368,7 +372,7 @@ export async function handleOffer(offerSdp, offerCandidates = [], opts = {}) {
         return;
       }
       if (label === 'ctrl' && ctrlDc) { try { dc.close(); } catch {} return; }
-      if (label === 'ctrl') bridgeControl(ctrlDc = dc, opts.session, gate ? { ...gate, onAuthed } : null, () => authedSub, onLease, boxAlerts, () => authedIat, voice, boxEvents, () => pcTransport(pc), () => authedRole);
+      if (label === 'ctrl') bridgeControl(ctrlDc = dc, opts.session, gate ? { ...gate, onAuthed } : null, () => authedSub, onLease, boxAlerts, () => authedIat, voice, boxEvents, () => pcTransport(pc), () => authedRole, boxMetrics);
       // SAFETY: terminal channels are capped per peer. Before ctrl auth a peer is anonymous, and each held
       else if (authed) { if (life.liveTerms() >= TERM_LIVE_MAX) { try { dc.close(); } catch {} } else bridgeTerm(dc); }
       else if (heldTerm.length >= HELD_TERM_MAX) { try { dc.close(); } catch {} }
@@ -404,8 +408,10 @@ export function ttydWsUrl(args = {}, TTYD_WS = 'ws://localhost/ws') {
   const tag = ownerTag(args.sub);
   if (tag) parts.push('arg=sub:' + tag);
   if (TMUX_SOCKET.socket) parts.push('arg=sock:' + TMUX_SOCKET.socket);
-  return withRoleArg(parts.length ? `${TTYD_WS}?${parts.join('&')}` : TTYD_WS, args.readOnly === true);
+  return withRoleArg(parts.length ? `${TTYD_WS}?${parts.join('&')}` : TTYD_WS, args.readOnly === true, args.owner === true);
 }
+
+const tabRecs = createTabRecords(TMUX_SOCKET.termDir);
 
 function bridgeToTtyd(pc, dc, onGone = () => {}, args = {}) {
   const pending = [];
@@ -456,7 +462,13 @@ function bridgeToTtyd(pc, dc, onGone = () => {}, args = {}) {
     if (term && isTtydInput(m)) term.input();
     if (wsOpen) sendToTtyd(m); else pending.push(m);
   });
-  dc.onClosed(() => { slot.release(); if (term) term.detach(); forgetBp(); bp.close(); tz.close(); try { if (ws) ws.close(); } catch {} onGone(); });
+  const leave = () => {
+    const end = () => { slot.release(); try { if (ws) ws.close(); } catch {} };
+    const own = ownerTag(args.sub), tty = wsOpen && !args.readOnly ? clientTty(args.cid, own) : '';
+    if (!tty) return end();
+    clientFormat(tty, LEFT_FMT, (e, at) => { if (!e && at && slot.release()) tabRecs.leave(args.cid, own, at); end(); });
+  };
+  dc.onClosed(() => { if (term) term.detach(); forgetBp(); bp.close(); tz.close(); leave(); onGone(); });
 }
 
 const CTRL_LOOPBACK = `http://127.0.0.1:${Number(process.env.LISTEN_PORT || 4020)}`;
@@ -467,18 +479,20 @@ const CTRL_CHUNK = 32 * 1024;
 const CTRL_MAX_BODY = 256 * 1024 * 1024;
 const CTRL_BUF_HIGH = 8 * 1024 * 1024;
 
-function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null, alerts = null, currentIat = () => 0, voice = null, events = null, transport = () => 'turn', currentRole = () => 'read-only') {
+function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null, alerts = null, currentIat = () => 0, voice = null, events = null, transport = () => 'turn', currentRole = () => 'read-only', metrics = null) {
   const role = () => { try { const r = currentRole(); return ['owner', 'co-owner', 'standard', 'read-only'].includes(r) ? r : 'read-only'; } catch { return 'read-only'; } };
   const inflight = new Map();
   const active = new Set();
   const capLog = createCapLog();
   const bufAmt = () => { try { return typeof dc.bufferedAmount === 'function' ? dc.bufferedAmount() : (dc.bufferedAmount || 0); } catch { return 0; } };
   const isOpen = () => { try { return typeof dc.isOpen === 'function' ? dc.isOpen() : true; } catch { return false; } };
-  const drain = async () => { let g = 0; while (isOpen() && bufAmt() > CTRL_BUF_HIGH && g++ < 5000) await new Promise((r) => setTimeout(r, 15)); };
+  const drain = async (live = isOpen) => { let g = 0; while (live() && bufAmt() > CTRL_BUF_HIGH && g++ < 5000) await new Promise((r) => setTimeout(r, 15)); };
   const send = (o) => { try { dc.sendMessage(JSON.stringify(o)); } catch {} };
+  const refusal = (id, status, error) => send({ id, status, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: false, error })).toString('base64') });
   let authed = !gate;
   let unsubAlerts = null;
   let unsubEvents = null;
+  let metricsSub = null;
   const closeUnauthed = () => { clearTimeout(authTimer); try { dc.close(); } catch {} if (gate && gate.closePc) gate.closePc(); };
   const authTimer = gate ? setTimeout(() => { if (!authed) { try { if (gate.reap) gate.reap('no-ctrl-auth'); } catch {} closeUnauthed(); } }, 10000) : null;
 
@@ -486,9 +500,11 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     if (typeof m.path !== 'string' || !m.path.startsWith('/__termtether/')) return null;
     let target; try { target = new URL(CTRL_LOOPBACK + m.path); } catch { return null; }
     if (/(?:^|[/%])(?:\.\.|%2e)/i.test(m.path) || !target.pathname.startsWith('/__termtether/')) return null;
-    if (target.pathname === '/__termtether/push' || target.pathname === '/__termtether/winevent') return { deny: 403 };
+    if (target.pathname === '/__termtether/push' || target.pathname === '/__termtether/winevent'
+      || target.pathname === '/__termtether/question-over') return { deny: 403 };
     if (target.pathname.startsWith('/__termtether/collab/') && target.pathname !== '/__termtether/collab/transcript'
       && !/^\/__termtether\/collab\/setup(?:\/begin|\/poll)?$/.test(target.pathname)) return { deny: 403 };
+    if (target.pathname === '/__termtether/chat-read') return { deny: 403 };
     const headers = {};
     for (const [k, v] of Object.entries(m.headers || {})) { const lk = k.toLowerCase(); if (typeof v === 'string' && (lk === 'content-type' || lk === 'accept')) headers[k] = v; }
     headers.host = CTRL_HOST;
@@ -516,17 +532,27 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     clearTimeout(rq.idle); active.delete(rq);
     if (inflight.get(rq.id) === rq) inflight.delete(rq.id);
   };
-  const refuse = (rq, status, reason, detail) => {
+  const refuse = (rq, status, error, reason, detail) => {
     capLog(reason, detail);
-    if (!rq.replied) { rq.replied = true; send({ id: rq.id, status, headers: {}, body: '' }); }
+    if (!rq.replied) { rq.replied = true; refusal(rq.id, status, error); }
     if (rq.body) rq.body.fail(new Error(reason));
     try { rq.ac.abort(); } catch {}
     finish(rq);
   };
+  const drop = (rq, why) => { if (rq.body) rq.body.fail(new Error(why)); try { rq.ac.abort(); } catch {} finish(rq); };
   const armIdle = (rq) => {
     clearTimeout(rq.idle);
-    rq.idle = setTimeout(() => refuse(rq, 408, 'upload idle', `no chunk for ${CTRL_UPLOAD_IDLE_MS / 1000}s`), CTRL_UPLOAD_IDLE_MS);
+    rq.idle = setTimeout(() => refuse(rq, 408, rq.body.queued() ? 'the box could not keep up with this upload; try again' : 'the upload stalled for a minute', 'upload idle', `no chunk for ${CTRL_UPLOAD_IDLE_MS / 1000}s`), CTRL_UPLOAD_IDLE_MS);
     if (rq.idle && rq.idle.unref) rq.idle.unref();
+  };
+
+  const CTRL_ROOM = CTRL_PEER_BUF_MAX * 3 / 4 / CTRL_MAX_UPLOADS;
+  const giveRoom = (rq) => {
+    if (!rq.paced || inflight.get(rq.id) !== rq) return;
+    const room = rq.size - rq.body.queued() + CTRL_ROOM;
+    if (room - rq.room < CTRL_ROOM / 4) return;
+    rq.room = room; send({ id: rq.id, room });
+    armIdle(rq);
   };
 
   const doRequest = async (rq, p, method, body) => {
@@ -539,10 +565,11 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
       if (rq.replied) { try { await r.body?.cancel(); } catch {} return; }
       rq.replied = true; pumping = true;
       if (rq.body && inflight.get(rq.id) === rq) { inflight.delete(rq.id); clearTimeout(rq.idle); rq.body.end(); }
-      await pumpResponse(r, { id: rq.id, send, drain, isOpen, bufAmt, chunk: CTRL_CHUNK, high: CTRL_BUF_HIGH });
+      const live = () => isOpen() && !rq.done;
+      await pumpResponse(r, { id: rq.id, send: (o) => { if (!rq.done) send(o); }, drain: () => drain(live), isOpen: live, bufAmt, chunk: CTRL_CHUNK, high: CTRL_BUF_HIGH });
     } catch (e) {
       if (e && e.reason === 'stalled') capLog('response stalled', `the channel stayed above ${CTRL_BUF_HIGH >> 20} MB buffered for the whole drain window; response dropped`);
-      if (isOpen() && (!rq.replied || pumping)) {
+      if (isOpen() && !rq.done && (!rq.replied || pumping)) {
         if (!rq.ac.signal.aborted && !(e && e.reason === 'stalled')) capLog(pumping ? 'response failed part-way' : 'loopback fetch failed', loopbackFailure(p.target.pathname, e));
         send({ id: rq.id, status: 502, headers: {}, body: '' });
       }
@@ -554,11 +581,11 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
   };
   const admit = (m) => {
     const id = m.id;
-    if (active.size >= CTRL_MAX_REQUESTS) { capLog('too many requests', `${CTRL_MAX_REQUESTS} in flight on this peer`); send({ id, status: 429, headers: {}, body: '' }); return null; }
+    if (active.size >= CTRL_MAX_REQUESTS) { capLog('too many requests', `${CTRL_MAX_REQUESTS} in flight on this peer`); refusal(id, 429, 'too many requests at once'); return null; }
     const p = prepare(m);
     if (!p) { send({ id, status: 400, headers: {}, body: '' }); return null; }
     if (p.deny) { send({ id, status: p.deny, headers: {}, body: '' }); return null; }
-    const rq = { id, ac: new AbortController(), body: null, size: 0, idle: null, replied: false, done: false };
+    const rq = { id, ac: new AbortController(), body: null, size: 0, maxBody: CTRL_MAX_BODY, paced: false, room: 0, idle: null, replied: false, done: false };
     active.add(rq);
     return { rq, p, method: String(m.method || 'GET').toUpperCase() };
   };
@@ -577,9 +604,18 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     let m; try { m = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString()); } catch { return; }
     const lease = parseLeaseFrame(m);
     if (lease === 'app' && role() === 'read-only') { send({ type: 'lease', ok: false, app: true }); return; }
+    if (lease === 'ui' && role() !== 'owner') { send({ type: 'lease', ok: false, ui: true }); return; }
     if (lease) { if (onLease) { const ack = onLease(lease); if (ack) send(ack); } return; }
     if (alerts && alerts.isSub(m)) { if (!unsubAlerts) unsubAlerts = alerts.subscribe((f) => { if (isOpen()) send(f); }, currentSub); return; }
     if (events && events.isSub(m)) { if (!unsubEvents) unsubEvents = events.subscribe((f) => { if (isOpen()) send(f); }, currentSub); return; }
+    if (metrics && metrics.isSub(m)) {
+      if (role() !== 'owner') { send({ type: 'metrics', state: 'refused' }); return; }
+      const want = metrics.isSub(m);
+      if (metricsSub) metricsSub.setDetail(want.detail);
+      else metricsSub = metrics.subscribe((f) => { if (isOpen()) send(f); }, currentSub, want);
+      return;
+    }
+    if (metrics && metrics.isUnsub(m)) { if (metricsSub) { metricsSub.close(); metricsSub = null; } return; }
     if (voice && m && m.type === 'voice') {
       if (role() === 'read-only') { send({ type: 'voice', op: 'error', why: 'read-only' }); return; }
       voice.handle(m, (f) => { if (isOpen()) send(f); });
@@ -588,13 +624,14 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     if (m && m.type === 'ping' && Object.keys(m).length === 1) { send({ type: 'pong' }); return; }
     if (m && m.type === 'caps' && Object.keys(m).length === 1) { send({ type: 'caps', caps: ['tack', 'tz'] }); return; }
     if (!m || !m.id) return;
+    if (m.cancel === true) { for (const rq of [...active]) if (rq.id === m.id) { rq.replied = true; drop(rq, 'cancelled'); } return; }
     if (m.c != null) {
       const rq = inflight.get(m.id); if (!rq) return;
       const chunk = Buffer.from(String(m.c), 'base64'); rq.size += chunk.length;
-      if (rq.size > CTRL_MAX_BODY) { refuse(rq, 413, 'request body over cap', `${CTRL_MAX_BODY >> 20} MB per request`); return; }
-      rq.body.push(chunk); armIdle(rq);
-      if (peerQueued() > CTRL_PEER_BUF_MAX) refuse(rq, 413, 'peer upload buffer full', `over ${CTRL_PEER_BUF_MAX >> 20} MB queued and not drained`);
-      else if (ctrlBoxQueue.total() > CTRL_BOX_BUF_MAX) refuse(rq, 413, 'box upload buffer full', `over ${CTRL_BOX_BUF_MAX >> 20} MB queued box-wide and not drained`);
+      if (rq.size > rq.maxBody) { refuse(rq, 413, `over ${CTRL_MAX_BODY >> 20} MB in one request`, 'request body over cap', `${CTRL_MAX_BODY >> 20} MB per request`); return; }
+      rq.body.push(chunk); armIdle(rq); giveRoom(rq);
+      if (peerQueued() > CTRL_PEER_BUF_MAX) refuse(rq, 413, 'the box could not keep up with this upload; try again', 'peer upload buffer full', `over ${CTRL_PEER_BUF_MAX >> 20} MB queued and not drained`);
+      else if (ctrlBoxQueue.total() > CTRL_BOX_BUF_MAX) refuse(rq, 413, 'the box could not keep up with this upload; try again', 'box upload buffer full', `over ${CTRL_BOX_BUF_MAX >> 20} MB queued box-wide and not drained`);
       return;
     }
     if (m.fin) {
@@ -604,11 +641,13 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     }
     if (m.chunked) {
       if (inflight.has(m.id)) { capLog('duplicate request id'); send({ id: m.id, status: 409, headers: {}, body: '' }); return; }
-      if (uploads() >= CTRL_MAX_UPLOADS) { capLog('too many uploads', `${CTRL_MAX_UPLOADS} chunked requests already open on this peer`); send({ id: m.id, status: 429, headers: {}, body: '' }); return; }
+      if (uploads() >= CTRL_MAX_UPLOADS) { capLog('too many uploads', `${CTRL_MAX_UPLOADS} chunked requests already open on this peer`); refusal(m.id, 429, 'too many uploads at once'); return; }
       const a = admit(m); if (!a) return;
       if (a.method === 'GET' || a.method === 'HEAD') { doRequest(a.rq, a.p, a.method, undefined); return; }
-      a.rq.body = createUploadBody();
-      inflight.set(m.id, a.rq); armIdle(a.rq);
+      if (a.method === 'POST' && a.p.target.pathname === '/__termtether/upload' && a.p.headers['x-tt-transport'] === 'direct' && role() !== 'read-only') a.rq.maxBody = Infinity;
+      a.rq.paced = m.room === true;
+      a.rq.body = createUploadBody(() => giveRoom(a.rq));
+      inflight.set(m.id, a.rq); armIdle(a.rq); giveRoom(a.rq);
       doRequest(a.rq, a.p, a.method, a.rq.body.stream);
       return;
     }
@@ -621,7 +660,8 @@ function bridgeControl(dc, session, gate, currentSub = () => '', onLease = null,
     ctrlBoxQueue.remove(peerQueued);
     if (unsubAlerts) { unsubAlerts(); unsubAlerts = null; }
     if (unsubEvents) { unsubEvents(); unsubEvents = null; }
-    for (const rq of [...active]) { if (rq.body) rq.body.fail(new Error('channel closed')); try { rq.ac.abort(); } catch {} finish(rq); }
+    if (metricsSub) { metricsSub.close(); metricsSub = null; }
+    for (const rq of [...active]) drop(rq, 'channel closed');
     inflight.clear();
   });
   return { inflight, active, uploads, peerQueued };

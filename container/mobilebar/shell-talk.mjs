@@ -1,17 +1,18 @@
-import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { CLAUDE_BIN, HOME } from './config.mjs';
-import { JSON_HEADERS, json, jsonFail, readJsonBody } from './http-util.mjs';
-import { claudeOneShot } from './claude-oneshot.mjs';
+import { JSON_HEADERS, json, jsonFail, readJson } from './http-util.mjs';
+import { claudeOneShot, MODELS } from './claude-oneshot.mjs';
+import { runOneShot, oneShotWhy } from './oneshot-run.mjs';
 import { tmuxRun } from './tmux.mjs';
 import { paneIdOk } from './pane-target.mjs';
 import { registerRoutes } from './route-registry.mjs';
 import { classifyShellDanger, singleShellCommand } from './shell-danger.mjs';
 import { redactPaneSecrets } from './shell-secrets.mjs';
+import { activePaneCommand, localShellFix, shellFixKind } from './shell-fix.mjs';
 
 export const SHELL_TALK_LINES_DEFAULT = 40;
 export const SHELL_TALK_LINES_MAX = 200;
-export const SHELL_TALK_MODEL = 'claude-haiku-4-5';
+export const SHELL_TALK_MODEL = MODELS.haiku;
 const REQUEST_MAX = 500;
 const DRAFT_MAX = 1000;
 const COMMAND_MAX = 400;
@@ -19,6 +20,7 @@ const EXPLAIN_MAX = 240;
 const SPOKEN_MAX = 600;
 const PANE_MAX = 8000;
 const MODEL_MAX = 4000;
+const ENVELOPE_MAX = 64 * 1024;
 const TTS_CWD = `${HOME}/.cache/termtether-tts`;
 
 const MODES = new Set(['command', 'what-happened', 'fix-syntax']);
@@ -84,27 +86,46 @@ export function buildShellTalkPrompt(req, paneText) {
   const tail = fence(paneText);
   if (req.mode === 'what-happened') {
     return 'Summarize the terminal tail between <terminal> tags in two or three short spoken sentences. '
-      + 'Output only those sentences. No preamble, no markdown, no list. '
+      + 'Put only those sentences in `text`. No preamble, no markdown, no list. '
       + DATA + '\n\n<terminal>\n' + tail + '\n</terminal>\n';
   }
   if (req.mode === 'fix-syntax') {
     return 'Correct the shell draft between <draft> tags so it is one shell command. '
-      + 'The terminal tail is context only. Output the corrected command as a single line and nothing else. '
+      + 'The terminal tail is context only. Put the corrected command, as a single line, in `command`. '
       + 'Do not chain commands with semicolons, &&, ||, or newlines. Do not explain. '
       + 'If it is already one command, return it unchanged. '
       + DATA + '\n\n<terminal>\n' + tail + '\n</terminal>\n<draft>\n' + fence(req.draft) + '\n</draft>\n';
   }
   return 'Suggest exactly one shell command for the request between <request> tags. '
-    + 'The terminal tail is context only. Output exactly two lines and nothing else:\n'
-    + 'COMMAND: <one single-line shell command>\n'
-    + 'EXPLAIN: <one sentence>\n'
+    + 'The terminal tail is context only. Put one single-line shell command in `command`, '
+    + 'and one sentence saying what it does in `explain`. '
     + 'Do not chain commands with semicolons, &&, ||, or newlines. No markdown. '
     + DATA + '\n\n<terminal>\n' + tail + '\n</terminal>\n<request>\n' + fence(req.request) + '\n</request>\n';
 }
 
-function stripFence(s) {
-  const m = String(s || '').trim().match(/^```[a-zA-Z0-9]*\n([\s\S]*?)\n```$/);
-  return m ? m[1].trim() : String(s || '').trim();
+const STR = Object.freeze({ type: 'string' });
+const shape = (keys) => Object.freeze({
+  type: 'object', properties: Object.fromEntries(keys.map((k) => [k, STR])), required: keys, additionalProperties: false,
+});
+export const SHELL_TALK_SCHEMAS = Object.freeze({
+  command: shape(['command', 'explain']),
+  'fix-syntax': shape(['command']),
+  'what-happened': shape(['text']),
+});
+
+function structuredReply(raw, schema) {
+  const s = String(raw || '');
+  if (!s.trim() || s.length > ENVELOPE_MAX) return null;
+  let env;
+  try { env = JSON.parse(s); } catch (e) { return null; }
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return null;
+  if (env.type !== 'result' || env.subtype !== 'success' || env.is_error !== false) return null;
+  const o = env.structured_output;
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const keys = Object.keys(o);
+  if (keys.length !== schema.required.length || !schema.required.every((k) => typeof o[k] === 'string')) return null;
+  if (schema.required.reduce((n, k) => n + o[k].length, 0) > MODEL_MAX) return null;
+  return o;
 }
 
 function firstSentence(s, cap) {
@@ -116,23 +137,16 @@ function firstSentence(s, cap) {
   return one;
 }
 
-function interpretCommand(text) {
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (lines.length !== 2) return { error: 'bad-shape' };
-  if (!/^COMMAND:/i.test(lines[0]) || !/^EXPLAIN:/i.test(lines[1])) return { error: 'bad-shape' };
-  const command = lines[0].replace(/^COMMAND:\s*/i, '').trim();
-  const one = singleShellCommand(command, COMMAND_MAX);
+function interpretCommand(o) {
+  const one = singleShellCommand(o.command.trim(), COMMAND_MAX);
   if (!one.ok) return { error: 'bad-shape' };
-  const explain = firstSentence(lines[1].replace(/^EXPLAIN:\s*/i, ''), EXPLAIN_MAX);
+  const explain = firstSentence(o.explain, EXPLAIN_MAX);
   if (!explain) return { error: 'bad-shape' };
   return { mode: 'command', command: one.command, explain, danger: classifyShellDanger(one.command) };
 }
 
-function interpretFix(text) {
-  const body = text.replace(/^COMMAND:\s*/i, '');
-  const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (lines.length !== 1) return { error: 'bad-shape' };
-  const one = singleShellCommand(lines[0], COMMAND_MAX);
+function interpretFix(o) {
+  const one = singleShellCommand(o.command.trim(), COMMAND_MAX);
   if (!one.ok) return { error: 'bad-shape' };
   return { mode: 'fix-syntax', command: one.command, danger: classifyShellDanger(one.command) };
 }
@@ -149,12 +163,13 @@ function interpretHappened(text) {
 }
 
 export function interpretShellTalk(mode, raw) {
-  const text = stripFence(String(raw || '').replace(/\r\n/g, '\n'));
-  if (!text || text.length > MODEL_MAX) return { error: 'bad-shape' };
-  if (mode === 'command') return interpretCommand(text);
-  if (mode === 'fix-syntax') return interpretFix(text);
-  if (mode === 'what-happened') return interpretHappened(text);
-  return { error: 'bad-mode' };
+  const schema = SHELL_TALK_SCHEMAS[mode];
+  if (!schema) return { error: 'bad-mode' };
+  const o = structuredReply(raw, schema);
+  if (!o) return { error: 'bad-shape' };
+  if (mode === 'command') return interpretCommand(o);
+  if (mode === 'fix-syntax') return interpretFix(o);
+  return interpretHappened(o.text);
 }
 
 function tmuxText(run, argv) {
@@ -173,49 +188,20 @@ async function captureActiveTail(run, lines) {
   return { text: capTail(tailLines(cap.out, lines)) };
 }
 
-export function completeWithClaude(input) {
-  return new Promise((resolve) => {
-    let job;
-    let p;
-    try {
-      try { mkdirSync(TTS_CWD, { recursive: true }); } catch (e) { /* empty */ }
-      job = claudeOneShot({
-        bin: CLAUDE_BIN, model: SHELL_TALK_MODEL, home: HOME, cwd: TTS_CWD,
-        path: '/usr/bin:/bin', timeoutMs: 30000, input,
-      });
-      p = spawn(job.bin, job.args, job.opts);
-    } catch (e) {
-      console.warn('[termtether/shell-talk] model failed: ' + e.message);
-      return resolve(null);
-    }
-    let out = '';
-    let overflow = false;
-    const to = setTimeout(() => { try { p.kill('SIGKILL'); } catch (e) { /* empty */ } }, job.timeoutMs);
-    p.stdout.setEncoding('utf8');
-    p.stderr.resume();
-    p.stdout.on('data', (d) => {
-      if (overflow) return;
-      out += d;
-      if (out.length > MODEL_MAX) {
-        overflow = true;
-        out = out.slice(0, MODEL_MAX + 1);
-        try { p.kill('SIGKILL'); } catch (e) { /* empty */ }
-      }
-    });
-    p.on('close', (code) => {
-      clearTimeout(to);
-      if (overflow) return resolve(out);
-      if (code === 0 && out.trim()) return resolve(out);
-      console.warn('[termtether/shell-talk] model failed (' + code + ')');
-      resolve(null);
-    });
-    p.on('error', (e) => { clearTimeout(to); console.warn('[termtether/shell-talk] model failed: ' + e.message); resolve(null); });
-    try { p.stdin.write(job.stdin); p.stdin.end(); } catch (e) { clearTimeout(to); resolve(null); }
-  });
-}
-
-function readBody(req) {
-  return new Promise((resolve) => readJsonBody(req, resolve));
+export async function completeWithClaude(input, schema) {
+  let job;
+  try {
+    try { mkdirSync(TTS_CWD, { recursive: true }); } catch (e) { /* empty */ }
+    job = claudeOneShot({ bin: CLAUDE_BIN, model: MODELS.haiku, home: HOME, cwd: TTS_CWD, path: '/usr/bin:/bin', timeoutMs: 30000, input, schema });
+  } catch (e) {
+    console.warn('[termtether/shell-talk] model failed: ' + e.message);
+    return null;
+  }
+  const r = await runOneShot(job, { maxOut: ENVELOPE_MAX });
+  if (r.overflow) return r.text;
+  if (r.ok && r.text.trim()) return r.text;
+  console.warn('[termtether/shell-talk] model failed (' + oneShotWhy(r) + ')');
+  return null;
 }
 
 export async function serveShellTalk(req, res, deps = {}) {
@@ -223,10 +209,13 @@ export async function serveShellTalk(req, res, deps = {}) {
     res.writeHead(405, { ...JSON_HEADERS, allow: 'POST' });
     return res.end('{"ok":false}');
   }
-  const body = deps.body !== undefined ? deps.body : await readBody(req);
+  const body = deps.body !== undefined ? deps.body : await readJson(req, res);
+  if (body === undefined) return;
   const parsed = parseShellTalkRequest(body);
   if (parsed.error) return jsonFail(res, 400, parsed.error);
   const run = deps.tmux || tmuxRun;
+  const agent = deps.agent !== undefined ? deps.agent : (deps.complete ? true : existsSync(CLAUDE_BIN));
+  if (parsed.mode === 'fix-syntax' && !agent) return fixLocally(res, parsed.draft, run, deps.local || localShellFix);
   const cap = await captureActiveTail(run, parsed.lines);
   if (cap.error) return jsonFail(res, 404, cap.error);
   const redacted = redactPaneSecrets(cap.text);
@@ -234,12 +223,20 @@ export async function serveShellTalk(req, res, deps = {}) {
   const prompt = buildShellTalkPrompt(parsed, redacted.text);
   const complete = deps.complete || completeWithClaude;
   let raw = null;
-  try { raw = await complete(prompt); } catch (e) { raw = null; }
+  try { raw = await complete(prompt, SHELL_TALK_SCHEMAS[parsed.mode]); } catch (e) { raw = null; }
   if (!raw || !String(raw).trim()) return jsonFail(res, 502, 'model');
   const shaped = interpretShellTalk(parsed.mode, raw);
   if (shaped.error) return jsonFail(res, 502, shaped.error);
   console.log('[termtether/shell-talk]', parsed.mode, 'lines=' + parsed.lines, 'stripped=' + redacted.stripped);
   json(res, { ok: true, ...shaped, lines: parsed.lines, stripped: redacted.stripped });
+}
+
+async function fixLocally(res, draft, run, local) {
+  const kind = shellFixKind(await activePaneCommand(run));
+  if (!kind) return jsonFail(res, 400, 'no-local-fix');
+  const r = await local(draft, kind);
+  if (!r.ok || r.text.length > COMMAND_MAX || /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/.test(r.text)) return jsonFail(res, 422, 'nothing-to-fix');
+  json(res, { ok: true, mode: 'fix-syntax', command: r.text, danger: classifyShellDanger(r.text), local: true });
 }
 
 registerRoutes('shell-talk.mjs', [

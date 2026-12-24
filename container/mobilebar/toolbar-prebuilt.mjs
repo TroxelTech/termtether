@@ -19,6 +19,20 @@ export const MINIFY_OPTS = Object.freeze({
   sourcefile: 'toolbar.js',
 });
 
+export const BUNDLE_OPTS = Object.freeze({
+  bundle: true,
+  format: 'iife',
+  minifyWhitespace: MINIFY_OPTS.minifyWhitespace,
+  minifySyntax: MINIFY_OPTS.minifySyntax,
+  minifyIdentifiers: MINIFY_OPTS.minifyIdentifiers,
+  legalComments: MINIFY_OPTS.legalComments,
+  charset: MINIFY_OPTS.charset,
+  platform: MINIFY_OPTS.platform,
+  sourcemap: MINIFY_OPTS.sourcemap,
+  treeShaking: MINIFY_OPTS.treeShaking,
+  target: MINIFY_OPTS.target,
+});
+
 export const PREBUILT_FILE = 'toolbar.min.js';
 export const PREBUILT_META = 'toolbar.min.json';
 
@@ -69,7 +83,7 @@ export function joinToolbarParts(dir, lazy) {
 export function minifyKey(source) {
   const text = Buffer.isBuffer(source) ? source : Buffer.from(String(source), 'utf8');
   return createHash('sha256').update(ESBUILD_VERSION).update('\0').update(JSON.stringify(MINIFY_OPTS))
-    .update('\0').update(text).digest('hex');
+    .update('\0').update(JSON.stringify(BUNDLE_OPTS)).update('\0').update(text).digest('hex');
 }
 
 export function prebuiltMeta(source, minified, lazy) {
@@ -117,13 +131,22 @@ function prebuiltMismatch(dir, m, joined) {
   return { body };
 }
 
-export function servedToolbarBody(dir, { warn = console.warn } = {}) {
+export function requireBuiltUi(env = process.env) {
+  const v = env.TT_UI_REQUIRE_BUILT;
+  if (v === undefined || v === '' || v === '0') return false;
+  if (v === '1') return true;
+  throw new Error(`TT_UI_REQUIRE_BUILT must be 1 or 0, not ${JSON.stringify(v)}`);
+}
+
+export function servedToolbarBody(dir, { warn = console.warn, requireBuilt = requireBuiltUi() } = {}) {
   const m = readMeta(dir);
   const lazy = servedLazyAssets(dir, m.meta);
   const joined = lazy && joinToolbarParts(dir, lazy);
   if (!joined) return { body: null, minified: false, why: 'a toolbar part is missing', lazy: null };
   const r = prebuiltMismatch(dir, m, joined);
   if (r.body) return { body: r.body, minified: true, why: null, lazy };
+  const why = r.absent ? PREBUILT_META + ' absent' : r.why;
+  if (requireBuilt) throw new Error(`the compiled browser UI is required (TT_UI_REQUIRE_BUILT=1) but cannot be served: ${why}. Build it with: node scripts/build-toolbar-min.mjs container/mobilebar`);
   if (!r.absent) warn('[termtether] prebuilt toolbar ignored (' + r.why + '); serving the joined toolbar source');
-  return { body: joined, minified: false, why: r.absent ? PREBUILT_META + ' absent' : r.why, lazy };
+  return { body: joined, minified: false, why, lazy };
 }

@@ -56,3 +56,22 @@ export function layoutArgv(action, win) {
   if (a === 'rotate-back') return ['rotate-window', '-D', '-t', win];
   return null;
 }
+
+export const PANE_ACTIONS = ['kill', 'split-v', 'split-h', 'zoom', 'next'];
+export function paneActionArgv(action, pane) {
+  if (!paneIdOk(pane)) return null;
+  switch (String(action || '')) {
+    case 'kill': return ['kill-pane', '-t', pane];
+    case 'split-v': return ['split-window', '-v', '-t', pane];
+    case 'split-h': return ['split-window', '-h', '-t', pane];
+    case 'zoom': return ['resize-pane', '-Z', '-t', pane];
+    default: return null;
+  }
+}
+
+export function nextPaneId(ids, pane) {
+  const list = String(ids || '').split('\n').map((s) => s.trim()).filter((s) => PANE_ID_OK.test(s));
+  const at = list.indexOf(pane);
+  if (at < 0 || list.length < 2) return '';
+  return list[(at + 1) % list.length];
+}

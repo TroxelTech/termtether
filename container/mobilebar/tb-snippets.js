@@ -45,14 +45,6 @@
     toast('Snippets unavailable');
   }
 
-  let lastFind = '';
-  function _findInScrollback() {
-    const q = prompt('Find in scrollback:', lastFind); if (q == null || q === '') return;
-    lastFind = q;
-    fetch('/__termtether/find?q=' + encodeURIComponent(q), { method: 'POST', cache: 'no-store' })
-      .then((r) => r.json()).then((d) => toast(d && d.ok ? 'Found — scroll to view; tap to exit' : 'Search failed')).catch(() => toast('Search failed'));
-  }
-
   let _aiModel = 'claude:haiku';
   try { let m = localStorage.getItem('termtetherAIModel') || ''; if (/^(haiku|sonnet|opus)$/.test(m)) m = 'claude:' + m; if (/^grok:/.test(m)) m = ''; if (m) _aiModel = m; } catch (e) {}
   let _aiBackends = null;
@@ -69,19 +61,22 @@
     if (btn._reset) { try { ta.removeEventListener('input', btn._reset); } catch (e) { quiet(e); } btn._reset = null; }
     btn._undo = null; btn.classList.remove('c7busy'); btn.textContent = 'Fix spelling';
   }
-  function aiFix(ta, btn) {
-    if (btn._undo != null) { ta.value = btn._undo; _tb.saveDraft(ta.value); clearFix(btn, ta); try { ta.focus(); } catch (e) { quiet(e); } return; }
+  function aiFix(ta, btn, save, same) {
+    save = save || _tb.saveDraft;
+    if (btn._undo != null) { ta.value = btn._undo; save(ta.value); clearFix(btn, ta); try { ta.focus(); } catch (e) { quiet(e); } return; }
     const text = ta.value; if (!text.trim()) { toast('Nothing to fix'); return; }
     btn.textContent = '✨ …'; btn.classList.add('c7busy');
     fetch('/__termtether/rewrite?model=' + encodeURIComponent(_aiModel), { method: 'POST', cache: 'no-store', body: text })
       .then((r) => r.json()).then((d) => {
         btn.classList.remove('c7busy');
+        if (same && (!same() || ta.value !== text)) { clearFix(btn, ta); return; }
+        if (d && d.nothing) { clearFix(btn, ta); toast('Nothing to fix'); try { ta.focus(); } catch (e) { quiet(e); } return; }
         if (d && d.text && d.text !== text.replace(/\s+$/, '')) {
-          ta.value = d.text; _tb.saveDraft(ta.value);
+          ta.value = d.text; save(ta.value);
           btn.textContent = '↶ Undo'; btn._undo = text;
           btn._reset = () => clearFix(btn, ta);
           ta.addEventListener('input', btn._reset);
-          toast('Rewritten (' + aiModelShort(d.model) + ')');
+          toast(d.model === 'local' ? 'Fixed on this box: check it' : 'Rewritten (' + aiModelShort(d.model) + ')');
         } else if (d && d.text) {
           clearFix(btn, ta); btn.textContent = '❓';
           setTimeout(() => { if (btn.textContent === '❓') btn.textContent = 'Fix spelling'; }, 6000);
@@ -124,7 +119,7 @@
       });
     };
     listWrap.appendChild(note('Detecting models…'));
-    fetch('/__termtether/rewrite/models', { cache: 'no-store' }).then((r) => r.json())
+    fetch('/__termtether/rewrite/models', { cache: 'no-store' }).then((r) => { if (r.status === 503) throw new Error('http 503'); return r.json(); })
       .then((d) => render(d && d.backends)).catch(() => { listWrap.textContent = ''; listWrap.appendChild(note('Could not reach this TermTether to list models.')); });
   }
 })();

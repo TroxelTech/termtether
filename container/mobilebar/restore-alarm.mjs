@@ -11,7 +11,7 @@ const str = (v) => (typeof v === 'string' ? v : '');
 export function runVerdict(run) {
   if (!run || str(run.note) === 'no-map' || num(run.mapEntries) === 0) return 'none';
   if (num(run.failed) > 0 || num(run.skippedMissingPane) > 0) return 'lost';
-  return num(run.resumed) > 0 ? 'ok' : 'none';
+  return num(run.resumed) > 0 && num(run.unconfirmed) === 0 ? 'ok' : 'none';
 }
 
 export function runLostPanes(run) {

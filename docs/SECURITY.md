@@ -63,6 +63,20 @@ without a link is explanation, a disclosed limitation, or a trust assumption —
 - **The shipped payload is code only** — the `source.tgz` built by `scripts/build-agent-source.sh`
   contains no test files and no test-only helpers.
   ([claim test](../container/no-test-files-in-payload.claim.test.mjs))
+- **The compiled browser UI is built in a job with no write access** — `source.tgz` carries the browser
+  UI compiled by esbuild-wasm (`container/mobilebar/*.min.js` and `toolbar.min.json`), at the exact version
+  and sha512 integrity `package-lock.json` pins, installed with no install scripts. The release workflow
+  compiles it twice in a job that holds only a read token and requires the same bytes. The job that writes
+  the release adopts the files only when their sidecar matches the parts being shipped and the sha256 of
+  every file received. *Trust assumption:* the sidecar comes from the same job as the files, so this binds
+  them to the shipped parts but cannot prove the compiler honest; rebuilding is how to check that.
+- **The Linux helper binaries are built the same way** — `container/peercred/` holds a static
+  `box-mcp-peercred` per architecture, compiled from `container/box-mcp-peercred.c` by a zig whose sha256
+  `scripts/build-peercred.mjs` pins. A read-only job builds it twice and requires the same bytes. The
+  release job adopts it only when its sidecar names that source, that zig version and each binary's sha256.
+  The same trust assumption applies. Anyone can rebuild a release from its tag on Linux, after
+  `npm ci --ignore-scripts`, with
+  `TT_TOOLBAR_MIN=1 TT_PEERCRED=1 scripts/build-agent-source.sh` and compare.
 - **Fail-closed defaults** — an empty allowlist denies every connection.
   ([claim test](../container/mobilebar/authz.claim.test.mjs)) A token that does not verify against the
   OIDC pin is refused rather than falling back to anything else.
@@ -99,32 +113,30 @@ without a link is explanation, a disclosed limitation, or a trust assumption —
   page cannot create the file or guess the name, another account cannot write the directory, and a grant
   seen later in `ps` is already spent. Until a Mac has moved, `termtether doctor` still reports its
   terminal **red**, and `update` prints the same line.
-- **No second terminal from the distro package** — Debian's `ttyd` package (Ubuntu 22.04+) enables its
-  own `ttyd.service`: a root-run `login` on `127.0.0.1:7681`. When the Linux installer is what installed
-  that package, it disables and masks the unit (with `sudo`, at install) and records that it did, in
-  `~/.config/termtether/ttyd-pkg.state`. A package that was on the box before termtether, or a service
-  the owner has configured (`/etc/default/ttyd` changed, a drop-in, an `/etc` unit file), is the owner's:
-  the installer leaves it alone and prints the risk and the exact command to turn it off, as it does
-  for a unit it masked once that the owner has since unmasked. An update does not mask on its own.
-  The unattended auto-update never does. A `termtether update` without `TERMTETHER_YES` never does
-  either: after a cut-off install it can record the package and still leave the unit on. A later
-  `TERMTETHER_YES=1` update then sees that record (the probe answers `yes`) and also leaves it on, so
-  `doctor` stays red. Only a plain install masks that one. `TERMTETHER_YES=1 update` masks like an
-  install only when this run's package step is what brought the package in — the probe answered `no`
-  because it was absent, or because a pending line from an interrupted termtether package step is
-  still set. `termtether doctor` reports the installer's own package's unit
-  running, or any other ttyd listening on :7681, **red**; the owner's running service is an amber line
-  saying termtether leaves it alone.
-  ([claim test](../container/ttyd-pkg-unit.claim.test.mjs))
-- **Nothing installed without the owner's yes** — system packages (or Homebrew), Node.js and ttyd are
+- **termtether's own ttyd, and no distro package** — on Linux the terminal always runs termtether's
+  pinned ttyd build in `~/.local/bin` (`container/ttyd-pin.sh`): upstream's 1.7.7 source with our
+  flow-control patch, built reproducibly from pinned sources by `scripts/build-ttyd.mjs`. It ships inside
+  the signed release tarball (`container/ttyd/linux-x64` and `linux-arm64`): the release builds it twice,
+  compares the bytes, and adds it only if its SHA256 matches the one pinned in the tree, and a box checks
+  it against the same pin again before it is made executable. A box downloads nothing for ttyd.
+  The installer never installs the distro `ttyd` package and never changes a system service: Debian's
+  package enables its own root `ttyd.service` (a `login` on `127.0.0.1:7681`), so a box that already has
+  it keeps it exactly as it is, and an older termtether's mask stays in place. termtether's terminal is a
+  user unit on a private Unix socket, so the two never meet; `termtether doctor` mentions a running distro
+  service in one informational line. Every install and update moves the terminal onto the release's pin,
+  and puts the previous unit back if the pinned build does not come up. The pin is bumped every sprint. A
+  machine with no pinned build (not x86_64 or aarch64), or a source checkout with none, uses a ttyd already
+  on it that passes the version floor and the socket probe, and otherwise the install stops.
+  ([claim test](../container/ttyd-pin.claim.test.mjs),
+  [acquisition table](../container/ttyd-acquire.claim.test.mjs))
+- **Nothing installed without the owner's yes** — system packages (or Homebrew) and Node.js are
   installed only on a yes: at the installer's prompt (read from `/dev/tty`, so a piped `curl … | bash`
   from a terminal still asks), or `TERMTETHER_YES=1` for that run. Node.js goes through the same gate in
-  `container/node-runtime.sh`. For system packages, Homebrew and ttyd: with nobody to ask and no flag, a
-  fresh install names what is missing and stops, `update` installs nothing and warns, and the unattended
-  auto-update never prompts and never fetches. ([claim test](../container/ttyd-acquire.claim.test.mjs))
-  ttyd comes from the box, then its package manager; only then is the pinned upstream build offered
-  (Linux), and a download is used only if its SHA256 matches the pinned one; macOS offers no fetch at all.
-  ([claim test](../container/ttyd-acquire.claim.test.mjs)) `doctor` shows a missing prerequisite red.
+  `container/node-runtime.sh`. With nobody to ask and no flag, a fresh install names what is missing and
+  stops, `update` installs nothing and warns, and the unattended auto-update never prompts.
+  ([claim test](../container/ttyd-acquire.claim.test.mjs)) termtether's own pinned ttyd on Linux arrives
+  inside termtether's release, like its vendored `node_modules`, so it needs no separate yes. A Mac uses
+  the box's or Homebrew's ttyd. `doctor` shows a missing prerequisite red.
 - **One terminal per unix user** — the ttyd daemon spawns the shell as a single fixed user, so a proxy
   pointed at another account's ttyd would authenticate the right person and then give them the wrong
   user's shell. Each user's socket lives in that user's own directory.
@@ -181,9 +193,15 @@ without a link is explanation, a disclosed limitation, or a trust assumption —
   box's hash check of the stub catches a copy swapped for everyone, not a single target.
   ([claim test](../container/mobilebar/bootstrap-ttk.claim.test.mjs),
   [claim test](../container/mobilebar/verify-box.claim.test.mjs))
-- **Bootstrap pin** (`container/mobilebar/bootstrap-pin.mjs`) — on by default for `*.termtether.dev`
-  and the prod apex `termtether.io` (exact), opt-in elsewhere with `TT_BOOTSTRAP_PIN=1`. The opt-out
-  `TT_BOOTSTRAP_PIN=0` is honoured only on the test tier's base, exactly `termtether.test`. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) When
+- **Bootstrap pin** (`container/mobilebar/bootstrap-pin.mjs`) — on by default for every listed tier
+  (`termtether.io`, `qa.termtether.io`, `*.termtether.dev`, `termtether.test`). The per-tier table
+  (`container/mobilebar/tier-policy.mjs`) is the one place a tier differs. A base it does not list is
+  self-hosted: no release publishes a pin for it, so it is **not pinned**,
+  and the proxy warns at every start and `doctor` shows a ⚠ line saying so. `TT_BOOTSTRAP_PIN=1`
+  enforces a pin anywhere. qa publishes no pin yet, so a qa box refuses every new peer. The opt-out
+  `TT_BOOTSTRAP_PIN=0` is refused on `termtether.io`, `*.termtether.dev` and qa, and honoured on the
+  test tier and self-hosted bases; the proxy and `doctor` say so whenever it is in force. A pinned base with no pin for it refuses every new peer and
+  says why at start. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) When
   enabled, the box fetches the live stub (`https://sh.<base>/` and `/assets/bootstrap.js`) on admit and
   refuses the peer if a SHA-256 is not in the expected set shipped in the signed agent, or if the fetch
   fails. ([claim test](../container/mobilebar/bootstrap-pin.claim.test.mjs)) The set holds at most two
@@ -254,7 +272,7 @@ without a link is explanation, a disclosed limitation, or a trust assumption —
   because a hash would turn that allowance off) and `connect-src 'self'`. It sets no id host and no
   signal host, and it registers no service worker. `/` and `boot.js` stay on the strict policy and
   still hold no credential: a redeemed session navigates to `/__local/app`.
-  ([claim test](../container/mobilebar/local-page.test.mjs))
+  ([claim test](../container/mobilebar/local-page.claim.test.mjs))
   The subject is `local:owner`, with the owner role only while this listener serves. The hosted allow
   list drops every subject that starts with `local:`, whatever the owner, allow-list or share settings
   say, so no hosted sign-in is admitted as it. "Sign out all devices" also ends every local session,
@@ -299,11 +317,21 @@ jail `zip` stores symlinks as links rather than following them, and files are op
 component swapped for a link after the check is refused on the opened descriptor.
 ([claim test](../container/mobilebar/fs-jail.claim.test.mjs)) *Disclosed limits:* listing and the
 archiver's directory walk are path-based and keep a residual race that needs a local writer; hard links
-inside `$HOME` to files outside are OS-level and not covered; an `UPLOAD_DIR` outside `$HOME` is refused
-under the jail too; `/files/<name>` serves only what the owner put in `~/shared` with `dl`, so it is
+inside `$HOME` to files outside are OS-level and not covered; an upload folder outside `$HOME`
+(`UPLOAD_DIR`, or the Upload folder setting) is refused under the jail too; `/files/<name>` serves only what the owner put in `~/shared` with `dl`, so it is
 owner-curated rather than jailed. The jail narrows the file routes only: **the terminal still reaches
 whatever the box user can**, so it limits the damage of a session bug in the file APIs, not what a
 valid session can do.
+
+**Optional parts add only owner-only things, and only on the dev tier.** The box can load optional parts
+through one loader (`container/mobilebar/private-parts.mjs`). A box whose base is not the dev tier
+(`termtether.dev` or a subdomain of it) loads none, whatever its settings or environment say, and a box
+with no parts runs exactly as it would without the loader. A part's routes are refused for a co-owner,
+a standard or read-only guest and the box MCP before its code runs; its settings are off by default, and
+only the owner can change them (not a co-owner, a guest or an agent, by the settings route or by an
+import); its events reach only the owner's streams. A part that fails to load is skipped
+and adds nothing. ([claim test](../container/mobilebar/private-parts.claim.test.mjs); the refusals before a
+part's code runs: [owner-guard claim test](../container/mobilebar/owner-guard.claim.test.mjs))
 
 ## Shell Talk
 
@@ -438,6 +466,14 @@ carry no claim link.
 - Where we **do** trust infra: Cloudflare/CA/DNS for `sh.` and `id.`, GitHub + Access as the IdP,
   TURN/signal seeing metadata and ciphertext, the release signing key. Where we **don't**: Cloudflare
   swapping the session UI, granting a login, or reading the PTY.
+- **With Chat on, signal holds your contact list and sees when you are online.** Chat is off by default.
+  When it is on, a box registers up to 128 trusted contacts by GitHub id with signal, and signal keeps that
+  list in its storage while the box's chat socket is open. If the socket ends without a close and the owner's
+  box never opens the hub again, the list stays there. Signal also sees when an owner has a browser open,
+  and the timing of each message and presence join. With "Share away status" on (the default), contacts
+  are told idle and hidden-tab state; signal sees only when those changes are relayed. Message text and
+  presence states stay inside the end-to-end channel. Details:
+  [CHAT.md §2.3](CHAT.md#23-what-signal-sees).
 
 ## Box-side review findings
 

@@ -53,6 +53,7 @@
 
 main() {
 set -euo pipefail
+unset TT_STALE_CRED TT_MOVE_FROM
 
 # SAFETY: The release public key is embedded in the installer, so a tarball from a compromised host or CDN cannot also supply the key it is checked against.
 SOURCE_SIGNING_PUB='-----BEGIN PUBLIC KEY-----
@@ -80,7 +81,39 @@ _ver_gt() {
   [ "$ad" -lt "$bd" ] && return 1
   [ "$as" -gt "$bs" ]
 }
-_mstr() { grep -o "\"$2\":\"[^\"]*\"" "$1" 2>/dev/null | head -1 | sed "s/^\"$2\":\"//; s/\"\$//"; }
+_flatjson_str() {
+  local doc rest k v n val="" hit="" seen=" "
+  [ -r "$1" ] && n="$(LC_ALL=C tr -d '\040-\176' < "$1" | LC_ALL=C wc -c)" && [ $((n)) -eq 0 ] || return 1
+  doc="$(cat "$1")" || return 1
+  case "$doc" in '{"'*'}') rest="${doc#\{}" ;; *) return 1 ;; esac
+  while :; do
+    case "$rest" in '"'*) rest="${rest#\"}" ;; *) return 1 ;; esac
+    k="${rest%%\"*}"
+    [ "$k" != "$rest" ] || return 1
+    case "$k" in ''|*[![:alnum:]_]*) return 1 ;; esac
+    case "$seen" in *" $k "*) return 1 ;; esac
+    seen="$seen$k "
+    rest="${rest#*\"}"
+    case "$rest" in :*) rest="${rest#:}" ;; *) return 1 ;; esac
+    case "$rest" in
+      '"'*)
+        rest="${rest#\"}"; v="${rest%%\"*}"
+        [ "$v" != "$rest" ] || return 1
+        case "$v" in *\\*) return 1 ;; esac
+        rest="${rest#*\"}"
+        [ "$k" != "$2" ] || { val="$v"; hit=1; } ;;
+      -[[:digit:]]*|[[:digit:]]*)
+        v="${rest#-}"; v="${v%%[![:digit:]]*}"
+        case "$v" in 0?*) return 1 ;; esac
+        rest="${rest#-}"; rest="${rest#"$v"}"
+        [ "$k" != "$2" ] || return 1 ;;   # the key asked for is a string
+      *) return 1 ;;
+    esac
+    case "$rest" in ,*) rest="${rest#,}" ;; '}') break ;; *) return 1 ;; esac
+  done
+  [ -n "$hit" ] || return 1
+  printf '%s' "$val"
+}
 
 _product_from_base() {
   local b; b="$(printf '%s' "${1:-termtether.io}" | tr '[:upper:]' '[:lower:]')"; b="${b%.}"
@@ -245,6 +278,25 @@ _tt_systemd_refuse() {
   _tt_wsl_say "termtether: systemd is not running${who}. Nothing was installed."
   _tt_wsl_say "  TermTether needs systemd as PID 1. Install on a machine that boots systemd."
 }
+tt_arch_preflight() {
+  local s m bits
+  s="${TT_UNAME_S:-$(uname -s 2>/dev/null || true)}"
+  m="${TT_UNAME_M:-$(uname -m 2>/dev/null || true)}"
+  bits="${TT_LONG_BIT:-$(getconf LONG_BIT 2>/dev/null || true)}"
+  [ "$s" = Linux ] || return 0
+  case "$m" in
+    x86_64|amd64|aarch64|arm64)
+      [ "${bits:-64}" = 64 ] && return 0
+      m="$m with a 32-bit userland" ;;
+  esac
+  _tt_wsl_say "termtether: this machine is Linux on ${m:-an unknown CPU}. Nothing was installed."
+  _tt_wsl_say "  Browsers reach a TermTether box only over WebRTC, and its WebRTC library has no build for this platform."
+  _tt_wsl_say "  Supported: Linux on x86_64 or 64-bit ARM (glibc or musl), and macOS. On a Raspberry Pi, use a 64-bit OS."
+  if [ -n "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then
+    _tt_wsl_say "  The update stopped. The box stays on the version it has and keeps working."
+  fi
+  return 1
+}
 
 tt_enroll_log() {
   if [ -n "${TT_INSTALL_LOG:-}" ] && [ "$TT_INSTALL_LOG" != /dev/null ]; then
@@ -383,15 +435,32 @@ tt_enroll_ticket_ok() {
   rest="${1#tte_}"
   [ "${#rest}" -eq 43 ] || return 1
   case "$rest" in
-    *[!A-Za-z0-9_-]*) return 1 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*) return 1 ;;
   esac
 }
 tt_enroll_fill() {
-  local h hint
+  local h hint lc_env lc_hint owner
   h="$(tt_enroll_json_str "$1" handle)"
-  if [ -z "${TT_HANDLE:-}" ] && tt_enroll_handle_ok "$h"; then TT_HANDLE="$h"; export TT_HANDLE; fi
   hint="$(tt_enroll_json_str "$1" owner_hint)"
-  if [ -z "${TT_OWNER_HINT:-}" ] && tt_enroll_email_ok "$hint"; then TT_OWNER_HINT="$hint"; export TT_OWNER_HINT; fi
+  tt_enroll_email_ok "$hint" || hint=""
+  if [ -n "${TT_HANDLE:-}" ] && [ "$(printf '%s' "$TT_HANDLE" | tr '[:upper:]' '[:lower:]')" != "$h" ]; then
+    echo "termtether: REFUSING this setup command: it says TT_HANDLE=$TT_HANDLE, but its ticket is for ${h:-another handle}." >&2
+    echo "  Nothing was installed or changed. Copy the command again from your own dashboard tile." >&2
+    exit 1
+  fi
+  if tt_enroll_handle_ok "$h"; then TT_HANDLE="$h"; export TT_HANDLE; fi
+  lc_hint="$(printf '%s' "$hint" | tr '[:upper:]' '[:lower:]')"
+  owner="${TT_OWNER:-}"
+  if [ -n "$owner" ]; then
+    lc_env="$(printf '%s' "${owner#email:}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$lc_env" != "$lc_hint" ]; then
+      echo "termtether: REFUSING this setup command: TT_OWNER names '${owner#email:}', but the command was made by ${hint:-an account termtether did not name}." >&2
+      echo "  A setup command's owner is always the account that made it. Nothing was installed or changed." >&2
+      echo "  If this is your own command, run it without TT_OWNER." >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$hint" ]; then TT_OWNER_HINT="$hint"; export TT_OWNER_HINT; else unset TT_OWNER_HINT; fi
 }
 tt_enroll_write_session() {
   local line
@@ -421,6 +490,7 @@ tt_enroll_read_live() {
 tt_enroll_prepare() {
   case $- in *x*) set +x; trap 'set -x; trap - RETURN' RETURN ;; esac
   local base="$1" prod dir parent t hash sig_at jwk sig body resp code sid h kind hint exp
+  if [ -n "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then unset TT_ENROLL TT_ENROLL_MODE; return 0; fi
   [ -n "${HOME:-}" ] || { echo "termtether: HOME is not set" >&2; exit 1; }
   case "$base" in
     ''|*[!A-Za-z0-9.-]*) echo "termtether: refusing a relay base that is not a hostname" >&2; exit 1 ;;
@@ -434,7 +504,7 @@ tt_enroll_prepare() {
   if [ -L "$dir/session.json" ] || [ -L "$dir/key.pem" ]; then
     echo "termtether: enroll session file is a symlink" >&2; exit 1
   fi
-  if [ -f "$dir/session.json" ] && tt_enroll_read_live "$dir/session.json"; then
+  if [ -z "${TT_ENROLL:-}" ] && [ -f "$dir/session.json" ] && tt_enroll_read_live "$dir/session.json"; then
     export TT_ENROLL_MODE=session
     tt_enroll_fill "$dir/session.json"
     tt_enroll_log "enroll: resuming install session"
@@ -529,7 +599,7 @@ _derive_floor() {
   local p cfg stored installed best="" v
   p="$(_product_from_base "$1")"
   cfg="${TT_CONFIG_DIR:-${HOME:-/nonexistent}/.config/$p}"
-  stored="$(_mstr "$cfg/release-floor.json" version)"
+  stored="$(_flatjson_str "$cfg/release-floor.json" version)" || stored=""
   installed="$(_installed_version "$1")"
   # SAFETY: Only state the box owns sets the floor, and unreadable values are ignored, so a corrupted file cannot block every future update.
   for v in "$stored" "$installed"; do
@@ -541,14 +611,181 @@ _derive_floor() {
   printf '%s' "$best"
 }
 
+_install_root() {
+  printf '%s' "${TT_INSTALL_ROOT:-${HOME:-/nonexistent}/.local/share/$(_product_from_base "$1")}"
+}
+
 _installed_version() {
   local root
-  root="${TT_INSTALL_ROOT:-${HOME:-/nonexistent}/.local/share/$(_product_from_base "$1")}"
+  root="$(_install_root "$1")"
   tt_ver_file "$root/connector/VERSION"
+}
+
+tt_update_mark() {  # <install root> <pending|done> <version>
+  local f="$1/update-state"
+  install -d "$1" || return 1
+  printf '%s %s\n' "$2" "$3" > "$f.part" && mv -f "$f.part" "$f"
+}
+
+tt_update_finished() {
+  tt_update_done_at "$(_install_root "$1")" "$2"
+}
+
+tt_update_done_at() {
+  local root="$1" state="" bar
+  [ "$(tt_ver_file "$root/connector/VERSION")" = "$2" ] || return 1
+  if [ -e "$root/update-state" ] || [ -L "$root/update-state" ]; then
+    state="$({ tr -d '\r' < "$root/update-state"; } 2>/dev/null | sed -n 1p)" || state=""
+    [ "$state" = "done $2" ]
+    return
+  fi
+  bar="$(tt_ver_file "$root/mobilebar/VERSION")"
+  [ -n "$bar" ] && [ "$bar" = "$2" ]
+}
+
+tt_update_step() {
+  [ -n "${TT_UPDATE_STOP_AT:-}" ] && [ "$1" = "$TT_UPDATE_STOP_AT" ] || return 0
+  kill -9 "$$"
 }
 
 tt_ver_file() {
   { tr -d '[:space:]' < "$1"; } 2>/dev/null || :
+}
+
+tt_same_version_current() {
+  if ! tt_update_finished "$1" "$2"; then
+    echo "termtether: the last install of $2 on this box did not finish — installing it again from the verified bundle."
+    return 4
+  fi
+  echo "termtether: already on $2 — nothing to update."; return 3
+}
+
+tt_same_version_next() {
+  local base="$1" v="$2" have="" want="${TT_HANDLE:-}"
+  if [ -n "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then
+    tt_same_version_current "$base" "$v"; return
+  fi
+  if ! have="$(tt_box_registration "$base")"; then
+    if [ -n "$want" ]; then
+      echo "termtether $v is already installed — continuing with enrollment for $want."
+    else
+      echo "termtether $v is already installed, but this box is not enrolled yet — continuing with setup."
+    fi
+    return 4
+  fi
+  if [ -z "$want" ] && [ -z "${TT_ENROLL_MODE:-}" ]; then
+    tt_same_version_current "$base" "$v"; return
+  fi
+  tt_registered_say "$base" "$have" "${want:-$have}"
+  return 3
+}
+
+tt_box_registration() {
+  local relay
+  [ -z "${TT_STALE_CRED:-}${TT_MOVE_FROM:-}" ] || return 1
+  relay="$(tt_box_relay "$1")"
+  grep -q '^TT_CONNECTOR_CRED=' "$relay" 2>/dev/null || return 1
+  sed -n 's/^TT_HANDLE=//p' "$relay" 2>/dev/null | head -1
+  return 0
+}
+
+tt_box_relay() {
+  printf '%s/.config/%s/relay.env' "${HOME:-/nonexistent}" "$(_product_from_base "$1")"
+}
+
+tt_box_base_ok() {
+  local want have
+  want="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"; want="${want%.}"
+  have="$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$(tt_box_relay "$1")" 2>/dev/null | head -1 | tr '[:upper:]' '[:lower:]')"; have="${have%.}"
+  if [ -z "$have" ]; then [ "$want" = termtether.io ]; return; fi
+  [ "$want" = "$have" ]
+}
+
+tt_box_call() {
+  case $- in *x*) set +x; trap 'set -x; trap - RETURN' RETURN ;; esac
+  local base="$1" out="$2" path="$3" handle="${4:-}" relay code
+  case "$base" in ''|*[!A-Za-z0-9.-]*) printf '000'; return 0 ;; esac
+  tt_box_base_ok "$base" || { printf '000'; return 0; }
+  relay="$(tt_box_relay "$base")"
+  code="$( {
+      sed -n 's/^TT_CONNECTOR_CRED=\([A-Za-z0-9._~+\/=-]\{16,512\}\)$/header = "X-TT-Cred: \1"/p' "$relay" 2>/dev/null | head -1
+      if [ -n "$handle" ]; then
+        printf 'header = "content-type: application/json"\n'
+        printf 'data = "{\\"handle\\":\\"%s\\"}"\n' "$handle"
+      fi
+    } | curl --proto '=https' --tlsv1.2 -sS --max-time 15 -o "$out" -w '%{http_code}' -K - "https://auth.$base$path" 2>/dev/null)" || :
+  code="${code//[^0-9]/}"
+  printf '%s' "${code:-000}"
+}
+
+tt_registration_live() {
+  local base="$1" h="$2" out code
+  TT_LIVE_WHY=""
+  tt_enroll_handle_ok "$h" || { TT_LIVE_WHY="the handle in relay.env is not a handle"; return 2; }
+  out="$(mktemp "${TMPDIR:-/tmp}/tt-authz.XXXXXX")" || { TT_LIVE_WHY="no temporary file"; return 2; }
+  code="$(tt_box_call "$base" "$out" "/__authz?handle=$h")"
+  case "$code" in
+    200)
+      if tr -d '[:space:]' < "$out" | grep -q '"superseded":true'; then rm -f "$out"; return 1; fi
+      if tr -d '[:space:]' < "$out" | grep -q '"subs":'; then rm -f "$out"; return 0; fi
+      rm -f "$out"; TT_LIVE_WHY="an answer it could not read"; return 2 ;;
+    401|404) rm -f "$out"; return 1 ;;
+    000) rm -f "$out"; TT_LIVE_WHY="no answer from auth.$base"; return 2 ;;
+    *) rm -f "$out"; TT_LIVE_WHY="auth.$base answered HTTP $code"; return 2 ;;
+  esac
+}
+
+tt_registered_say() {
+  local base="$1" have="$2" want="$3"
+  if [ -z "$want" ] || [ "$want" = "$have" ]; then
+    echo "This box is already registered as ${have:-a handle}."
+    [ -z "$have" ] || echo "  Open:  https://sh.$base/$have"
+    return 0
+  fi
+  echo "This box is registered as ${have:-another handle}. This command is for $want, so nothing was changed."
+  echo "  To move it to $want, run the setup command from the $want tile on your dashboard in a terminal, and answer y when it asks."
+  return 0
+}
+
+tt_registered_gate() {
+  local base="$1" have live=0 want
+  unset TT_STALE_CRED TT_MOVE_FROM
+  [ -n "${TT_HANDLE:-}${TT_ENROLL:-}" ] || return 0
+  [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ] || return 0
+  if [ -n "${TT_HANDLE:-}" ]; then
+    want="$(printf '%s' "$TT_HANDLE" | tr '[:upper:]' '[:lower:]')"
+    if ! tt_enroll_handle_ok "$want"; then
+      echo "termtether: REFUSING this setup command: its TT_HANDLE is not a TermTether handle. Nothing was changed." >&2
+      echo "  Copy the command again from your dashboard tile." >&2
+      return 11
+    fi
+    TT_HANDLE="$want"; export TT_HANDLE
+  fi
+  have="$(tt_box_registration "$base")" || return 0
+  have="$(printf '%s' "$have" | tr '[:upper:]' '[:lower:]')"
+  if ! tt_box_base_ok "$base"; then
+    echo "termtether: REFUSING this setup command: it names a different TermTether service (RELAY_BASE_DOMAIN) than the one this box is registered with. Nothing was sent or changed." >&2
+    echo "  Copy the command again from your own dashboard tile." >&2
+    return 11
+  fi
+  tt_registration_live "$base" "$have" || live=$?
+  case "$live" in
+    0) ;;
+    1)
+      echo "This box was registered as $have, but that registration is no longer active (revoked, or replaced by another box) — continuing with enrollment${TT_HANDLE:+ for $TT_HANDLE}."
+      TT_STALE_CRED=1; export TT_STALE_CRED
+      return 0 ;;
+    *)
+      echo "termtether: could not check whether this box's registration as $have is still active (${TT_LIVE_WHY:-unknown}). Nothing was changed." >&2
+      echo "  Check this machine's network, then run the same command again; it was not used, so it still works for 60 minutes." >&2
+      return 11 ;;
+  esac
+  want="${TT_HANDLE:-$have}"
+  if [ "$want" = "$have" ]; then tt_registered_say "$base" "$have" "$want"; return 10; fi
+  if [ -z "${TT_ENROLL:-}" ]; then tt_registered_say "$base" "$have" "$want"; return 10; fi
+  echo "This box is registered as $have. This setup command is for $want: once the command is checked you will be asked whether to move the box. It stays registered as $have unless you answer y."
+  TT_MOVE_FROM="$have"; export TT_MOVE_FROM
+  return 0
 }
 
 verify_release_manifest() {
@@ -570,7 +807,12 @@ verify_release_manifest() {
     || { echo "$refuse the release manifest's SIGNATURE DID NOT VERIFY against the pinned release key." >&2; return 1; }
 
   local mv mtier mpurpose msha got
-  mv="$(_mstr "$doc" version)"; mtier="$(_mstr "$doc" tier)"; mpurpose="$(_mstr "$doc" purpose)"; msha="$(_mstr "$doc" sha256)"
+  # SAFETY: The signed bytes are read by a reader that cannot disagree with the signer's JSON (_flatjson_str), so a nested or repeated key cannot make this check see a different tier or hash than JSON.parse would.
+  if ! { mv="$(_flatjson_str "$doc" version)" && mtier="$(_flatjson_str "$doc" tier)" \
+      && mpurpose="$(_flatjson_str "$doc" purpose)" && msha="$(_flatjson_str "$doc" sha256)"; }; then
+    echo "$refuse the signed release manifest is not the flat JSON document the release pipeline writes (or lacks version, tier, purpose or sha256)." >&2
+    return 1
+  fi
   # SAFETY: purpose must be agent-release, so another document signed by the same key (a pin set) cannot be replayed as a release.
   [ "$mpurpose" = "agent-release" ] \
     || { echo "$refuse the signed document is a '$mpurpose', not an agent release." >&2; return 1; }
@@ -593,8 +835,9 @@ verify_release_manifest() {
   if [ -n "$floor" ]; then
     _ver_gt "$mv" "$floor"; local c=$?
     if [ "$c" != 0 ] && [ -n "$derived" ] && [ -n "$mv" ] && [ "$mv" = "$(_installed_version "$tier")" ]; then
-      echo "termtether: already on $mv — nothing to update."
-      return 3
+      local next=0
+      tt_same_version_next "$tier" "$mv" || next=$?
+      return "$next"
     fi
     # SAFETY: Strictly newer only: an older validly signed release would re-open bugs that newer builds close.
     if [ "$c" != 0 ]; then
@@ -641,6 +884,9 @@ fetch_source() {
     rm -rf "$tmp"
     if [ -n "${TT_UPDATE_RESULT_FILE:-}" ]; then printf 'current\n' > "$TT_UPDATE_RESULT_FILE" 2>/dev/null || :; fi
     exit 0
+  fi
+  if [ "$vrc" = 4 ]; then
+    vrc=0
   fi
   [ "$vrc" = 0 ] || { rm -rf "$tmp"; exit 1; }
   install -d "$dest"
@@ -1026,10 +1272,20 @@ tt_uninstall_helpers() {
     fi
     tt_uninstall_rm_file "$f" || return 1
   done
+  f="$HOME/.config/systemd/user/tmux.service.d"
+  if [ ! -L "$f" ] && [ -f "$f/10-termtether-boot.conf" ] && [ ! -L "$f/10-termtether-boot.conf" ] \
+    && case "$(head -n 1 "$f/10-termtether-boot.conf")" in
+      '# termtether: name the session the boot unit makes (managed)' \
+      | '# termtether: close the extra session the boot unit makes (managed)') true ;;
+      *) false ;;
+    esac; then
+    tt_uninstall_rm_file "$f/10-termtether-boot.conf" || return 1
+    rmdir "$f" 2>/dev/null || true
+  fi
 }
 tt_uninstall_durable() {
   case "$1" in
-    installed|merged|wrote|upgraded|cloned|applied) return 0 ;;
+    installed|merged|wrote|upgraded|linked|cloned|applied) return 0 ;;
   esac
   return 1
 }
@@ -1273,6 +1529,64 @@ tt_uninstall_undo_tmux_restore() {
   fi
   cp -p -- "$pre" "$dest"
 }
+TT_TMUX_SOURCE_LINE='source-file -q ~/.tmux/termtether.conf  # termtether: its settings and session persistence, after yours (yours win); delete this line to opt out'
+tt_uninstall_tmux_drop_lines() {
+  local l first=1
+  while IFS= read -r l; do
+    [ "$l" = "$TT_TMUX_SOURCE_LINE" ] && continue
+    if [ "$first" = 1 ]; then printf '%s' "$l"; first=0; else printf '\n%s' "$l"; fi
+  done < "$1"
+  [ "$l" = "$TT_TMUX_SOURCE_LINE" ] && return 0
+  if [ "$first" = 1 ]; then printf '%s' "$l"; else printf '\n%s' "$l"; fi
+}
+tt_uninstall_file_mode() {
+  stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1" 2>/dev/null
+}
+tt_uninstall_undo_tmux_unlink() {
+  local f="$HOME/.tmux.conf" tmp mode
+  if [ -L "$f" ] || [ -d "$f" ]; then
+    printf 'termtether: not changing %s (not a regular file)\n' "$f" >&2
+    return 1
+  fi
+  [ -f "$f" ] || return 0
+  grep -qxF -e "$TT_TMUX_SOURCE_LINE" -- "$f" || return 0
+  tmp="$(mktemp "$f.tt-XXXXXX")" || return 1
+  if ! tt_uninstall_tmux_drop_lines "$f" > "$tmp"; then rm -f -- "$tmp"; return 1; fi
+  mode="$(tt_uninstall_file_mode "$f" || true)"
+  case "$mode" in
+    [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) chmod "$mode" "$tmp" ;;
+    *) chmod 644 "$tmp" ;;
+  esac
+  mv -f -- "$tmp" "$f"
+}
+tt_uninstall_tmux_shared() {
+  local f
+  if [ -f "$HOME/.tmux.conf" ] && grep -q '^[[:space:]]*source-file.*\.tmux/termtether\.conf' "$HOME/.tmux.conf"; then
+    return 0
+  fi
+  for f in "$HOME/.tmux/termtether.conf" "$HOME/.tmux/termtether.linked" "$HOME/.tmux/termtether.override"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && rm -f -- "$f"
+  done
+  return 0
+}
+tt_uninstall_tmux_rerender() {
+  local prod="$1" d base f node platform=linux
+  [ -f "$HOME/.tmux/termtether.conf" ] && [ ! -L "$HOME/.tmux/termtether.conf" ] || return 0
+  node="${TT_NODE:-}"
+  [ -n "$node" ] || node="$(command -v node 2>/dev/null)" || return 0
+  [ "${TT_UNINSTALL_UNAME:-$(uname -s 2>/dev/null)}" = Darwin ] && platform=darwin
+  for d in "$HOME/.local/share/termtether" "$HOME/.local/share"/termtether-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    base="$(basename "$d")"
+    [ "$base" = "$prod" ] && continue
+    tt_uninstall_product_ok "$base" || continue
+    f="$d/mobilebar/tmux-shared-conf.mjs"
+    if [ ! -f "$f" ] || ! grep -q 'refresh-own' "$f"; then continue; fi
+    "$node" "$f" refresh-own "$platform" "$HOME" >/dev/null 2>&1 || true
+    return 0
+  done
+  return 0
+}
 tt_uninstall_undo_plugin() {
   local name="$1" undo="$2" origin commit got_origin got_commit target base git
   case "$name" in
@@ -1345,8 +1659,9 @@ tt_uninstall_undo_row() {
     cli-claude:installed) tt_uninstall_undo_npm @anthropic-ai/claude-code ;;
     cli-codex:installed) tt_uninstall_undo_npm @openai/codex ;;
     claude-hook:merged) tt_uninstall_undo_hook ;;
-    tmux-conf:wrote) tt_uninstall_undo_tmux_delete "$3" ;;
-    tmux-conf:upgraded) tt_uninstall_undo_tmux_restore "$3" ;;
+    tmux-conf:wrote) tt_uninstall_undo_tmux_delete "$3" && tt_uninstall_tmux_shared ;;
+    tmux-conf:upgraded) tt_uninstall_undo_tmux_restore "$3" && tt_uninstall_tmux_shared ;;
+    tmux-conf:linked) tt_uninstall_undo_tmux_unlink && tt_uninstall_tmux_shared ;;
     tmux-plugin:tmux-resurrect:cloned) tt_uninstall_undo_plugin tmux-resurrect "$3" ;;
     tmux-plugin:tmux-continuum:cloned) tt_uninstall_undo_plugin tmux-continuum "$3" ;;
     tmux-plugins:cloned)
@@ -1591,6 +1906,7 @@ tt_uninstall() {
   tt_uninstall_units "$prod" || return 1
   tt_uninstall_outside "$prod" "$drop_config" "$sibling" || return 1
   tt_uninstall_rm_tree "$HOME/.local/share/$prod" "$prod" || return 1
+  if [ "$sibling" = 1 ]; then tt_uninstall_tmux_rerender "$prod"; fi
   bin="$HOME/.local/bin/$prod"
   case "$bin" in
     "$HOME/.local/bin/$prod") tt_uninstall_rm_file "$bin" || return 1 ;;
@@ -1648,6 +1964,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   BROKER_HOST="${TT_BROKER_HOST:-broker.$BASE}"
   echo "termtether installer — installing on macOS for $MAC_USER from $BASE."
   if tt_uninstall_wanted; then tt_uninstall "$(_product_from_base "$BASE")" "$BASE"; exit $?; fi
+  tt_registered_gate "$BASE" || { [ $? = 10 ] && exit 0; exit 1; }
   tt_kept_ledger_restore "$(_product_from_base "$BASE")" "$HOME/.config/$(_product_from_base "$BASE")/outside-changes.tsv"
   tt_enroll_prepare "$BASE"
 
@@ -1788,7 +2105,9 @@ if [ "$(id -u)" = 0 ]; then
 fi
 
 if tt_uninstall_wanted; then tt_uninstall "$PRODUCT" "$BASE"; exit $?; fi
+tt_registered_gate "$BASE" || { [ $? = 10 ] && exit 0; exit 1; }
 tt_linux_systemd_preflight || exit 1
+tt_arch_preflight || exit 1
 tt_wsl_preflight "$HOME" "$INSTALL_ROOT" "$CONFIG_DIR" ${SRC:+"$SRC"} || exit 1
 echo "termtether installer — installing $PRODUCT for $USER from $BASE."
 tt_kept_ledger_restore "$PRODUCT" "$HOME/.config/termtether/outside-changes.tsv"
@@ -1815,6 +2134,10 @@ fi
 [ -f "$SRC/container/setup.sh" ] || { echo "termtether: source not found at $SRC (set TERMTETHER_SRC or TERMTETHER_REPO)"; exit 1; }
 # shellcheck source=container/product.sh
 if [ -f "$SRC/container/product.sh" ]; then . "$SRC/container/product.sh"; fi
+# shellcheck source=container/install-slot.sh
+if [ -f "$SRC/container/install-slot.sh" ]; then . "$SRC/container/install-slot.sh"
+else echo "termtether: $SRC/container/install-slot.sh is missing — this source tree is too old for this installer." >&2; exit 1
+fi
 # shellcheck source=container/ui.sh
 if [ -f "$SRC/container/ui.sh" ]; then
   . "$SRC/container/ui.sh"
@@ -1842,6 +2165,8 @@ RELAY_ENV="$CONFIG_DIR/relay.env"
 
 # shellcheck source=container/tmux-socket.sh
 . "$SRC/container/tmux-socket.sh"
+# shellcheck source=notify/termtether-product-dirs.sh
+. "$SRC/notify/termtether-product-dirs.sh"
 TT_SOCKET_NAME=""
 if [ -n "${TT_TMUX_SOCKET:-}" ]; then
   if ! SOCKET_WHY="$(tt_socket_reason "$TT_TMUX_SOCKET")"; then
@@ -1860,44 +2185,21 @@ if [ -n "${TT_TMUX_SOCKET:-}" ]; then
   fi
 fi
 
-migrate_keyed_slot() {
-  local old_slug old_dir f src
-  old_slug="$(printf '%s' "$BASE" | tr '[:upper:]' '[:lower:]' | tr '.' '-')"
-  old_dir="$HOME/.config/termtether/$old_slug"
-  [ -f "$old_dir/relay.env" ] || return 0
-  if [ -f "$RELAY_ENV" ] && grep -q '^TT_HANDLE=' "$RELAY_ENV" 2>/dev/null; then
-    echo "==> keyed leftover $old_dir (product $PRODUCT already has $RELAY_ENV — leaving it)"
-    return 0
-  fi
-  echo "==> migrating keyed '$old_slug' -> product '$PRODUCT' ($CONFIG_DIR)"
-  for f in relay.env site.env webpush.env notify.env; do
-    [ -e "$old_dir/$f" ] || continue
-    [ -e "$CONFIG_DIR/$f" ] && continue
-    if [ -L "$old_dir/$f" ]; then
-      src="$(readlink -f "$old_dir/$f" 2>/dev/null || true)"
-      if [ -n "$src" ] && [ -f "$src" ]; then cp -a "$src" "$CONFIG_DIR/$f"
-      else cp -a "$old_dir/$f" "$CONFIG_DIR/$f"
-      fi
-    else
-      mv "$old_dir/$f" "$CONFIG_DIR/$f"
-    fi
-  done
-  [ -d "$old_dir/tls" ] && [ ! -e "$CONFIG_DIR/tls" ] && mv "$old_dir/tls" "$CONFIG_DIR/tls"
-  rmdir "$old_dir" 2>/dev/null || true
-  for u in "termtether-mobilebar-${old_slug}.service" "termtether-mobilebar-${PRODUCT}.service"; do
+tt_migrate_keyed_slot "$BASE" "$HOME" "$CONFIG_DIR" "$PRODUCT"
+if [ -n "$TT_KEYED_SLOT_MIGRATED" ]; then
+  for u in "termtether-mobilebar-${TT_KEYED_SLOT_MIGRATED}.service" "termtether-mobilebar-${PRODUCT}.service"; do
     systemctl --user disable --now "$u" 2>/dev/null || true
     rm -f "$HOME/.config/systemd/user/$u"
   done
   systemctl --user daemon-reload 2>/dev/null || true
-  echo "  ✓ config now at $RELAY_ENV; old keyed unit retired"
-}
-migrate_keyed_slot
+  echo "  ✓ old keyed unit retired"
+fi
 
 migrate_system_tree() {
   local sys=/etc/termtether f src_base
   [ -f "$sys/relay.env" ] || return 0
   [ "$PRODUCT" = termtether ] || return 0
-  src_base="$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$sys/relay.env" 2>/dev/null | head -1 || true)"
+  src_base="$(tt_env_get "$sys/relay.env" RELAY_BASE_DOMAIN)"
   if [ -n "$src_base" ] && [ "$src_base" != "$BASE" ]; then
     echo "==> skipping /etc/termtether lift: RELAY_BASE_DOMAIN=$src_base != this product's $BASE"
     return 0
@@ -1925,23 +2227,14 @@ fi
 
 tt_harden_config "$CONFIG_DIR"
 
-pick_listen_port() {
-  local p=4020 unit_dir="$HOME/.config/systemd/user" used listening=""
-  used="$(grep -hoE '^Environment=LISTEN_PORT=[0-9]+' "$unit_dir"/termtether*.service 2>/dev/null | grep -oE '[0-9]+$' || true)"
-  if command -v ss >/dev/null 2>&1; then listening="$(ss -ltn 2>/dev/null || true)"; fi
-  while :; do
-    if [ "$p" = 4021 ]; then p=$((p + 1)); continue; fi
-    if grep -qx -- "$p" <<<"$used"; then p=$((p + 1)); continue; fi
-    if grep -q -- "[:.]${p}[[:space:]]" <<<"$listening"; then p=$((p + 1)); continue; fi
-    printf '%s' "$p"; return 0
-  done
-}
 LISTEN_PORT=""
-[ -f "$RELAY_ENV" ] && LISTEN_PORT="$(sed -n 's/^TT_LISTEN_PORT=//p' "$RELAY_ENV" 2>/dev/null | head -1 || true)"
-[ -n "$LISTEN_PORT" ] || LISTEN_PORT="$(pick_listen_port)"
+[ -f "$RELAY_ENV" ] && LISTEN_PORT="$(tt_env_get "$RELAY_ENV" TT_LISTEN_PORT)"
+[ -n "$LISTEN_PORT" ] || LISTEN_PORT="$(tt_pick_listen_port linux "$HOME/.config/systemd/user")"
 
 # shellcheck source=container/node-runtime.sh
 . "$SRC/container/node-runtime.sh"
+# shellcheck source=container/ttyd-pin.sh
+. "$SRC/container/ttyd-pin.sh"
 tt_install_on_exit() {
   local rc="$1"
   if declare -F tt_node_path_cleanup >/dev/null; then tt_node_path_cleanup; fi
@@ -1972,6 +2265,9 @@ tt_install_fail_note() {
     fi
     if [ -n "$src" ] && [ "$src" != "$conn" ]; then
       tt_say "  The source tree is $src."
+    fi
+    if [ -n "$conn" ] && [ "$conn" = "${TT_UPDATE_TO:-}" ] && ! tt_update_done_at "$INSTALL_ROOT" "$conn"; then
+      tt_say "  \`$CLI_NAME update\` finishes it: the phone/tablet interface is not marked done on $conn yet."
     fi
     if [ -z "${TT_HELPERS_REFRESHED:-}" ]; then
       tt_say "  The shared helpers were not refreshed. Fix the error above and re-run this installer."
@@ -2007,6 +2303,10 @@ tt_any_term_enabled() {
 }
 tt_any_term_enabled || {
   tt_missing_term="$(tt_prereq_missing "$HOME/.local/bin" curl git tmux jq)"
+  if tt_ttyd_pin_shipped "$SRC/container/ttyd"; then
+    tt_c=""; for tt_w in $tt_missing_term; do [ "$tt_w" = ttyd ] || tt_c="$tt_c $tt_w"; done
+    tt_missing_term="${tt_c# }"
+  fi
   TT_MISSING="${TT_MISSING}${tt_missing_term:+ $tt_missing_term}"
 }
 TT_MISSING="${TT_MISSING# }"
@@ -2047,10 +2347,16 @@ if [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ] && [ -n "${tt_missing_term:-}" ] &
 fi
 tt_node_ensure "$TT_NODE_FLOOR" || exit 1
 
+TT_UPDATE_TO="$(tt_ver_file "$SRC/container/VERSION")"
+[ -n "$TT_UPDATE_TO" ] || TT_UPDATE_TO="$(tt_ver_file "$SRC/SERVER_VERSION")"
+tt_update_mark "$INSTALL_ROOT" pending "$TT_UPDATE_TO"
+tt_update_step pending
 tt_step "Installing the $CLI_NAME command"
 TT_SKIP_ENROLL=1 TT_PRODUCT="$PRODUCT" TT_CONFIG_DIR="$CONFIG_DIR" TT_INSTALL_ROOT="$INSTALL_ROOT" \
   RELAY_BASE_DOMAIN="$BASE" bash "$SRC/container/install-connector.sh"
+tt_update_step cli
 tt_src_hold_drop "$INSTALL_ROOT/src"
+tt_update_step src-kept
 
 if [ ! -f "$RELAY_ENV" ]; then
   seed_args=( "RELAY_BASE_DOMAIN=$BASE" "TT_BROKER_HOST=$BROKER_HOST" "TT_LISTEN_PORT=$LISTEN_PORT" )
@@ -2082,6 +2388,7 @@ else
   TT_PRODUCT="$PRODUCT" TT_SRC="$SRC/container" bash "$SRC/container/install-helpers.sh"
   TT_HELPERS_REFRESHED=1
 fi
+tt_update_step helpers
 
 # SAFETY: The allowlist comes only from the installer's input on the box; the relay can suspend the box but never add a user.
 if [ -n "${TT_ALLOWED:-}" ]; then
@@ -2094,26 +2401,15 @@ if [ -n "${TT_ALLOWED:-}" ]; then
   tt_hint "the relay can suspend the box but cannot add users; re-run with TT_ALLOWED=... to change"
 fi
 
-# SAFETY: By default, on a first install, the session signing keys are pinned with a human present (TT_PIN_KEYS=0 or a failed fetch leaves live keys), so a compromised control plane cannot later publish its own key and mint sessions for an allowed user.
-if [ "${TT_PIN_KEYS:-1}" != "0" ] && [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ] \
-  && ! { [ -f "$RELAY_ENV" ] && grep -q '^TT_SESSION_JWKS=[^[:space:]]' "$RELAY_ENV"; }; then
-  JWKS="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 15 "https://auth.$BASE/.well-known/jwks.json" 2>/dev/null || true)"
-  if printf '%s' "$JWKS" | tr -d '[:space:]' | grep -q '"keys":\[{.*"kty"'; then
-    JWKS_ONE="$(printf '%s' "$JWKS" | tr -d '[:space:]')"
-    tt_relay_set "$RELAY_ENV" TT_SESSION_JWKS "$JWKS_ONE"
-    tt_ok "session signing key pinned (the control plane can no longer forge a session)"
-    tt_hint "rotation for installed boxes rides the signed pin set"
-  else
-    tt_warn "could not reach https://auth.$BASE — the session signing key was NOT pinned."
-    tt_hint "the box still trusts the live relay key. Re-run once auth.$BASE is reachable, or set"
-    tt_hint "TT_PIN_KEYS=0 to acknowledge and skip."
-  fi
-fi
+tt_session_pin_capture "$RELAY_ENV" "$BASE"
 
 tt_step "Installing the phone/tablet interface"
 TT_PRODUCT="$PRODUCT" TT_CONFIG_DIR="$CONFIG_DIR" TT_INSTALL_ROOT="$INSTALL_ROOT" \
   TT_LISTEN_PORT="$LISTEN_PORT" RELAY_BASE_DOMAIN="$BASE" \
   env ${TT_HANDLE:+TT_HANDLE="$TT_HANDLE"} ${TT_OWNER_HINT:+TT_OWNER_HINT="$TT_OWNER_HINT"} bash "$SRC/container/install-mobilebar.sh"
+tt_update_step proxy
+tt_update_mark "$INSTALL_ROOT" "done" "$TT_UPDATE_TO"
+tt_update_step "done"
 
 # SAFETY: Modes are re-enforced on every install, so a permissive umask cannot leave the verified source replaceable by a group member before the next update runs it.
 echo "==> enforcing file modes ($CONFIG_DIR 700, secrets 600)"
@@ -2155,12 +2451,17 @@ if [ -z "$ON_PATH" ] && [ -z "$TT_RC_OPTOUT" ]; then
 fi
 
 CLI="$HOME/.local/bin/$CLI_NAME"
-ENROLLED_HANDLE="$(sed -n 's/^TT_HANDLE=//p' "$RELAY_ENV" 2>/dev/null | head -1)"
+ENROLLED_HANDLE="$(tt_env_get "$RELAY_ENV" TT_HANDLE)"
 if [ -n "$ENROLLED_HANDLE" ] && [ -x "$CLI" ]; then
   tt_step "$CLI_NAME installed — checking its config and owner"
   TT_DOCTOR_STATUS=0
   TT_DOCTOR_NO_FIX=1 "$CLI" doctor >&4 2>&4 || TT_DOCTOR_STATUS=$? || true
   tt_say ""
+  if [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then
+    if declare -F tt_owner_line >/dev/null; then
+      while IFS= read -r tt_ol; do tt_say "$tt_ol"; done < <(tt_owner_line "$RELAY_ENV" "$CLI_NAME")
+    fi
+  fi
   if [ "$TT_DOCTOR_STATUS" -eq 0 ]; then
     tt_ok "Done. Open:  https://sh.$BASE/$ENROLLED_HANDLE"
   else

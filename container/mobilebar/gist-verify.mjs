@@ -129,32 +129,49 @@ function fromApiBody(body, pub, keyFp) {
   return { owner };
 }
 
+function matchAny(body, pubs) {
+  const file = body && body.files && body.files['data.json'];
+  if (!file || file.truncated === true || typeof file.content !== 'string') return fail('identity-mismatch', 'no-file');
+  const owner = ownerFromApi(body);
+  if (!owner) return fail('identity-mismatch', 'owner-id');
+  for (const one of pubs) {
+    const fp = publicKeyFingerprint(one);
+    if (!fp || !one) continue;
+    if (!publishedKey(file.content, one, fp)) return { owner, keyFp: fp, pub: one };
+  }
+  return fail('identity-mismatch', 'key');
+}
+
 export async function verifyGist({
   gistId: rawId,
   pub,
+  pubs = null,
   handle = '',
   pinned = null,
   token,
-  api = createGhApi(),
+  base,
+  api = createGhApi({ base }),
   ownerPath = defaultOwnerPath(),
   readOwner = readOwnerRecord,
   now = Date.now,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   const gistId = canonicalGistId(rawId);
-  const keyFp = publicKeyFingerprint(pub);
-  if (!gistId || !keyFp || !pub) return fail('malformed', !keyFp ? 'pub' : 'gist-id');
+  const many = Array.isArray(pubs) && pubs.length > 0;
+  const one = many ? pubs[0] : pub;
+  const keyFp = publicKeyFingerprint(one);
+  if (!gistId || !keyFp || !one) return fail('malformed', !keyFp ? 'pub' : 'gist-id');
   const clock = () => {
     const t = typeof now === 'function' ? now() : now;
     return typeof t === 'number' && Number.isFinite(t) ? t : Date.now();
   };
   const at = clock();
-  const keyId = keyIdOf(pub);
+  const keyId = keyIdOf(one);
   const pin = remembered(pinned);
   const pinOk = !!(pin && pin.keyFp === keyFp);
   const handleOk = typeof handle === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(handle);
 
-  if (pinOk && handleOk) {
+  if (!many && pinOk && handleOk) {
     const hit = readMemo(handle, keyId, gistId, pin, at);
     if (hit) return okResult('memo', hit.owner, gistId, keyFp, 'cached');
   }
@@ -186,6 +203,15 @@ export async function verifyGist({
   }
 
   if (got.ok && got.via === 'api') {
+    if (many) {
+      const matched = matchAny(got.body, pubs);
+      if (matched.reason) {
+        if (handleOk) memo.delete(handle);
+        return matched;
+      }
+      if (handleOk) writeMemo(handle, keyIdOf(matched.pub), gistId, matched.owner, clock());
+      return okResult('live', matched.owner, gistId, matched.keyFp);
+    }
     const parsed = fromApiBody(got.body, pub, keyFp);
     if (parsed.reason) {
       if (handleOk) memo.delete(handle);

@@ -1,12 +1,12 @@
 
-import { envBase, isTestTierBase, TEST_GITHUB } from './test-tier.mjs';
+import { envBase, tierPolicy, PUBLIC_GITHUB } from './tier-policy.mjs';
 
-export const GITHUB_WEB = 'https://github.com';
-export const GITHUB_API = 'https://api.github.com';
-export const GITHUB_GIST_RAW = 'https://gist.githubusercontent.com';
+export const GITHUB_WEB = PUBLIC_GITHUB.web;
+export const GITHUB_API = PUBLIC_GITHUB.api;
+export const GITHUB_GIST_RAW = PUBLIC_GITHUB.raw;
 
 export function githubEndpoints(base) {
-  return isTestTierBase(base) ? { ...TEST_GITHUB } : { web: GITHUB_WEB, api: GITHUB_API, raw: GITHUB_GIST_RAW };
+  return { ...tierPolicy(base).github };
 }
 export const OWNER_CLIENT_ID = 'Ov23li8ZrTodpVoCBnHf';
 export const OWNER_SCOPE = 'read:user user:email';

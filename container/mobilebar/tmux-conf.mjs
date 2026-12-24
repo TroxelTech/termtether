@@ -1,10 +1,15 @@
 
 import { resurrectDirFormat } from './tmux-socket.mjs';
 import { posix as posixPath } from 'node:path';
+import { createHash } from 'node:crypto';
 import { assertConfHome, assertNotifyBin, notifyBinProblem } from './tmux-conf-safety.mjs';
 import { JSON_HEADERS } from './http-util.mjs';
 
-export const STOCK_MARKER = '# termtether-tmux-conf 3';
+export const STOCK_MARKER = '# termtether-tmux-conf 4';
+export const ANY_STOCK_RE = /^# termtether-tmux-conf \d+$/m;
+export const SOURCE_LINE = 'source-file -q ~/.tmux/termtether.conf  # termtether: its settings and session persistence, after yours (yours win); delete this line to opt out';
+const SOURCE_RE = /^[ \t]*source-file\b[^\n]*\.tmux\/termtether\.conf\b[^\n]*$/m;
+export const SHARED_HEADER = '# termtether shared tmux config: rewritten on every termtether install and update, and when Settings saves\n# ~/.tmux.conf. Do not edit it. ~/.tmux.conf sources it at its BOTTOM; an option your ~/.tmux.conf sets is left\n# out (a comment below says so), unless Settings has "TermTether settings override ~/.tmux.conf" on.';
 export const NOTIFY_START = '# --- termtether notifications ---';
 export const NOTIFY_END = '# --- end termtether ---';
 export const MAX_CONF_BYTES = 65536;
@@ -16,6 +21,113 @@ export function tmuxConfPath(home) {
   const h = String(home || '').replace(/\/+$/, '');
   if (!h || h === '.' || h.includes('\0')) return '';
   return posixPath.join(h, '.tmux.conf');
+}
+
+export function sharedConfPath(home) {
+  const p = tmuxConfPath(home);
+  return p ? posixPath.join(posixPath.dirname(p), '.tmux', 'termtether.conf') : '';
+}
+
+export function overridePath(home) {
+  const p = sharedConfPath(home);
+  return p ? posixPath.join(posixPath.dirname(p), 'termtether.override') : '';
+}
+
+export function hasSourceLine(text) {
+  return SOURCE_RE.test(String(text || ''));
+}
+
+export function addSourceLine(text) {
+  const src = String(text || '');
+  if (hasSourceLine(src)) return src;
+  const lines = src.split('\n');
+  const opts = lines.indexOf(OPTIONS_START);
+  const at = opts >= 0 ? opts : (lines[lines.length - 1] === '' ? lines.length - 1 : lines.length);
+  lines.splice(at, 0, SOURCE_LINE);
+  return lines.join('\n');
+}
+
+export function removeSourceLine(text) {
+  return String(text || '').split('\n').filter((l) => l !== SOURCE_LINE).join('\n');
+}
+
+const SET_CMD_RE = /^(?:set|set-option|setw|set-window-option)$/;
+const UNRESOLVED_RE = /^(?:source-file|source|run-shell|run|if-shell|if|%if)$/;
+
+export function setCommandOption(words) {
+  if (!words.length || !SET_CMD_RE.test(words[0])) return null;
+  let i = 1;
+  let flags = '';
+  while (i < words.length && /^-[A-Za-z]+$/.test(words[i])) {
+    flags += words[i].slice(1);
+    if (words[i].endsWith('t')) i++;
+    i++;
+  }
+  const raw = String(words[i] || '').replace(/^['"]|['"]$/g, '').replace(/\[\d+\]$/, '');
+  if (!/^@?[A-Za-z][\w@.-]*$/.test(raw)) return null;
+  return { name: raw, append: flags.includes('a'), target: flags.includes('t') };
+}
+
+function confCommands(text) {
+  const src = String(text || '').replace(/\r\n/g, '\n');
+  const out = [];
+  let cur = [];
+  let w = '';
+  let has = false;
+  let q = '';
+  const endWord = () => { if (has) cur.push(w); w = ''; has = false; };
+  const endCmd = () => { endWord(); if (cur.length) out.push(cur); cur = []; };
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (q) {
+      if (c === '\\' && q === '"' && i + 1 < src.length) { w += c + src[++i]; continue; }
+      w += c;
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\' && src[i + 1] === '\n') { i++; endWord(); continue; }
+    if (c === '\n') { endCmd(); continue; }
+    if (c === ' ' || c === '\t') { endWord(); continue; }
+    if (c === '#' && !has) {
+      let nl = src.indexOf('\n', i);
+      while (nl > 0 && src[nl - 1] === '\\') nl = src.indexOf('\n', nl + 1);
+      i = (nl < 0 ? src.length : nl) - 1;
+      continue;
+    }
+    if (c === ';') { endCmd(); continue; }
+    if (c === "'" || c === '"') { q = c; w += c; has = true; continue; }
+    if (c === '\\' && i + 1 < src.length) { w += c + src[++i]; has = true; continue; }
+    w += c;
+    has = true;
+  }
+  endCmd();
+  return out;
+}
+
+function setNames(text) {
+  const names = new Set();
+  for (const words of confCommands(text)) {
+    const s = setCommandOption(words);
+    if (s && !s.append && !s.target) names.add(s.name);
+  }
+  return names;
+}
+
+export function ownerSetOptions(text) {
+  let rest = String(text || '');
+  for (const b of [extractOptionsBlock(rest), extractSettingsBlock(rest), extractNotifyTail(rest)]) if (b) rest = rest.replace(b, '\n');
+  const unresolved = new Set();
+  for (const words of confCommands(rest)) {
+    const w = words[0];
+    if (UNRESOLVED_RE.test(w) && !(w.startsWith('source') && hasSourceLine(words.join(' ')))) unresolved.add(w);
+  }
+  return { names: setNames(rest), unresolved: [...unresolved].sort() };
+}
+
+export function sharedSkip({ conf = '', override = false } = {}) {
+  const skip = override ? new Set() : ownerSetOptions(conf).names;
+  for (const n of setNames(extractSettingsBlock(conf))) skip.add(n);
+  return skip;
 }
 
 export function tmuxConfBackupPath(home) {
@@ -56,7 +168,7 @@ export function settingsBlockText(body) {
   return b ? `${SETTINGS_START}\n${b}\n${SETTINGS_END}` : '';
 }
 
-const PLUGIN_LOAD_RE = /^[ \t]*run(?:-shell)?\b[^\n]*(?:tmux-continuum\/continuum\.tmux|\/tpm\/tpm\b)/m;
+const PLUGIN_LOAD_RE = /^[ \t]*(?:run(?:-shell)?\b[^\n]*(?:tmux-continuum\/continuum\.tmux|\/tpm\/tpm\b)|source-file\b[^\n]*\.tmux\/termtether\.conf\b)/m;
 const PLUGIN_LOAD_AT_START_RE = new RegExp('^' + PLUGIN_LOAD_RE.source.replace(/^\^/, ''));
 export function pluginLoadIndex(text) {
   const src = String(text || '');
@@ -142,7 +254,7 @@ export function hasNotifyHooks(text) {
 }
 
 export function isStockConf(text) {
-  return /^# termtether-tmux-conf 3$/m.test(String(text || ''));
+  return /^# termtether-tmux-conf 4$/m.test(String(text || ''));
 }
 
 export function confApiHeaders() {
@@ -252,7 +364,7 @@ export function ensureLiveHyperlinks(run, cb = () => {}) {
 }
 
 function linuxStock(home) {
-  return `${STOCK_MARKER}
+  return `${SHARED_HEADER}
 set -g mouse on
 # right-click in the web terminal is the client's own menu: button 2 never reaches tmux, so
 # tmux's default MouseDown3Pane menu is only seen from a local/ssh client. Shift+right-click = browser's.
@@ -292,13 +404,11 @@ set -g @continuum-restore 'on'
 set -g @continuum-save-interval '15'
 set -g @resurrect-hook-post-save-all '${home}/.tmux/termtether-resurrect-save.sh'
 set -g @resurrect-hook-post-restore-all '${home}/.tmux/termtether-resurrect-restore.sh'
-run-shell "'${home}/.tmux/plugins/tmux-resurrect/resurrect.tmux'"
-run-shell "'${home}/.tmux/plugins/tmux-continuum/continuum.tmux'"
 `;
 }
 
 function darwinStock(home) {
-  return `${STOCK_MARKER}
+  return `${SHARED_HEADER}
 # Run panes as a LOGIN shell so the user's ~/.zprofile (which puts ~/.local/bin — where the \`termtether\`
 # CLI wrapper lives — on PATH) is sourced; otherwise the web terminal's non-login shell can't find it.
 # single-quoted so tmux does NOT try to expand \${SHELL:-...} itself (its env expansion rejects the
@@ -339,21 +449,170 @@ set -gF @resurrect-dir '${resurrectDirFormat(home)}'
 set -g @resurrect-capture-pane-contents 'on'
 set -g @continuum-restore 'on'
 set -g @continuum-save-interval '15'
-run-shell "'${home}/.tmux/plugins/tmux-resurrect/resurrect.tmux'"
-run-shell "'${home}/.tmux/plugins/tmux-continuum/continuum.tmux'"
 `;
+}
+
+export const SHARED_VERSION = 1;
+const SHARED_STAMP_RE = /^# termtether-shared-conf (\d+)$/m;
+
+const SKIPPED_RE = /^# skipped, your ~\/\.tmux\.conf sets \S+: (.*)$/;
+
+export function templateOf(sharedText) {
+  return String(sharedText || '').split('\n').map((l) => { const m = SKIPPED_RE.exec(l); return m ? m[1] : l; }).join('\n');
+}
+
+export function sharedVersionOf(text) {
+  const m = SHARED_STAMP_RE.exec(String(text || ''));
+  return m ? Number(m[1]) : 0;
 }
 
 export function stockTmuxConf({ platform, home } = {}) {
   const h = String(home || '').replace(/\/+$/, '') || '/home/user';
   assertConfHome(h);
-  return confPlatform(platform) === 'darwin' ? darwinStock(h) : linuxStock(h);
+  const knobs = confPlatform(platform) === 'darwin' ? darwinStock(h) : linuxStock(h);
+  return `# termtether-shared-conf ${SHARED_VERSION}
+${knobs}
+# The plugin loads, LAST: continuum reads its @options and puts its autosave hook into status-right when it loads.
+run-shell "'${h}/.tmux/plugins/tmux-resurrect/resurrect.tmux'"
+run-shell "'${h}/.tmux/plugins/tmux-continuum/continuum.tmux'"
+`;
 }
 
-export function composeRestore({ platform, home, notifyBin, existing, settingsBody } = {}) {
-  const stock = stockTmuxConf({ platform, home }).replace(/\s+$/, '');
+export function newerTemplateOf(current, { platform, home } = {}) {
+  return newerTemplateProblem(current, { platform, home }) === '' ? templateOf(current) : null;
+}
+
+const RUNS_SHELL_OPTION_RE = /command|shell|hook|format|^status-(?:left|right)$|titles-string|^@(?:resurrect|continuum)-|^@plugin$|^@tpm_plugins$|-(?:cmd|script|exec)$/;
+
+const PLAIN_KNOB_VALUE_RE = /^(?:on|off|yes|no|true|false|always|none|\d{1,9})$/;
+function isPlainKnobSet(words) {
+  const [cmd, ...rest] = words;
+  if (!SET_CMD_RE.test(cmd) || rest.length < 2) return false;
+  return rest.slice(0, -2).every((w) => /^-[gqswF]+$/.test(w)) && PLAIN_KNOB_VALUE_RE.test(rest[rest.length - 1]);
+}
+
+export function newerTemplateProblem(current, { platform, home } = {}) {
+  const text = String(current ?? '');
+  const lines = text.split('\n');
+  const m = /^# termtether-shared-conf (\d{1,6})$/.exec(lines[0] || '');
+  if (!m) return sharedVersionOf(text) > SHARED_VERSION ? 'its version stamp is not its first line' : 'not newer';
+  if (Number(m[1]) <= SHARED_VERSION) return 'not newer';
+  if (lines.slice(1).some((l) => /^# termtether-shared-conf\b/.test(l))) return 'it has a second version stamp';
+  if (/[\0-\x08\x0b-\x1f\x7f]/.test(text)) return 'it has control characters';
+  const known = new Set();
+  for (const p of ['linux', 'darwin']) for (const l of stockTmuxConf({ platform: p, home }).split('\n')) if (l.trim() && !l.startsWith('#')) known.add(l);
+  for (const l of lines) {
+    if (!l.startsWith('# skipped')) continue;
+    const sk = /^# skipped, your ~\/\.tmux\.conf sets (@?[A-Za-z][\w@.-]*): (\S.*)$/.exec(l);
+    const cmds = sk ? confCommands(sk[2]) : [];
+    const set = cmds.length === 1 && setCommandOption(cmds[0]);
+    if (!sk || !known.has(sk[2]) || !set || set.name !== sk[1]) return 'a skipped line in it is not one of termtether\'s';
+  }
+  const tmpl = templateOf(text);
+  if (/\\$/m.test(tmpl) || JSON.stringify(confCommands(tmpl)) !== JSON.stringify(tmpl.split('\n').flatMap((l) => confCommands(l)))) {
+    return 'a command in it runs across lines';
+  }
+  const live = tmpl.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'));
+  for (const l of live) {
+    if (known.has(l)) continue;
+    const cmds = confCommands(l);
+    const set = cmds.length === 1 && SET_CMD_RE.test(cmds[0][0]) && setCommandOption(cmds[0]);
+    if (!set || set.append || set.target || /^\s/.test(l)) return 'it has a line that is not one of termtether\'s settings';
+    if (/#\(|`/.test(l) || RUNS_SHELL_OPTION_RE.test(set.name) || !isPlainKnobSet(cmds[0])) return 'it has a setting termtether does not know that can run a command';
+  }
+  const loads = stockTmuxConf({ platform, home }).split('\n').filter((l) => l.startsWith('run-shell'));
+  if (live.slice(-2).join('\n') !== loads.join('\n') || live.filter((l) => l.startsWith('run-shell')).length !== 2) {
+    return 'it does not end with the session-persistence plugin loads';
+  }
+  return '';
+}
+
+export function renderSharedConf({ platform, home, conf = '', override = false, current = null } = {}) {
+  const own = stockTmuxConf({ platform, home });
+  const stock = (current !== null && current !== undefined && newerTemplateOf(current, { platform, home })) || own;
+  const skip = sharedSkip({ conf, override });
+  if (!skip.size) return stock;
+  return stock.split('\n').map((l) => {
+    const t = l.trim();
+    if (!t || t.startsWith('#')) return l;
+    const s = setCommandOption(t.split(/[ \t]+/));
+    return s && skip.has(s.name) ? `# skipped, your ~/.tmux.conf sets ${s.name}: ${t}` : l;
+  }).join('\n');
+}
+
+export function skippedInShared(sharedText) {
+  const out = [];
+  for (const m of String(sharedText || '').matchAll(/^# skipped, your ~\/\.tmux\.conf sets (\S+): /gm)) if (!out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+
+function legacyStockLines(h) {
+  return [
+    `run-shell ${h}/.tmux/plugins/tmux-resurrect/resurrect.tmux`,
+    `run-shell ${h}/.tmux/plugins/tmux-continuum/continuum.tmux`,
+    `set -g @resurrect-dir '${h}/.local/share/tmux/resurrect'`,
+  ];
+}
+const LEGACY_STOCK_COMMENT_SHA256 = new Set([
+  '4ac36a0c4354499fb635a6fe5f2ccb306df2b537d019b87441755b0a97d39af2',
+  'fd3863ab8de9b01f34c6f3cefc9c274de6dc9ff18df2b119d3fc86b3e60313e4',
+  'a0b461471801aa3b711192ebf2268c72fa0262fc7cb974657d5241651b4912e9',
+  'a0299c25396374eeb224f973324f5ea3e0e1d3b694578f3dd5ce9bfb0a0ae677',
+  'bfc747778552612d07e7f4f0356b5c882df1dcad23ce0f477db6c3860d26b271',
+  '413838a8216e79a543fe105c968c93849b7bcff50adf4f72b0c0917dad69c9b7',
+  '95e98b68063e5c18384a17a6b2c63062844a461af1a21ea90d26052a301b850d',
+  '2eeca76fc9fd12f210b91ff2d43cba60a94b8a3ebe9b1e2f805e1e30f39f0097',
+]);
+const isLegacyStockComment = (t) => t.startsWith('#') && LEGACY_STOCK_COMMENT_SHA256.has(createHash('sha256').update(t).digest('hex'));
+
+export function ownerLinesOfStock({ platform, home, existing } = {}) {
+  let rest = String(existing || '');
+  for (const b of [extractOptionsBlock(rest), extractSettingsBlock(rest), extractNotifyTail(rest)]) if (b) rest = rest.replace(b, '\n');
+  const h = String(home || '').replace(/\/+$/, '');
+  const ours = new Set([SOURCE_LINE, ...legacyStockLines(h)]);
+  for (const p of ['linux', 'darwin']) {
+    for (const l of (stockTmuxConf({ platform: p, home: h }) + stockUserConf({ platform: p, home: h })).split('\n')) ours.add(l.trim());
+  }
+  const kept = [];
+  let depth = 0;
+  let joined = false;
+  for (const l of rest.split('\n')) {
+    const t = l.replace(/\r$/, '').trim();
+    const top = depth === 0 && !joined;
+    joined = /\\$/.test(t);
+    if (/^%if\b/.test(t)) depth++;
+    else if (/^%endif\b/.test(t)) depth = Math.max(0, depth - 1);
+    else if (!t.startsWith('#')) {
+      const words = confCommands(t).flat();
+      depth = Math.max(0, depth + words.filter((x) => x === '{').length - words.filter((x) => x === '}').length);
+    }
+    if (top && /^# termtether-tmux-conf \d+$/.test(t)) continue;
+    if (top && t && depth === 0 && (ours.has(t) || isLegacyStockComment(t))) continue;
+    if (!t && (!kept.length || kept[kept.length - 1].trim() === '')) continue;
+    kept.push(l);
+  }
+  while (kept.length && kept[kept.length - 1].trim() === '') kept.pop();
+  void platform;
+  return kept.join('\n');
+}
+
+export function withOwnerLines(conf, lines) {
+  if (!lines) return conf;
+  const out = String(conf).split('\n');
+  const at = out.indexOf(SOURCE_LINE);
+  const head = out.slice(0, at < 0 ? out.length : at);
+  return head.concat(lines.split('\n'), out.slice(head.length)).join('\n');
+}
+
+export function stockUserConf({ platform, home } = {}) {
+  stockTmuxConf({ platform, home });
+  return `${STOCK_MARKER}\n${SOURCE_LINE}\n`;
+}
+
+export function composeRestore({ platform, home, notifyBin, existing, settingsBody, generateNotify = true } = {}) {
+  const stock = stockUserConf({ platform, home }).replace(/\s+$/, '');
   const tail = extractNotifyTail(existing)
-    || (restoreNotifyOmitted({ home, notifyBin, existing }) ? '' : stockNotifyBlock(notifyBin || notifyBinPath(home)));
+    || (!generateNotify || restoreNotifyOmitted({ home, notifyBin, existing }) ? '' : stockNotifyBlock(notifyBin || notifyBinPath(home)));
   const base = stock + '\n' + (tail ? '\n' + tail.replace(/\s+$/, '') + '\n' : '');
   const opts = extractOptionsBlock(existing);
   const carry = (t) => (opts ? applyOptionsBlock(t, optionsBlockBody(existing)) : t);
@@ -374,6 +633,7 @@ export function restorePlan({ platform, home, notifyBin, existing, settingsBody 
     path,
     backup: tmuxConfBackupPath(home),
     text: composeRestore({ platform, home, notifyBin, existing, settingsBody }),
+    shared: [{ path: sharedConfPath(home), text: renderSharedConf({ platform, home, conf: composeRestore({ platform, home, notifyBin, existing, settingsBody }) }) }],
     backupExisting: !!(existing && String(existing).length),
     notifyOmitted: restoreNotifyOmitted({ home, notifyBin, existing }),
   };

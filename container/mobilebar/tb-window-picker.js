@@ -3,21 +3,22 @@
   if (typeof window === 'undefined') return;
   const P = window.__ttTbParts = window.__ttTbParts || {};
   if (P.windowPicker) return;
-  let _tb, cidP, quiet, refocus, setMyWs, toast, ttBoxUrl, winAct;
+  let _tb, cidP, getJson, quiet, refocus, setMyWs, toast, ttBoxUrl, winAct;
   P.windowPicker = (api) => {
     _tb = api;
     ({
-      cidP, quiet, refocus, setMyWs, toast, ttBoxUrl, winAct,
+      cidP, getJson, quiet, refocus, setMyWs, toast, ttBoxUrl, winAct,
     } = api);
     return { agentIconEl, breakPaneOut, fillGlyphLabel, noteSwitch, openWinNewWindow, switchWindow, switchWindowNow };
   };
 
-  function switchReq(target) {
-    return fetch('/__termtether/select?t=' + encodeURIComponent(target) + cidP(), { method: 'POST', cache: 'no-store' })
+  function switchReq(target, at) {
+    return fetch('/__termtether/select?t=' + encodeURIComponent(target) + (at ? '&pane=' + encodeURIComponent(at.pane) + '&srv=' + encodeURIComponent(at.server) : '') + cidP(), { method: 'POST', cache: 'no-store' })
       .then((r) => r.json());
   }
-  function switchWindow(target) { return switchReq(target).then((r) => { if (r && r.ok) noteSwitch(target); return r; }, () => ({ ok: false })); }
-  function noteSwitch(target) { try { if (_tb._store && _tb._store.switched) _tb._store.switched(target || ''); } catch (e) { quiet(e); } }
+  function switchWindow(target) { return switchReq(target).then((r) => { if (r && r.ok) noteSwitch(target, true); return r; }, () => ({ ok: false })); }
+  let swSeq = 0, pend = null;
+  function noteSwitch(target, link) { if (target && !link) swSeq++; try { if (_tb._store && _tb._store.switched) _tb._store.switched(target || '', link ? { link: true } : undefined); } catch (e) { quiet(e); } }
   function breakPaneOut() {
     const p = winAct('break', '', '', true);
     refocus();
@@ -26,12 +27,67 @@
       else if (r && r.target) { const s = String(r.target).split(':')[0]; if (s) setMyWs(s); noteSwitch(r.target); }
     }, quiet);
   }
-  function switchWindowNow(target, done) {
-    const p = switchReq(target);
-    if (done) done();
+  const RETRY_MS = 500, RETRIES = 15, ASK_MS = 4000, SWITCH_MS = 12000;
+  const after = (ms) => new Promise((ok) => setTimeout(() => ok(null), ms));
+  const within = (p, also) => Promise.race([p, after(ASK_MS)].concat(also || []).filter(Boolean));
+  function hereKey() {
+    try { const Mo = window.__ttShellModel; return Mo.currentWin(Mo.buildTree(_tb._store.data(), { myWs: _tb._myWs })).key; } catch (e) { return ''; }
+  }
+  function showReal(was, mine, stop) {
+    if (was) { setMyWs(was.slice(0, was.lastIndexOf(':'))); noteSwitch(was, true); }
+    return within(Promise.resolve().then(() => getJson('/__termtether/lastws' + cidP().replace('&', '?'))).then((d) => {
+      if (!mine()) return null;
+      if (d && d.from === 'client' && d.ws && d.ws !== _tb._myWs) { setMyWs(d.ws); noteSwitch('', true); }
+      return _tb._store.reload();
+    }).catch(quiet), stop);
+  }
+  function switchWindowNow(target, done, pane) {
+    const F = window.__ttShell && window.__ttShell.full;
+    if (F && F.follow && F.follow(target)) {
+      swSeq++;
+      try { if (done) done(); } catch (e) { quiet(e); }
+      noteSwitch('', true);
+      const q = switchReq(target, pane);
+      q.catch(quiet);
+      return q;
+    }
+    const free = F && F.hold ? F.hold() : null;
+    const at = { was: pend ? pend.was : hereKey() };
+    if (free) pend = at;
+    const first = switchReq(target, pane);
+    try { if (done) done(); } catch (e) { quiet(e); }
     noteSwitch(target);
-    p.then((r) => { if (r && r.ok === false) toast('Could not switch window'); }, quiet);
-    return p;
+    const my = swSeq, mine = () => my === swSeq;
+    let n = 0, gave = false, heard;
+    const end = (r) => { gave = true; if (pend === at) pend = null; if (free) free(); return r; };
+    const stop = free ? after(SWITCH_MS) : null;
+    let timeUp = false;
+    if (stop) stop.then(() => { timeUp = true; });
+    const land = new Promise((ok) => { heard = ok; });
+    const ask = (p) => {
+      if (free) p.then((r) => { if (r && r.ok && mine()) (gave ? late(r) : heard(r)); }, quiet);
+      return within(p, [stop, land]).catch(() => null);
+    };
+    const late = (r) => { const to = r.target || target; setMyWs(to.slice(0, to.lastIndexOf(':'))); noteSwitch(to, true); };
+    const step = (r) => {
+      if (!mine()) return end(r);
+      if (r && r.ok) {
+        const to = r.target || target;
+        if (to !== target) setMyWs(to.slice(0, to.lastIndexOf(':')));
+        if (n || to !== target) noteSwitch(to, true);
+        return end(r);
+      }
+      if ((r ? r.retry : free) && !timeUp && n++ < RETRIES) {
+        return within(after(RETRY_MS), [stop, land]).then((v) => v || (mine() && !timeUp ? ask(switchReq(target, pane)) : r)).then(step);
+      }
+      if (!r && !free) return end(r);
+      gave = true;
+      toast(r && r.gone ? 'That window is closed' : 'Could not switch window');
+      return showReal(at.was, mine, stop).then(() => end(r || { ok: false }));
+    };
+    const q = free ? ask(first).then(step) : first.then(step);
+    q.catch(quiet);
+    return q;
   }
   function openWinNewWindow(session, index) {
     const sw = String(session) + ':' + String(index);

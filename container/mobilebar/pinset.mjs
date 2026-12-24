@@ -211,6 +211,9 @@ export function planPinsetAccept({ raw, sig, pub, tier, kind, maxSeq = 0, now = 
 
 export const SESSION_KID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
+export const PRIVATE_JWK_MEMBERS = Object.freeze(['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k']);
+export const hasPrivateJwkMember = (k) => PRIVATE_JWK_MEMBERS.some((m) => Object.prototype.hasOwnProperty.call(k, m));
+
 export function parseSessionJwks(input) {
   let obj = input;
   if (typeof input === 'string') {
@@ -224,6 +227,8 @@ export function parseSessionJwks(input) {
   const kids = new Set();
   for (const k of keys) {
     if (!k || typeof k !== 'object' || Array.isArray(k)) return null;
+    // SAFETY: A session key set carrying private key material is a leak, never a valid set, signed or not: refused whole, so the secret is never written to relay.env.
+    if (hasPrivateJwkMember(k)) return null;
     // SAFETY: Only an entirely usable EC key list is accepted; a partly readable list would pin nothing useful.
     if (String(k.kty || '') !== 'EC') return null;
     if (!k.x || !k.y) return null;

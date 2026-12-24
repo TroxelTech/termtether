@@ -10,3 +10,5 @@
 /container/mobilebar/authz.mjs              @7roxel
 /.github/                                   @7roxel
 /scripts/build-agent-source.sh              @7roxel
+/scripts/build-peercred.mjs                 @7roxel
+/scripts/build-toolbar-min.mjs              @7roxel

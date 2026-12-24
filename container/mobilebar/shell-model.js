@@ -69,6 +69,7 @@
     return Math.round(s / 86400) + 'd';
   }
   function cmdName(c) { return String(c || '').split(/[/\\]/).pop().split(/\s+/)[0] || ''; }
+  const prog = (w) => (w && w.agent) || cmdName(w && w.cmd);
 
   const MSG_MAX = 200, ALERT_MSGS_MAX = 5;
   function noteMsg(nt) {
@@ -81,19 +82,27 @@
     return all.length > ALERT_MSGS_MAX ? all.slice(0, ALERT_MSGS_MAX).concat('+' + (all.length - ALERT_MSGS_MAX) + ' more') : all;
   }
 
+  function limitText(at, now) {
+    const o = { hour: 'numeric', minute: '2-digit' };
+    if (at - now >= 518400) { o.month = 'short'; o.day = 'numeric'; } else if (at - now > 72000) o.weekday = 'short';
+    return 'limited until ' + new Date(at * 1000).toLocaleString([], o);
+  }
   function winView(w, nt, now) {
     w = w || {};
     const age = (w.activityTs && now) ? recency(now - w.activityTs) : '';
     if (nt && (nt.kind === 'permission' || nt.kind === 'waiting')) return { dot: 'alert', text: KIND_TEXT[nt.kind], age };
+    if (w.limitedUntil > now && w.state === 'idle') return { dot: 'wait', text: limitText(w.limitedUntil, now), age: '' };
     if (nt) return { dot: 'wait', text: KIND_TEXT[nt.kind] || String(nt.kind || 'notification'), age };
     if (w.bell) return { dot: 'wait', text: 'bell', age };
     if (w.silence) return { dot: 'wait', text: 'quiet', age };
     if (w.state === 'needs-you') return { dot: 'alert', text: 'needs you', age };
     if (w.state === 'working') return { dot: 'work', text: 'working', age };
-    return { dot: 'idle', text: cmdName(w.cmd) || 'idle', age };
+    if (w.state === 'unknown') return { dot: 'idle', text: 'state unknown', age };
+    return { dot: 'idle', text: prog(w) || 'idle', age };
   }
 
-  const SYM_RANK = { input: 0, working: 1, exit: 2, done: 3 };
+  const SYM_RANK = { input: 0, working: 1, unknown: 2, exit: 3, done: 4 };
+  const UNKNOWN_TEXT = 'State unknown: TermTether\'s hooks for this agent aren\'t reporting. `termtether update` re-installs them (`termtether doctor` checks)';
   const INPUT_TEXT = { permission: 'Needs your approval', waiting: 'Waiting for your answer' };
   function winSym(w, nt) {
     w = w || {};
@@ -102,8 +111,10 @@
     if (nt && nt.kind !== 'stop') return { sym: 'input', label: say(INPUT_TEXT[nt.kind] || 'Notification') };
     if (w.state === 'needs-you') return { sym: 'input', label: 'Needs you' };
     if (w.state === 'working') return { sym: 'working', label: 'Working' };
-    if (w.run === 'proc') return { sym: 'working', label: 'Running ' + (cmdName(w.cmd) || 'a command') };
+    if (w.state === 'unknown') return { sym: 'unknown', label: UNKNOWN_TEXT };
+    if (w.run === 'proc') return { sym: 'working', label: 'Running ' + (prog(w) || 'a command') };
     if (w.run === 'shell' && w.exit > 0) return { sym: 'exit', code: w.exit, label: 'Last command exited with ' + w.exit };
+    if (w.limitedUntil) return null;
     if (w.done || (nt && nt.kind === 'stop')) return { sym: 'done', label: say('Finished, not opened yet') };
     return null;
   }
@@ -117,6 +128,7 @@
     const many = n > 1;
     const label = best.sym === 'input' ? (many ? n + ' windows need you' : 'A window needs you')
       : best.sym === 'working' ? (many ? n + ' windows working' : 'A window is working')
+        : best.sym === 'unknown' ? (many ? n + ' windows: state unknown' : 'A window: state unknown')
         : best.sym === 'exit' ? (many ? n + ' commands failed' : 'A command failed (exit ' + best.code + ')')
           : (many ? n + ' windows finished, not opened yet' : 'A window finished, not opened yet');
     return { sym: best.sym, code: best.code, n, label };
@@ -158,31 +170,34 @@
     notifs.forEach((n) => { if (n && n.win) byWin[n.win] = n; });
     const f = String(opts.filter || '').trim().toLowerCase();
     const curWs = curSession(sessions, opts.myWs, d.current);
+    const sys = typeof d.sys === 'string' ? d.sys : '';
     const out = [];
     sessions.forEach((s) => {
       const all = windows.filter((w) => w.session === s).map((w) => {
         const key = s + ':' + w.index, nt = byWin[key] || null, v = winView(w, nt, d.now);
         return {
-          key, session: s, index: w.index, name: w.name || '', cmd: w.cmd || '', panes: w.panes || 1,
+          key, session: s, index: w.index, name: w.name || '', cmd: w.cmd || '', agent: w.agent || '', panes: w.panes || 1,
           preview: w.preview || '', active: !!w.active, here: !!w.active && s === curWs,
           bell: !!w.bell, silence: !!w.silence, notif: nt, dot: v.dot, text: v.text, age: v.age,
-          msg: noteMsg(nt), sym: winSym(w, nt),
+          msg: noteMsg(nt), sym: winSym(w, nt), pinned: !!w.pinned,
         };
       });
       const hit = (x) => !f || s.toLowerCase().indexOf(f) >= 0 || x.name.toLowerCase().indexOf(f) >= 0
-        || String(x.index) === f || x.cmd.toLowerCase().indexOf(f) >= 0;
+        || String(x.index) === f || x.cmd.toLowerCase().indexOf(f) >= 0 || x.agent.indexOf(f) >= 0;
       const wins = all.filter(hit);
       const alerts = notifs.filter((n) => n && n.win && n.win.split(':')[0] === s).length;
       if (f && !wins.length && !alerts) return;
-      wins.sort(sort === 'alerts' ? (a, b) => (sortRank(a) - sortRank(b)) || (a.index - b.index)
+      const by = sort === 'alerts' ? (a, b) => (sortRank(a) - sortRank(b)) || (a.index - b.index)
         : sort === 'alpha' ? (a, b) => nameCmp(a.name, b.name) || (a.index - b.index)
-          : (a, b) => a.index - b.index);
+          : (a, b) => a.index - b.index;
+      wins.sort((a, b) => (b.pinned - a.pinned) || (a.pinned ? a.index - b.index : by(a, b)));
       out.push({
         name: s, cur: s === curWs, wins, count: all.length,
         alerts,
         alertMsgs: alertLines(notifs, s),
         roll: rollup(all.map((x) => x.sym)),
-        open: f ? wins.length > 0 : !(opts.closed && opts.closed[s]),
+        open: f ? wins.length > 0 : (s === sys ? !!opts.closed && opts.closed[s] === false : !(opts.closed && opts.closed[s])),
+        sys: s === sys,
       });
     });
     if (sort === 'alpha') {
@@ -190,7 +205,7 @@
       sessions.forEach((s, i) => { at[s] = i; });
       out.sort((a, b) => nameCmp(a.name, b.name) || (at[a.name] - at[b.name]));
     }
-    return out;
+    return out.filter((x) => !x.sys).concat(out.filter((x) => x.sys));
   }
   const treeKeys = (t) => (t || []).reduce((acc, s) => acc.concat([s.name + '/'], s.open ? s.wins.map((w) => w.key) : []), []);
 

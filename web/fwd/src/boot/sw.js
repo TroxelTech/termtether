@@ -78,6 +78,28 @@ function onSwMessage(e) {
   // Only a nested frame may claim an owner. A top-level page posting this must not retarget a tab.
   if (d.type === 'tt-fwd-frame' && e.source && e.source.frameType && e.source.frameType !== 'top-level' && typeof d.owner === 'string' && d.owner && d.owner.length <= 128) frameOwner[e.source.id] = d.owner;
 }
+// The browser stops an idle worker, and a restarted one has an empty frameOwner. A frame whose
+// marker is long gone from its URL (ws.js drops it) would then be unroutable with two tabs open (503). So
+// ask the frame: ws.js answers with the owner it loaded with, or its top page's id. Only a NESTED frame is
+// asked, as only one may claim an owner above; its answer is worth what tt-fwd-frame's is.
+var ASK_OWNER_MS = 1000;
+function askOwner(client, wait) {
+  if (!client || !client.frameType || client.frameType === 'top-level' || typeof client.postMessage !== 'function') return Promise.resolve('');
+  return new Promise(function (resolve) {
+    var done = false, ch = null;
+    // Answered or not, the port is closed: a frame that never answers does not hold it open.
+    var finish = function (v) { if (done) return; done = true; try { if (ch) ch.port1.close(); } catch (er) {} resolve(v); };
+    try {
+      ch = new MessageChannel();
+      ch.port1.onmessage = function (e) {
+        var d = e.data || {};
+        finish(d.type === 'tt-fwd-owner' && typeof d.owner === 'string' && d.owner && d.owner.length <= 128 ? d.owner : '');
+      };
+      setTimeout(function () { finish(''); }, wait == null ? ASK_OWNER_MS : wait);
+      client.postMessage({ type: 'tt-fwd-owner?' }, [ch.port2]);
+    } catch (e) { finish(''); }
+  });
+}
 function rememberFrame(meta, owner, tops) {
   var top = Object.create(null), i;
   for (i = 0; i < tops.length; i++) top[tops[i].id] = 1;
@@ -96,6 +118,7 @@ async function pickBootstrap(url, meta) {
     try {
       var cl = await self.clients.get(meta.clientId);
       if (cl && cl.url) owner = ownerFromUrl(new URL(cl.url));
+      if (!owner && tops.length > 1) owner = await askOwner(cl);
     } catch (e) {}
   }
   if (owner) {

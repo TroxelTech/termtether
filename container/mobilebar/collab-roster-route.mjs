@@ -1,8 +1,10 @@
 import { existsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { CONFIG_DIR, HOME, RELAY_BASE } from './config.mjs';
+import { socialOn } from './social-store.mjs';
 import { JSON_HEADERS, readJsonBody } from './http-util.mjs';
 import { resolveWorkspace } from './windows-api.mjs';
-import { clientTty, tmuxRun } from './tmux.mjs';
+import { clientTty, clientFormat, tmuxRun } from './tmux.mjs';
 import { tmuxLiteral } from './pane-target.mjs';
 import { sessionDest } from './workspace.mjs';
 import { callerOwner } from './client-owner.mjs';
@@ -10,7 +12,7 @@ import { TT_CLI } from './updates.mjs';
 import { shellQuote, attendedUpdateEnvPrefix } from './autoupdate.mjs';
 import { peersPath, readPeerFile } from './collab-peers.mjs';
 import {
-  createPeopleStore, peoplePath, untrustPerson, refuseRequest, liveRequests, handlesOf, profileUrl,
+  createPeopleStore, peoplePath, untrustPerson, refuseRequest, liveRequests, profileUrl,
 } from './collab-people.mjs';
 import { registerRoutes } from './route-registry.mjs';
 
@@ -70,8 +72,8 @@ export function openRosterWindow(req, login, cb) {
   try { url = new URL(req.url || '/', 'http://127.0.0.1'); } catch { return done(400, { ok: false, error: 'url' }); }
   const tty = clientTty(url.searchParams.get('cid') || '', callerOwner(req));
   if (tty) {
-    return tmuxRun(['display-message', '-c', tty, '-p', '#{session_name}\t#{window_id}'], (e, out) => {
-      const [sess, back] = String(out || '').trim().split('\t');
+    return clientFormat(tty, '#{session_name}\t#{window_id}', (e, out) => {
+      const [sess, back] = String(out || '').split('\t');
       if (sess) return spawn(sessionDest(sess), back || '');
       resolveWorkspace(url.searchParams.get('s') || '', (t) => spawn(t ? sessionDest(t) : '', ''));
     });
@@ -84,10 +86,10 @@ export function openRosterWindow(req, login, cb) {
   });
 }
 
-function personRow(id, rec, doc) {
+function personRow(id, rec) {
   return {
     github_id: Number(id), login: rec.login, added: rec.added,
-    profile: profileUrl(rec.login), handles: handlesOf(doc, id),
+    profile: profileUrl(rec.login),
   };
 }
 
@@ -102,7 +104,7 @@ function rosterView(store, peersFile, nowMs) {
     status: 200,
     body: {
       ok: true,
-      people: byId(ppl.doc.people).map((id) => personRow(id, ppl.doc.people[id], doc)),
+      people: byId(ppl.doc.people).map((id) => personRow(id, ppl.doc.people[id])),
       blocked: byId(ppl.doc.blocked).map((id) => ({
         github_id: Number(id), login: ppl.doc.blocked[id].login, at: ppl.doc.blocked[id].at,
         profile: profileUrl(ppl.doc.blocked[id].login),
@@ -129,7 +131,9 @@ function storedLogin(doc, requests, id) {
 
 export function createCollabRosterRoute({
   peersFile, openWindow = openRosterWindow, recheck = () => {}, cliExists = () => true, now = () => Date.now(),
+  socialOn: socialOnFn = null,
 }) {
+  const allowed = () => (typeof socialOnFn === 'function' ? socialOnFn() : socialOn(dirname(peersFile)));
   const store = createPeopleStore({ file: peoplePath(peersFile) });
   const reply = (res, status, body) => {
     try { res.writeHead(status, { ...JSON_HEADERS, ...(status === 405 ? { allow: 'GET, POST' } : {}) }); res.end(JSON.stringify(body)); } catch { /* empty */ }
@@ -182,12 +186,13 @@ export function createCollabRosterRoute({
   }
 
   return function serveCollabRoster(req, res) {
+    if (!allowed()) return reply(res, 403, { ok: false, error: 'social-off' });
     if (req.method === 'GET') {
       const v = rosterView(store, peersFile, now());
       return reply(res, v.status, v.body);
     }
     if (req.method !== 'POST') return reply(res, 405, { ok: false, error: 'method' });
-    readJsonBody(req, (m) => {
+    readJsonBody(req, res, (m) => {
       if (!m || typeof m !== 'object' || Array.isArray(m)) return reply(res, 400, { ok: false, error: 'bad-args' });
       if (m.op === 'untrust') { const r = doUntrust(m); return reply(res, r.status, r.body); }
       if (m.op === 'refuse') { const r = doRefuse(m); return reply(res, r.status, r.body); }

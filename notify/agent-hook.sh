@@ -40,10 +40,18 @@ tt_outer_agent() {
     }
     { p = $1; pp[p] = $2; kids[$2] = kids[$2] " " p; $1 = ""; $2 = ""; args[p] = $0 }
     END {
-      found = ""
+      found = ""; near = ""
+      p = start; hops = 0
+      while (p != "" && p + 0 > 1 && (p in args) && hops < 64) {
+        w = who(args[p])
+        if (w == "|") break
+        if (w != "") { if (near == "") near = " " p; if (mode != "pane") found = w }
+        if (p + 0 == stop + 0) break
+        p = pp[p]; hops++
+      }
       if (mode == "pane") {
         # Breadth first from the pane process: the first agent found is the shallowest.
-        if (!(stop in args)) { print ""; exit }
+        if (!(stop in args)) { print near; exit }
         q[1] = stop; head = 1; tail = 1
         while (head <= tail && tail < 4096) {
           p = q[head]; head++
@@ -54,18 +62,19 @@ tt_outer_agent() {
           m = split(kids[p], c, " ")
           for (j = 1; j <= m; j++) { tail++; q[tail] = c[j] }
         }
-        print found; exit
       }
-      p = start; hops = 0
-      while (p != "" && p + 0 > 1 && (p in args) && hops < 64) {
-        w = who(args[p])
-        if (w == "|") break
-        if (w != "") found = w
-        if (p + 0 == stop + 0) break
-        p = pp[p]; hops++
-      }
-      print found
+      print found near
     }' 2>/dev/null || true
+}
+
+tt_proc_id() {
+  local pid="$1" boot='' st='' f
+  proc=''
+  case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+  { read -r boot < /proc/sys/kernel/random/boot_id && read -r st < "/proc/$pid/stat"; } 2>/dev/null || return 0
+  read -r -a f <<< "${st##*) }"
+  case "${f[19]:-}" in ''|*[!0-9]*) return 0 ;; esac
+  proc="$boot $pid ${f[19]}"
 }
 
 STATE_DIR="${TT_AGENT_HOOK_DIR:-${HOME}/.local/state/termtether-agent-hooks}"
@@ -83,13 +92,28 @@ fields="$(printf '%s' "$ev" | jq -r '
     (if (.subagentType // .subagent_type // "") != "" then "sub" else "" end),
     ((.tool_name // .toolName // "") | tok),
     (((.prompt // "") | tostring | capture("\\[tt-task (?<t>T-[0-9a-f]{6,12}) from %[0-9]{1,6}\\]")? | .t) // ""),
-    (.source // "" | tok)
+    (.source // "" | tok),
+    (.error // "" | tok),
+    (.tt_resets_at // "" | tok),
+    (.tt_seen_ts // "" | tok),
+    (.reason // "" | tok),
+    # prompt_id from Claude Code (a UUID): the user prompt a Claude event belongs to. Only hex and dashes,
+    # so it can go into a tmux format below.
+    (.prompt_id // "" | tostring | if test("^[0-9A-Fa-f-]{8,64}$") then . else "" end),
+    # A prompt nobody typed: one the CLI wrote (<task-notification>, a message from another session) opens with a tag,
+    # and a notice line from the box with [tt-fleet].
+    (if (.prompt // "" | tostring | test("^\\s*(<[a-z]+(-[a-z]+)*[ >]|\\[tt-fleet\\])")) then "auto" else "" end)
   ] | join("\u001f")' 2>/dev/null)" || exit 0
-IFS=$'\037' read -r event ntype session turn sub tool task src <<EOF
+IFS=$'\037' read -r event ntype session turn sub tool task src err resets seen reason prompt auto <<EOF
 $fields
 EOF
 [ -n "$event" ] || exit 0
 [ -n "$sub" ] && exit 0
+
+if [ "$harness" = claude ]; then
+  # shellcheck source=termtether-product-dirs.sh
+  . "$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/termtether-product-dirs.sh" && tt_question_event "${pane#%}" "$event" "$ntype" "$ev"
+fi
 
 kind=''
 case "$event" in
@@ -106,6 +130,7 @@ case "$event" in
       permission_prompt) kind='needs-approval' ;;
       elicitation_dialog|elicitation_url_dialog) kind='waiting-input' ;;
       idle_prompt) kind=finished ;;
+      quota_auto_resume_fired) kind=working ;;
     esac ;;
 esac
 [ -n "$kind" ] || exit 0
@@ -117,7 +142,16 @@ case "$kind" in
   session-end) state=ended ;;
 esac
 
+if [ "$harness:$kind" = claude:session-start ] && [ "$src" != compact ]; then
+  hooks_sh="${0%/*}/termtether-agent-hooks"
+  [ -f "$hooks_sh" ] || hooks_sh="${0%/*}/agent-hooks.sh"
+  if [ -f "$hooks_sh" ]; then ( bash "$hooks_sh" claude-recheck </dev/null >/dev/null 2>&1 & ); fi
+fi
+
 now_ms() {
+  case "${TT_AGENT_HOOK_NOW_MS:-}" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) printf '%s\n' "$TT_AGENT_HOOK_NOW_MS"; return ;;
+  esac
   local t="${EPOCHREALTIME:-}"
   if [ -n "$t" ]; then t="${t/,/.}"; printf '%s%s\n' "${t%.*}" "$(printf '%s000' "${t#*.}" | cut -c1-3)"; return; fi
   printf '%s000\n' "$(date +%s)"
@@ -125,11 +159,14 @@ now_ms() {
 ts="$(now_ms)"
 case "$ts" in ''|*[!0-9]*) exit 0 ;; esac
 
-prev="$(tmux display-message -p -t "$pane" '#{@tt_agent_state}|#{@tt_agent_ts}|#{@tt_agent_turn}|#{@tt_agent_session}|#{session_id}|#{window_id}|#{window_index}|#{pid}|#{pane_pid}|#{session_name}' 2>/dev/null)" || exit 0
-IFS='|' read -r pstate pts pturn psession tsess twin twidx tpid ppid_pane wsname <<EOF
+prev="$(tmux display-message -p -t "$pane" '#{@tt_agent_state}|#{@tt_agent_ts}|#{@tt_agent_turn}|#{@tt_agent_session}|#{session_id}|#{window_id}|#{window_index}|#{pid}|#{pane_pid}|#{@tt_agent_limit}|#{session_name}' 2>/dev/null)" || exit 0
+IFS='|' read -r pstate pts pturn psession tsess twin twidx tpid ppid_pane plimit wsname <<EOF
 $prev
 EOF
-case "$pts" in ''|*[!0-9]*) pts=0 ;; esac
+was="$pts"      # what the checked write below expects to find
+case "$pts" in ''|*[!0-9]*) was=''; pts=0 ;; esac
+ts0="$ts"
+if [ "$ts" -le "$pts" ] && [ $((pts - ts)) -lt 1000 ]; then ts=$((pts + 1)); fi
 
 compact=''
 if [ "$kind" = session-start ] && [ "$src" = compact ]; then
@@ -141,34 +178,117 @@ if [ "$harness" = grok ] && [ -n "$turn" ] && [ -n "$pturn" ] && [ "$turn" != "$
   case "$kind" in finished|failed) exit 0 ;; esac
 fi
 if [ "$event" = Notification ] && [ "$kind" = finished ]; then
-  case "$pstate" in needs-approval|waiting-input|idle|ended) exit 0 ;; esac
+  case "$pstate" in needs-approval|waiting-input|limited|idle|ended) exit 0 ;; esac
 fi
+intr=''
+[ "$harness:$event" = claude:Interrupt ] && intr=1
 if [ "$kind" = working ] && [ "$pstate" = working ] && [ $((ts - pts)) -lt "$HEARTBEAT_MS" ]; then
   exit 0
 fi
 
 if [ "$harness" = codex ]; then outer="$(tt_outer_agent "$ppid_pane" pane)"; else outer="$(tt_outer_agent "$ppid_pane")"; fi
+case "$outer" in *' '*) agent_pid="${outer##* }" ;; *) agent_pid='' ;; esac
+outer="${outer%% *}"
 case "$outer" in
   "$harness"|'?') ;;
   '') [ "$harness" = claude ] && exit 0 ;;
   *) exit 0 ;;
 esac
 
+LIMIT_MAX_S=3456000      # 40 days: a later reset time is not one
+usage_limit() {
+  local now=$((ts / 1000)) at='' file i
+  case "$harness:$err" in
+    codex:usage_limit_exceeded) at="$resets" ;;
+    claude:rate_limit)
+      file="$(printf '%s' "$ev" | jq -r '.transcript_path // "" | strings' 2>/dev/null)"
+      case "$file" in /*.jsonl) ;; *) return 0 ;; esac
+      for i in 1 2 3 4 5 6; do
+        [ -f "$file" ] || return 0
+        at="$(tail -c 262144 "$file" 2>/dev/null | jq -Rrn --argjson now "$now" --arg s "$session" '
+          [ inputs | fromjson? | objects
+            | select(.isApiErrorMessage == true and .error == "rate_limit" and .sessionId == $s and .isSidechain != true)
+            | select((try (.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0) >= $now - 60)
+          ] | last | .quotaLimits? | objects | select(.status == "rejected") | .resetsAt | numbers | floor' 2>/dev/null)"
+        [ -n "$at" ] && break
+        [ "$i" = 6 ] || sleep 0.2 2>/dev/null || break
+      done ;;
+  esac
+  case "$at" in ''|*[!0-9]*|???????????*) return 0 ;; esac
+  [ "$at" -gt "$now" ] && [ "$at" -le $((now + LIMIT_MAX_S)) ] && printf '%s' "$at"
+}
+limit=''
+[ "$kind" = failed ] && limit="$(usage_limit)"
+set_limit=()
+if [ -n "$limit" ]; then state=limited; set_limit=(';' set-option -p -t "$pane" @tt_agent_limit "$limit"); fi
+[ "$kind" = session-start ] && [ -z "$compact" ] && set_limit=(';' set-option -p -t "$pane" -u @tt_agent_limit)
+ended_limit=''
+if [ "$event" = Stop ] && [ "$pstate" != limited ]; then
+  case "$plimit" in
+    ''|*[!0-9]*|???????????*) ;;
+    *) if [ "$plimit" -gt $((ts / 1000)) ]; then ended_limit="$plimit"; set_limit=(';' set-option -p -t "$pane" -u @tt_agent_limit); fi ;;
+  esac
+fi
+
 set_session=()
-[ -n "$session" ] && set_session=(';' set-option -p -t "$pane" @tt_agent_session "$session")
+if [ -n "$session" ] && ! { [ "$harness:$event" = codex:StopFailure ] && [ "$session" = "$psession" ]; }; then
+  tt_proc_id "$agent_pid"
+  set_session=(';' set-option -p -t "$pane" @tt_agent_session "$session" ';' set-option -p -t "$pane" @tt_agent_proc "${proc:+$session $proc}")
+fi
 [ -n "$session" ] || [ "$kind" = session-start ] || session="$psession"
 set_turn=()
 if [ "$kind" = prompt-submitted ]; then
   set_turn=(';' set-option -p -t "$pane" @tt_agent_turn "$turn" ';' set-option -p -t "$pane" @tt_agent_task "$task")
 fi
-[ "$kind" = session-start ] && [ -z "$compact" ] && set_turn=(';' set-option -p -t "$pane" -u @tt_agent_task ';' set-option -p -t "$pane" -u @tt_agent_turn)
+if [ "$kind" = prompt-submitted ] && [ -z "$task$auto" ]; then
+  while read -r at since on; do
+    case "$at$since" in ''|*[!0-9]*) continue ;; esac
+    if [ "$on" = "$pane" ] && [ $((ts / 1000 - at)) -le 3 ] && [ $((ts / 1000 - since)) -gt 3 ]; then
+      set_turn+=(';' set-option -p -t "$pane" @tt_agent_replied "$ts"); break
+    fi
+  done <<EOF
+$(tmux list-clients -F '#{client_activity} #{client_created} #{pane_id}' 2>/dev/null)
+EOF
+fi
+[ "$kind" = session-start ] && [ -z "$compact" ] && set_turn=(';' set-option -p -t "$pane" -u @tt_agent_task ';' set-option -p -t "$pane" -u @tt_agent_turn ';' set-option -p -t "$pane" -u @tt_agent_prompt)
+set_prompt=()
+[ -n "$prompt" ] && set_prompt=(';' set-option -p -t "$pane" @tt_agent_prompt "$prompt")
 if [ "$kind" = session-end ]; then who=(set-option -p -u -t "$pane" @tt_agent); else who=(set-option -p -t "$pane" @tt_agent "$harness"); fi
-tmux ${who[@]+"${who[@]}"} \
-  ';' set-option -p -t "$pane" @tt_agent_state "$state" \
-  ';' set-option -p -t "$pane" @tt_agent_kind "$kind" \
-  ';' set-option -p -t "$pane" @tt_agent_ts "$ts" \
-  ${set_session[@]+"${set_session[@]}"} \
-  ${set_turn[@]+"${set_turn[@]}"} || exit 0
+write=(${who[@]+"${who[@]}"}
+  ';' set-option -p -t "$pane" @tt_agent_state "$state"
+  ';' set-option -p -t "$pane" @tt_agent_kind "$kind"
+  ';' set-option -p -t "$pane" @tt_agent_ts "$ts"
+  ${set_limit[@]+"${set_limit[@]}"}
+  ${set_session[@]+"${set_session[@]}"}
+  ${set_turn[@]+"${set_turn[@]}"}
+  ${set_prompt[@]+"${set_prompt[@]}"})
+newest=''
+case "$kind:$harness:$err" in
+  failed:claude:rate_limit) newest="$ts" ;;
+  failed:codex:usage_limit_exceeded) case "$seen" in ''|*[!0-9]*) newest="$ts" ;; *) newest="$seen"; was="$seen" ;; esac ;;
+esac
+cond=''
+[ -n "$newest" ] && cond="#{||:#{==:#{@tt_agent_ts},$was},#{<:#{@tt_agent_ts},$newest}}"
+if [ -n "$intr" ]; then
+  ok="#{==:#{@tt_agent_state},working}"
+  if [ -n "$prompt" ]; then
+    ok="#{&&:$ok,#{||:#{==:#{@tt_agent_prompt},},#{==:#{@tt_agent_prompt},$prompt}}}"
+    if [ "$reason" = permission_denied ]; then
+      asked="#{||:#{==:#{@tt_agent_state},needs-approval},#{==:#{@tt_agent_state},waiting-input}}"
+      ok="#{||:$ok,#{&&:$asked,#{==:#{@tt_agent_prompt},$prompt}}}"
+    fi
+  fi
+  cond="#{&&:#{<:#{@tt_agent_ts},$ts0},$ok}"
+fi
+if [ -n "$cond" ]; then
+  cmd=''
+  for a in ${write[@]+"${write[@]}"}; do if [ "$a" = ';' ]; then cmd="$cmd ;"; else cmd="$cmd '$a'"; fi; done
+  cmd="$cmd ; display-message -p written"
+  wrote="$(tmux if-shell -F -t "$pane" "$cond" "$cmd" 2>/dev/null)"
+  [ "$wrote" = written ] || exit 0
+else
+  tmux ${write[@]+"${write[@]}"} || exit 0
+fi
 [ "$kind" = prompt-submitted ] || task="$(tmux display-message -p -t "$pane" '#{@tt_agent_task}' 2>/dev/null || true)"
 case "$task" in T-[0-9a-f]*) ;; *) task='' ;; esac
 
@@ -193,7 +313,7 @@ fi
 log="$STATE_DIR/events.jsonl"
 line="$(jq -nc --argjson ts "$ts" --arg pane "$pane" --arg h "$harness" --arg kind "$kind" --arg state "$state" \
   --arg event "$event" --arg session "$session" --arg task "$task" --arg turn "$turn" --arg lastb "$lastb" \
-  --arg tsess "$tsess" --arg twin "$twin" --arg twidx "$twidx" --arg ws "$wsname" --arg tpid "$tpid" --arg src "$src" \
+  --arg tsess "$tsess" --arg twin "$twin" --arg twidx "$twidx" --arg ws "$wsname" --arg tpid "$tpid" --arg src "$src" --arg limit "$limit" \
   '{v:1, ts:$ts, pane:$pane, harness:$h, kind:$kind, state:$state, event:$event}
    + (if ($tsess | test("^\\$[0-9]{1,6}$")) then {tmux_session:$tsess} else {} end)
    + (if ($twin | test("^@[0-9]{1,6}$")) then {window_id:$twin} else {} end)
@@ -204,6 +324,7 @@ line="$(jq -nc --argjson ts "$ts" --arg pane "$pane" --arg h "$harness" --arg ki
    + (if $turn != "" then {turn:$turn} else {} end)
    + (if $kind == "session-start" and ($src | test("^[a-z_]{1,20}$")) then {source:$src} else {} end)
    + (if $task != "" then {task:$task} else {} end)
+   + (if $limit != "" then {resets_at:($limit|tonumber)} else {} end)
    + (if $lastb != "" then {last_message_bytes:($lastb|tonumber)} else {} end)' 2>/dev/null)" || exit 0
 [ -n "$line" ] || exit 0
 
@@ -255,11 +376,13 @@ bool_word() {
 }
 site_env_pushes() {
   local root="${XDG_CONFIG_HOME:-$HOME/.config}" d v w out=''
+  # shellcheck source=termtether-product-dirs.sh
+  . "$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/termtether-product-dirs.sh" 2>/dev/null || return 0
   if [ -n "${TT_CONFIG_DIR:-}" ]; then set -- "$TT_CONFIG_DIR"
   else set -- "$root"/termtether "$root"/termtether-* /etc/termtether; fi
   for d in "$@"; do
     [ -f "$d/site.env" ] || continue
-    v="$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}TT_AGENT_PUSHES=//p' "$d/site.env" 2>/dev/null | tail -1)"
+    v="$(tt_env_get "$d/site.env" TT_AGENT_PUSHES)"
     w="$(bool_word "$v")"
     [ "$w" = off ] && { echo off; return 0; }
     [ "$w" = on ] && out=on
@@ -274,6 +397,19 @@ agent_pushes_on() {
   f="${TT_SHARED_TERM_DIR:-${HOME}/.config/termtether}/prefs.json"
   [ -f "$f" ] || return 0
   [ "$(jq -r '.settings["notify.agentPushes"] | if . == false then "off" else "on" end' "$f" 2>/dev/null || echo on)" != off ]
+}
+agent_pushes_chosen() {
+  local w
+  w="$(bool_word "${TT_AGENT_PUSHES:-}")"
+  [ -n "$w" ] || w="$(site_env_pushes)"
+  [ "$w" = on ] && echo on
+  return 0
+}
+notify_bin() {
+  if [ -n "${TT_NOTIFY:-}" ]; then printf '%s' "$TT_NOTIFY"
+  elif [ -x "${HOME}/.local/bin/termtether-notify" ]; then printf '%s' "${HOME}/.local/bin/termtether-notify"
+  elif [ -x /usr/local/bin/termtether-notify ]; then printf '%s' /usr/local/bin/termtether-notify
+  else printf termtether-notify; fi
 }
 agent_push() {
   local what label msg title body prio tag tgt wname dir token sock wbody nbin
@@ -306,18 +442,53 @@ agent_push() {
   if [ -n "$wbody" ] && . "$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/termtether-product-dirs.sh" 2>/dev/null; then
     while IFS= read -r dir; do
       [ -n "$dir" ] || continue
-      token="$(sed -n 's/^PUSH_TOKEN=//p' "$dir/webpush.env" 2>/dev/null | head -1 || true)"
+      token="$(tt_env_get "$dir/webpush.env" PUSH_TOKEN)"
       [ -n "$token" ] || continue
       sock="$(tt_proxy_socket_for "$dir")" || continue
       curl -fsS -m5 --unix-socket "$sock" -X POST -H "X-termtether-Token: ${token}" -H 'content-type: application/json' \
         -d "$wbody" "http://localhost/__termtether/winevent" >/dev/null 2>&1 || true
     done < <(tt_product_dirs)
   fi
-  if [ -n "${TT_NOTIFY:-}" ]; then nbin="$TT_NOTIFY"
-  elif [ -x "${HOME}/.local/bin/termtether-notify" ]; then nbin="${HOME}/.local/bin/termtether-notify"
-  elif [ -x /usr/local/bin/termtether-notify ]; then nbin=/usr/local/bin/termtether-notify
-  else nbin=termtether-notify; fi
+  # shellcheck source=termtether-product-dirs.sh
+  . "$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/termtether-product-dirs.sh" 2>/dev/null || return 0
+  case "$what" in
+    stop) tt_turn_end_push "${pane#%}" "$(agent_pushes_chosen)" || return 0 ;;
+    waiting) tt_mcp_notified_recently "${pane#%}" && return 0 ;;
+  esac
+  nbin="$(notify_bin)"
   TT_PUSH_BODY="$body" "$nbin" "$title" "$body" "$prio" "$tag" "$tgt" </dev/null >/dev/null 2>&1 || true
 }
+limit_push() {
+  local label dir="$STATE_DIR/limits" f n wname tgt='' when body nbin
+  [ -n "$limit" ] || return 0
+  case "$harness" in claude) label='Claude' ;; codex) label=Codex; agent_pushes_on || return 0 ;; *) return 0 ;; esac
+  mkdir -p "$dir" 2>/dev/null || return 0
+  chmod 700 "$dir" 2>/dev/null || true
+  for f in "$dir/$harness"-*; do
+    n="${f##*-}"
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    [ $((n - limit)) -le 600 ] && [ $((limit - n)) -le 600 ] && return 0
+  done
+  case "$wsname" in ''|*[!A-Za-z0-9\ ._-]*) ;; *) case "$twidx" in ''|*[!0-9]*) ;; *) tgt="${wsname}:${twidx}" ;; esac ;; esac
+  ( set -C; printf '%s\n' "$tgt" > "$dir/$harness-$limit" ) 2>/dev/null || return 0
+  wname="$(tmux display-message -p -t "$pane" '#{window_name}' 2>/dev/null || true)"
+  when="$(LC_ALL=C date -d "@$limit" '+%b %e at %H:%M %Z' 2>/dev/null || LC_ALL=C date -r "$limit" '+%b %e at %H:%M %Z' 2>/dev/null || true)"
+  case "$when" in *' '[+-]*) when="${when% *} UTC${when##* }" ;; esac
+  body="${when:+It resets on $(printf '%s' "$when" | tr -s ' ').}"
+  [ -n "$body" ] || body='The window list shows when it resets.'
+  nbin="$(notify_bin)"
+  TT_PUSH_BODY="$body" "$nbin" "${wname:+$wname · }${label} hit its usage limit" "$body" default hourglass "$tgt" </dev/null >/dev/null 2>&1 || true
+}
+limit_ended() {
+  local f n
+  [ -n "$ended_limit" ] || return 0
+  for f in "$STATE_DIR/limits/$harness"-*; do
+    n="${f##*-}"
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    if [ $((n - ended_limit)) -le 600 ] && [ $((ended_limit - n)) -le 600 ]; then rm -f "$f"; fi
+  done
+}
+limit_ended
 agent_push
+limit_push
 exit 0

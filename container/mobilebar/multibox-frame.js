@@ -103,10 +103,31 @@
   function readBoxEvent(m) {
     if (!m || typeof m !== 'object' || Array.isArray(m) || m.type !== 'box-event') return null;
     if (m.what === 'event') return { what: 'event' };
-    if (m.what !== 'openfiles') return null;
+    if (m.what === 'chat') {
+      if (m.kind === 'message') {
+        if (!(m.from > 0 && Number.isSafeInteger(m.from)) || typeof m.id !== 'string' || !/^[0-9A-Za-z]{1,64}$/.test(m.id)) return null;
+        return { what: 'chat', kind: 'message', from: m.from, id: m.id };
+      }
+      return m.kind === 'presence' || m.kind === 'delivered' || m.kind === 'switch' ? { what: 'chat', kind: m.kind } : null;
+    }
+    if (m.what !== 'openfiles') return partEvent(m);
     if (typeof m.path !== 'string' || m.path.charAt(0) !== '/' || m.path.length > PATH_MAX || m.path.indexOf('\0') >= 0) return null;
     const session = typeof m.session === 'string' && m.session.length <= SESSION_MAX ? m.session : '';
     return { what: 'openfiles', path: m.path, session: session };
+  }
+  const PART_RESERVED = ['event', 'openfiles', 'chat', 'part-event'];
+  function partEvent(m) {
+    if (typeof m.what !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(m.what) || PART_RESERVED.indexOf(m.what) >= 0) return null;
+    const keys = Object.keys(m).filter((k) => k !== 'type' && k !== 'what');
+    if (keys.length > 24) return null;
+    const f = {};
+    for (const k of keys) {
+      const v = m[k];
+      if (!/^[a-z][A-Za-z0-9_]{0,31}$/.test(k)) return null;
+      if (!(v === null || typeof v === 'boolean' || (typeof v === 'number' && isFinite(v)) || (typeof v === 'string' && v.length <= 128))) return null;
+      f[k] = v;
+    }
+    return { what: m.what, part: f };
   }
   const evHear = [];
   function boxEvent(m) {
@@ -125,6 +146,23 @@
     hear.push(f);
     if (counts) { try { f(copyAlerts(counts)); } catch (e) {} }
     return () => { const i = hear.indexOf(f); if (i >= 0) hear.splice(i, 1); };
+  }
+
+  let lastTitle = null;
+  function title(name) {
+    const n = typeof name === 'string' ? name.slice(0, 256) : '';
+    if (!framed() || !base() || n === lastTitle) return false;
+    lastTitle = n;
+    try { window.parent.postMessage({ type: 'tt-title', name: n }, 'https://sh.' + base()); } catch (e) { lastTitle = null; return false; }
+    return true;
+  }
+  function followTitle(store, model, myWs) {
+    if (!store || typeof store.onData !== 'function' || !model) return () => {};
+    return store.onData((d) => {
+      let w = null;
+      try { w = model.currentWin(model.buildTree(d, { myWs: typeof myWs === 'function' ? myWs() : '' })); } catch (e) {}
+      title(w ? (w.name || (w.session + ':' + w.index)) : '');
+    });
   }
 
   function tell(state) {
@@ -170,9 +208,12 @@
 
   window.addEventListener('tt-fg', (e) => { try { apply(e && e.detail); } catch (er) {} });
 
+  let watching = false;
   function watch() {
+    if (watching) return true;
     const c = window.__termtetherConn;
     if (!c || typeof c.subscribe !== 'function') return false;
+    watching = true;
     c.subscribe((s) => {
       const phase = s && s.phase;
       if (phase === 'connected' && !fg) { try { const t = tunnel(); if (t && t.background) t.background(); } catch (e) {} backLive(); return; }
@@ -183,7 +224,10 @@
     });
     return true;
   }
-  if (!watch()) { try { setTimeout(watch, 0); } catch (e) {} }
+  if (!watch()) {
+    try { setTimeout(watch, 0); } catch (e) {}
+    try { window.addEventListener('tt-conn-ready', () => { try { watch(); } catch (e) {} }); } catch (e) {}
+  }
 
   window.__ttMultibox = {
     isBg: () => !fg,
@@ -222,5 +266,7 @@
       return true;
     },
     tell: tell,
+    title: title,
+    followTitle: followTitle,
   };
 })();

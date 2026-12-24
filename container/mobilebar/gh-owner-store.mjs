@@ -1,6 +1,7 @@
 import { openSync, fstatSync, readFileSync, closeSync, lstatSync, chmodSync, mkdirSync, unlinkSync, constants as FS } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './http-util.mjs';
+import { withConfigLock } from './config-lock.mjs';
 
 export const OWNER_FILE_NAME = 'github-owner.json';
 export const ownerFile = (configDir) => join(configDir, OWNER_FILE_NAME);
@@ -57,8 +58,10 @@ export function readOwnerRecordWithId(file, opts) {
 export function writeOwnerRecord(file, record) {
   if (!validRecord(record)) throw new Error('refusing to write a malformed GitHub owner record');
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileAtomic(file, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 });
-  chmodSync(file, 0o600);
+  withConfigLock(dirname(file), () => {
+    writeFileAtomic(file, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(file, 0o600);
+  });
 }
 
 const sameFile = (file, id) => {
@@ -71,13 +74,17 @@ const sameFile = (file, id) => {
 
 export function replaceOwnerRecord(file, record, id) {
   if (!validRecord(record)) throw new Error('refusing to write a malformed GitHub owner record');
-  const wrote = writeFileAtomic(file, JSON.stringify(record, null, 2) + '\n', { mode: 0o600, precondition: () => sameFile(file, id) });
-  if (wrote) chmodSync(file, 0o600);
-  return wrote;
+  return withConfigLock(dirname(file), () => {
+    const wrote = writeFileAtomic(file, JSON.stringify(record, null, 2) + '\n', { mode: 0o600, precondition: () => sameFile(file, id) });
+    if (wrote) chmodSync(file, 0o600);
+    return wrote;
+  });
 }
 
 export function removeOwnerRecord(file) {
-  try { unlinkSync(file); return true; } catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
+  return withConfigLock(dirname(file), () => {
+    try { unlinkSync(file); return true; } catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
+  });
 }
 
 export function ownerFileStat(file) {

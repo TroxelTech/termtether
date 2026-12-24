@@ -2,7 +2,6 @@
 export const WSL1_UPGRADE_URL = 'https://learn.microsoft.com/en-us/windows/wsl/install#upgrade-version-from-wsl-1-to-wsl-2';
 export const SKEW_LIMIT_S = 30;
 export const WSL_CONF = '/etc/wsl.conf';
-export const INSTALL_PS1_SERVED = false;
 const INTEROP_FILES = ['/proc/sys/fs/binfmt_misc/WSLInterop', '/proc/sys/fs/binfmt_misc/WSLInterop-late'];
 
 export function ttWslDetect({ osrelease = '', env = {} } = {}) {
@@ -14,9 +13,25 @@ export function ttWslDetect({ osrelease = '', env = {} } = {}) {
   return 'wsl2';
 }
 
-export function ttWslTaskName(distro) {
+const SID_RE = /^S-1-[0-9]+(?:-[0-9]+)+$/;
+export function ttWslTaskName(distro, sid) {
+  const old = ttWslOldTaskName(distro);
+  return old && SID_RE.test(String(sid || '')) ? `${old}-${sid}` : '';
+}
+export function ttWslOldTaskName(distro) {
   const clean = String(distro || '').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '').trim();
   return clean ? `\\TermTether\\KeepAlive-${clean}` : '';
+}
+
+export function parseWhoami(text) {
+  const m = /^\s*"([^"]+)","(S-1-[0-9-]+)"\s*$/.exec(String(text || ''));
+  return m && SID_RE.test(m[2]) ? { name: m[1], sid: m[2] } : null;
+}
+
+export function taskRunsAs(xml, me) {
+  const p = /<Principal\b[^>]*>[\s\S]*?<UserId>([^<]*)<\/UserId>/.exec(String(xml || ''));
+  const id = p ? p[1].trim() : '';
+  return id !== '' && (id === me.sid || id.toLowerCase() === me.name.toLowerCase());
 }
 
 export function mergeWslConf(text, section, key, value) {
@@ -66,7 +81,9 @@ export const wslConfArgv = (pairs, file = WSL_CONF) => ['sudo', 'sh', '-c', WSL_
 const shq = (s) => (/^[A-Za-z0-9_/.:=@%+,-]+$/.test(String(s)) ? String(s) : `'${String(s).replace(/'/g, `'\\''`)}'`);
 export const shellJoin = (argv) => argv.map(shq).join(' ');
 
-export const repairOneLiner = (base, extra = '') => `& ([scriptblock]::Create((irm https://${base}/install.ps1))) -Repair${extra ? ` ${extra}` : ''}`;
+export const REPAIR_DISTRO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const repairOneLiner = (base, distro, extra = '') => (REPAIR_DISTRO_RE.test(distro)
+  ? `& ([scriptblock]::Create((irm https://${base}/install.ps1))) -Repair -Distro ${distro}${extra ? ` ${extra}` : ''}` : '');
 
 function readText(fs, path) {
   try { return { ok: true, text: String(fs.readFile(path)) }; } catch (e) { return { ok: false, missing: Boolean(e && e.code === 'ENOENT') }; }
@@ -137,7 +154,7 @@ export function interopState(fs, env = {}) {
   return env.WSL_INTEROP ? 'on' : 'off';
 }
 
-export async function wslDoctorReport({ fs, exec, fetchDate = async () => null, now = () => Date.now(), env = {}, base = 'termtether.io', cliName = 'termtether', installRoot = '', home = '', installPs1Served = INSTALL_PS1_SERVED } = {}) {
+export async function wslDoctorReport({ fs, exec, fetchDate = async () => null, now = () => Date.now(), env = {}, base = 'termtether.io', cliName = 'termtether', installRoot = '', home = '' } = {}) {
   const out = { kind: 'none', lines: [], degraded: false, fixes: [], after: {} };
   const osr = readText(fs, '/proc/sys/kernel/osrelease');
   out.kind = ttWslDetect({ osrelease: osr.ok ? osr.text : '', env });
@@ -204,23 +221,61 @@ export async function wslDoctorReport({ fs, exec, fetchDate = async () => null, 
     } else L(`      (${WSL_CONF} could not be read, so doctor will not offer to edit it.)`);
   }
 
-  const task = ttWslTaskName(distro);
-  if (!task) L('  ? keep-alive task: WSL_DISTRO_NAME is not set, so doctor cannot tell which task to look for');
-  else if (interop !== 'on') L(`  ? keep-alive task: cannot check ${task} without WSL interop`);
+  const oldTask = ttWslOldTaskName(distro);
+  if (!oldTask) L('  ? keep-alive task: WSL_DISTRO_NAME is not set, so doctor cannot tell which task to look for');
+  else if (interop !== 'on') L(`  ? keep-alive task: cannot check ${oldTask} without WSL interop`);
   else {
-    const r = execOut(exec, winExe(sys32, 'schtasks.exe'), ['/Query', '/TN', task, '/FO', 'CSV', '/NH']);
-    if (!r) L('  ? keep-alive task: could not run schtasks.exe');
+    const who = execOut(exec, winExe(sys32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh']);
+    const me = who && who.code === 0 ? parseWhoami(who.stdout) : null;
+    const task = me ? ttWslTaskName(distro, me.sid) : '';
+    const query = (name) => {
+      const r = execOut(exec, winExe(sys32, 'schtasks.exe'), ['/Query', '/TN', name, '/FO', 'CSV', '/NH']);
+      if (!r) return 'unknown';
+      if (r.code !== 0) return 'missing';
+      return /disabled/i.test(String(r.stdout || '')) ? 'disabled' : 'ok';
+    };
+    const xmlOf = (name) => {
+      const x = execOut(exec, winExe(sys32, 'schtasks.exe'), ['/Query', '/TN', name, '/XML']);
+      return x && x.code === 0 ? String(x.stdout || '').replace(/\0/g, '') : '';
+    };
+    let found = task;
+    let xml = '';
+    const look = () => {
+      found = task;
+      const state = query(task);
+      if (state === 'unknown') return state;
+      if (state !== 'missing') {
+        xml = xmlOf(task);
+        return xml && !taskRunsAs(xml, me) ? 'foreign' : state;
+      }
+      if (query(oldTask) !== 'ok') return state;
+      xml = xmlOf(oldTask);
+      if (!taskRunsAs(xml, me)) return state;
+      found = oldTask;
+      return 'ok';
+    };
+    const state = me ? look() : 'no-user';
+    if (state === 'no-user') L('  ? keep-alive task: could not read your Windows account with whoami.exe');
+    else if (state === 'unknown') L('  ? keep-alive task: could not run schtasks.exe');
+    else if (state === 'foreign') {
+      L(`  ⚠ keep-alive task: ${task} belongs to another Windows account, so it does not keep this box running and the installer cannot replace it.`);
+      L('      Fix: ask an admin of this PC to remove that task in Task Scheduler, then run doctor again.');
+    }
     else {
-      const disabled = r.code === 0 && /disabled/i.test(String(r.stdout || ''));
-      if (r.code === 0 && !disabled) L(`  ✓ keep-alive task: ${task}`);
+      if (state === 'ok') {
+        const when = /<BootTrigger\b/.test(xml) ? ' (starts with Windows, before anyone logs on)'
+          : /<LogonTrigger\b/.test(xml) ? ' (starts when you log on to Windows)' : '';
+        L(`  ✓ keep-alive task: ${found}${when}`);
+      }
       else {
-        L(`  ⚠ keep-alive task: ${task} is ${disabled ? 'disabled' : 'missing'}; WSL stops this box when no Windows terminal is open.`);
-        if (installPs1Served) {
-          const ps = repairOneLiner(base);
+        L(`  ⚠ keep-alive task: ${task} is ${state}; WSL stops this box when no Windows terminal is open.`);
+        const ps = repairOneLiner(base, distro);
+        if (!ps) L('      The Windows installer does not support this distro name. Keep a Windows terminal open on this distro.');
+        else {
           L(`      Fix (Windows PowerShell): ${ps}`);
-          const argv = [winExe(sys32, 'WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile', '-Command', ps];
-          out.fixes.push({ id: 'wsl-keepalive', title: 'Repair the keep-alive task with the Windows installer?', display: shellJoin(argv), argv, sudo: false });
-        } else L('      Doctor cannot repair this yet; until then, keep a Windows terminal open on this distro.');
+          const argv = [winExe(sys32, 'WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile', '-Command', `${ps}; exit $LASTEXITCODE`];
+          out.fixes.push({ id: 'wsl-keepalive', title: `Repair the keep-alive task for ${distro} with the Windows installer?`, display: shellJoin(argv), argv, sudo: false, check: () => look() === 'ok' });
+        }
       }
     }
   }
@@ -245,8 +300,9 @@ export async function wslDoctorReport({ fs, exec, fetchDate = async () => null, 
   if (!mode) L('  ? networking: could not ask `wslinfo --networking-mode`');
   else if (mode === 'nat') {
     L('  - networking: NAT. LAN-direct connections are not possible in NAT mode; connections use STUN/TURN.');
-    if (installPs1Served) L(`      Mirrored mode (Windows 11 22H2+), in Windows PowerShell: ${repairOneLiner(base, '-Mirrored')}`);
-    else L('      Mirrored mode (Windows 11 22H2+): networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig, then `wsl --shutdown`.');
+    const ps = repairOneLiner(base, distro, '-Mirrored');
+    L(ps ? `      Mirrored mode (Windows 11 22H2+), in Windows PowerShell: ${ps}`
+      : '      Mirrored mode (Windows 11 22H2+): set networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig, then run `wsl --shutdown`.');
   } else L(`  ✓ networking: ${mode}`);
 
   return out;

@@ -2,6 +2,7 @@ import { addShare, removeShare, setShareRole, parseShareRole, parseShareTarget, 
 import { readOwnerRecord } from './gh-owner-store.mjs';
 import { verifiedSubs } from './gh-owner.mjs';
 import { normSub } from './authz.mjs';
+import { shellWord } from './untrusted-text.mjs';
 
 export function ownersFor({ pinned = '', ownerFile = '' } = {}) {
   const subs = new Set();
@@ -76,6 +77,7 @@ export function shareCommand(sub, target, { file, cliName = 'termtether', owners
     catch (e) { out.error(`  ${cliName} share: could not write ${file}: ${e && e.code ? e.code : e && e.message}`); return 1; }
     if (!rr.ok) { out.error(`  ${cliName} share: ${rr.why}`); return 1; }
     out.log(rr.changed ? `  ${rr.sub} is now ${rr.role} (was ${rr.from}). Their open sessions reconnect within a few seconds.` : `  ${rr.sub} is already ${rr.role}.`);
+    if (rr.role === 'read-only') out.log('  Links to forwarded apps that they made keep working. To stop them: Settings → People with access, on their row.');
     return 0;
   }
   if (sub === 'add' && role) {
@@ -84,7 +86,7 @@ export function shareCommand(sub, target, { file, cliName = 'termtether', owners
       const cur = readShares(file);
       const have = cur.refused ? null : cur.shares.find((e) => e.sub === t.sub);
       if (have && have.role !== want.role) {
-        out.error(`  ${cliName} share: ${t.sub} is already shared as ${have.role}. To change their role: ${cliName} share role ${t.sub} ${want.role}`);
+        out.error(`  ${cliName} share: ${t.sub} is already shared as ${have.role}. To change their role: ${cliName} share role ${shellWord(t.sub)} ${want.role}`);
         return 1;
       }
     }

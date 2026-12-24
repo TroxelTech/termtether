@@ -4,10 +4,10 @@
   if (window.__ttShellStack) return;
 
   const TOP = 'sessions';
-  const LOWER = Object.freeze(['files', 'snippets', 'ports']);
+  const LOWER = Object.freeze(['files', 'snippets', 'ports', 'chat']);
   const ALL = Object.freeze([TOP].concat(LOWER));
-  const W_DEFAULT = Object.freeze({ sessions: 1, files: 1, snippets: 1, ports: 1 });
-  const W_OLD = Object.freeze({ sessions: 3, files: 2, snippets: 2, ports: 2 });
+  const W_DEFAULT = Object.freeze({ sessions: 1, files: 1, snippets: 1, ports: 1, chat: 1 });
+  const W_OLD = Object.freeze({ sessions: 3, files: 2, snippets: 2, ports: 2, chat: 2 });
   const VERSION = 2;
   const W_MIN = 0.05;
   const SEC_MIN = 72;
@@ -15,13 +15,14 @@
   const isLower = (n) => LOWER.indexOf(n) >= 0;
   const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >= W_MIN ? n : d; };
 
-  function normalize(raw) {
+  function normalize(raw, opts) {
     const r = (raw && typeof raw === 'object') ? raw : {};
+    const off = opts && Array.isArray(opts.off) ? opts.off : [];
     const openIn = Array.isArray(r.open) ? r.open : [];
-    const open = LOWER.filter((n) => openIn.indexOf(n) >= 0);
+    const open = LOWER.filter((n) => openIn.indexOf(n) >= 0 && off.indexOf(n) < 0);
     const col = {};
     const colIn = (r.col && typeof r.col === 'object') ? r.col : {};
-    ALL.forEach((n) => { if (colIn[n] === true) col[n] = true; });
+    ALL.forEach((n) => { if (colIn[n] === true && off.indexOf(n) < 0) col[n] = true; });
     const w = {};
     const wIn = (r.w && typeof r.w === 'object') ? r.w : {};
     const legacy = r.v !== VERSION;
@@ -33,8 +34,8 @@
     if (s.col[TOP] && !s.open.some((n) => !s.col[n])) delete s.col[TOP];
     return s;
   }
-  function parse(str) {
-    try { return normalize(JSON.parse(str || '{}')); } catch (e) { return normalize(null); }
+  function parse(str, opts) {
+    try { return normalize(JSON.parse(str || '{}'), opts); } catch (e) { return normalize(null, opts); }
   }
   const serialize = (s) => JSON.stringify({ v: VERSION, open: s.open, col: s.col, w: s.w });
   const copy = (s) => ({ open: s.open.slice(), col: Object.assign({}, s.col), w: Object.assign({}, s.w) });
@@ -55,6 +56,13 @@
     const t = copy(s);
     t.open = t.open.filter((x) => x !== n);
     delete t.col[n];
+    return fixTop(t);
+  }
+  function keep(s, from, n) {
+    if (!isLower(n) || !from) return s;
+    const t = copy(s), on = isDocked(from, n);
+    t.open = LOWER.filter((x) => (x === n ? on : t.open.indexOf(x) >= 0));
+    if (on && from.col[n]) t.col[n] = true; else delete t.col[n];
     return fixTop(t);
   }
   function setCollapsed(s, n, on) {
@@ -149,7 +157,7 @@
     TOP, LOWER, W_DEFAULT, W_OLD, VERSION, SEC_MIN, isLower,
     phase, half, full, cycle, solo,
     normalize, parse, serialize, sections, isDocked, isExpanded,
-    raise, close, setCollapsed, toggleCollapsed, flexOf, splitResize, sashLive, sashPair, setWeights, resetPair,
+    raise, close, keep, setCollapsed, toggleCollapsed, flexOf, splitResize, sashLive, sashPair, setWeights, resetPair,
     sashNow, sashRange,
   };
 })();

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { withoutBoxArg } from './box-arg.mjs';
 
 export const OWNER_TAG_RE = /^[0-9a-f]{16}$/;
 
@@ -12,10 +13,7 @@ export function ownerMismatch(recOwner, callerOwner) {
 }
 
 export function withOwnerArg(url, tag) {
-  const s = String(url || '');
-  const q = s.indexOf('?');
-  const base = q < 0 ? s : s.slice(0, q);
-  const parts = (q < 0 ? '' : s.slice(q + 1)).split('&').filter((p) => p && !/^arg=sub(?::|%3a)/i.test(p));
+  const { base, parts } = withoutBoxArg(url, 'sub');
   if (OWNER_TAG_RE.test(tag)) parts.push('arg=sub:' + tag);
   return parts.length ? `${base}?${parts.join('&')}` : base;
 }

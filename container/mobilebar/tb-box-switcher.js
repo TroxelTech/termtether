@@ -3,11 +3,11 @@
   if (typeof window === 'undefined') return;
   const P = window.__ttTbParts = window.__ttTbParts || {};
   if (P.boxSwitcher) return;
-  let _tb, _ttValidHandle, closeSheet, cmd, deskOn, quiet, toast;
+  let _tb, _ttValidHandle, closeSheet, deskOn, hookSheetKeyboard, onTap, quiet;
   P.boxSwitcher = (api) => {
     _tb = api;
     ({
-      _ttValidHandle, closeSheet, cmd, deskOn, quiet, toast,
+      _ttValidHandle, closeSheet, deskOn, hookSheetKeyboard, onTap, quiet,
     } = api);
     armBoxFeed();
     return { showWindows };
@@ -59,6 +59,24 @@
   function showWindows() {
     if (deskOn()) { closeSheet(); _tb._shell.show('sessions', { refresh: true }); return; }
     if (_tb._phone) { _tb._phone.sheet('sessions', { refresh: true }); return; }
-    toast('Window list unavailable'); cmd('w');
+    plainWindowList();
+  }
+  function plainWindowList() {
+    closeSheet();
+    const ov = document.createElement('div'); ov.id = 'termtethersheet'; hookSheetKeyboard(ov); ov.className = 'c7center';
+    const box = document.createElement('div'); box.className = 'c7box';
+    const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'Windows'; box.appendChild(hd);
+    ov.appendChild(box); document.body.appendChild(ov);
+    onTap(ov, (e) => { if (e && e.target === ov) closeSheet(); });
+    _tb.winsLoad().then((d) => {
+      const ws = (d && d.ok && d.windows) || [];
+      if (!ws.length) { hd.textContent = 'Window list unavailable'; return; }
+      ws.forEach((w) => {
+        const b = document.createElement('button'); b.className = 'c7it c7win';
+        b.textContent = w.session + ' ' + w.index + ' ' + (w.name || '(unnamed)');
+        onTap(b, () => { closeSheet(); _tb.switchWindowNow(w.session + ':' + w.index); });
+        box.appendChild(b);
+      });
+    }).catch((e) => { quiet(e); hd.textContent = 'Window list unavailable'; });
   }
 })();

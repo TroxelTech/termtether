@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import nodePath from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { HOME } from './config.mjs';
-import { JSON_HEADERS } from './http-util.mjs';
+import { JSON_HEADERS, readBody, replyBodyError } from './http-util.mjs';
 import { registerRoutes } from './route-registry.mjs';
 
 const LINT_DIR = `${HOME}/.cache/termtether-lint`;
@@ -50,23 +50,23 @@ export function runLint(lang, text, cb) {
     (s) => parseLines('^[^:\\n]*:(\\d+):(\\d+):\\s*(\\w+):\\s*(.*)$', s, (m) => ({ line: +m[1], col: +m[2], sev: m[3], msg: m[4] })),
     () => run('bash', ['-n', file], (s) => parseLines('line (\\d+):\\s*(.*)$', s, (m) => ({ line: +m[1], msg: m[2] }))));
   if (lang === 'js') return run('node', ['--check', file], (s) => { const ln = (s.match(/:(\d+)\n/) || [])[1]; const msg = (s.match(/^\w*Error:.*/m) || [])[0]; return msg ? [{ line: ln ? +ln : 0, msg }] : []; });
-  if (lang === 'py') return run('python3', ['-m', 'py_compile', file], (s) => { const ln = (s.match(/line (\d+)/) || [])[1]; const msg = (s.match(/^\s*\w*Error:.*/m) || [])[0]; return msg ? [{ line: ln ? +ln : 0, msg: msg.trim() }] : []; });
+  if (lang === 'py') return run('python3', ['-m', 'py_compile', file], (s) => { const ln = (s.match(/line (\d+)/) || [])[1]; const msg = (s.match(/^\s*\w*Error:.*/m) || [])[0]; return msg ? [{ line: ln ? +ln : 0, msg: msg.trim() }] : []; }, () => fin([]));
   if (lang === 'json') return run('jq', ['.', file], (s) => parseLines('line (\\d+), column (\\d+)', s, (m) => ({ line: +m[1], col: +m[2], msg: (s.match(/parse error: (.*?) at/) || [null, 'parse error'])[1] })));
   fin([]);
 }
+export const LINT_BODY_MAX = 200000;
+
 export function serveLint(req, res) {
   const done = (o) => { res.writeHead(200, { ...JSON_HEADERS }); res.end(JSON.stringify(o)); };
   let lang = 'auto'; try { lang = new URL(req.url, 'http://x').searchParams.get('lang') || 'auto'; } catch (e) {}
-  let body = ''; req.setEncoding('utf8'); req.on('data', (c) => { body += c; if (body.length > 200000) req.destroy(); });
-  req.on('error', () => done({ ok: false, issues: [] }));
-  req.on('end', () => {
+  return readBody(req, { max: LINT_BODY_MAX }).then((body) => {
     if (!body.trim()) return done({ ok: true, lang: '', issues: [] });
     if (lang === 'auto') lang = detectLang(body);
     if (!['sh', 'js', 'py', 'json', 'en'].includes(lang)) lang = 'sh';
     runLint(lang, body, (issues) => done({ ok: true, lang, issues }));
-  });
+  }, (e) => (e.status === 413 ? replyBodyError(res, e) : done({ ok: false, issues: [] })));
 }
 
 registerRoutes('syntax-lint.mjs', [
-  { path: '/__termtether/lint', handler: serveLint },
+  { path: '/__termtether/lint', handler: serveLint, async: true },
 ]);

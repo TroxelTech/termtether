@@ -1,4 +1,6 @@
 
+import { withoutBoxArg } from './box-arg.mjs';
+
 const HANDSHAKE = 0x7b;
 const PAUSE = 0x32;
 const RESUME = 0x33;
@@ -26,13 +28,12 @@ export function createReadOnlyInputFilter() {
 }
 
 export const READ_ONLY_ATTACH_ARG = 'role:ro';
+export const OWNER_ATTACH_ARG = 'role:own';
 
-export function withRoleArg(url, readOnly) {
-  const s = String(url || '');
-  const q = s.indexOf('?');
-  const base = q < 0 ? s : s.slice(0, q);
-  const parts = (q < 0 ? '' : s.slice(q + 1)).split('&').filter((p) => p && !/^arg=role(?::|%3a)/i.test(p));
+export function withRoleArg(url, readOnly, owner = false) {
+  const { base, parts } = withoutBoxArg(url, 'role');
   if (readOnly) parts.push('arg=' + READ_ONLY_ATTACH_ARG);
+  else if (owner) parts.push('arg=' + OWNER_ATTACH_ARG);
   return parts.length ? `${base}?${parts.join('&')}` : base;
 }
 

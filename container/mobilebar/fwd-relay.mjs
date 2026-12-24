@@ -406,10 +406,11 @@ export function bridgeForward(dc, { authorize, onAuthed = () => {}, onClosed = (
       if (who.host && who.host !== LOCAL_HOST) target = { ...target, addr: who.addr, host: who.host };
       target = { ...target, port, scheme: who.scheme === 'https' ? 'https' : 'http', pin: who.pin || '' };
       if (typeof who.current === 'function') current = who.current;
-      send({ type: 'auth', ok: true, ...(who.token ? { token: who.token } : {}) });
+      send({ type: 'auth', ok: true, ...(who.token ? { token: who.token } : {}), ping: 1 });
       armIdle();
       return;
     }
+    if (m && m.type === 'ping') { send({ type: 'pong', n: Number.isSafeInteger(m.n) ? m.n : 0 }); return; }
     if (!m || typeof m.id !== 'string' || m.id.length > 64) return;
     const id = m.id;
     if (m.abort) { abort(id); return; }

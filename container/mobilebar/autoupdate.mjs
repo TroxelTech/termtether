@@ -1,22 +1,29 @@
 
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, renameSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync } from 'node:fs';
+import { writeFileAtomicWith } from './http-util.mjs';
 import { cmpVersion, parseVersion } from './relman.mjs';
 
 export const AUTOUPDATE_OFF = 'auto-update.off';
+export const AUTOUPDATE_ON = 'auto-update.on';
 const LEGACY_ON = 'auto-update';
 
-export function autoUpdateEnabled(configDir, exists = existsSync) {
-  return !exists(`${configDir}/${AUTOUPDATE_OFF}`);
+export function autoUpdateEnabled(configDir, { signedIn = false, exists = existsSync } = {}) {
+  if (exists(`${configDir}/${AUTOUPDATE_OFF}`)) return false;
+  return signedIn === true || exists(`${configDir}/${AUTOUPDATE_ON}`);
 }
 
 export function setAutoUpdateEnabled(configDir, on) {
   const off = `${configDir}/${AUTOUPDATE_OFF}`;
+  const optIn = `${configDir}/${AUTOUPDATE_ON}`;
   const legacy = `${configDir}/${LEGACY_ON}`;
   try { mkdirSync(configDir, { recursive: true }); } catch (e) {}
   if (on) {
     try { unlinkSync(off); } catch (e) {}
+    try { writeFileSync(optIn, '1'); } catch (e) {}
   } else {
     try { writeFileSync(off, '1'); } catch (e) {}
+    try { unlinkSync(optIn); } catch (e) {}
     try { unlinkSync(legacy); } catch (e) {}
   }
 }
@@ -117,7 +124,8 @@ export function startUpdateSession({ tmux, tmuxPrivate = null, session, cwd, com
 export const UPDATE_ENV_PINNED = ['RELAY_BASE_DOMAIN', 'TT_CONFIG_DIR', 'TT_RELAY_ENV', 'TT_INSTALL_ROOT'];
 export const UPDATE_ENV_UNSET = ['TT_HANDLE', 'TT_CHANNEL', 'TT_TMUX_SOCKET', 'TT_BROKER_HOST', 'TERMTETHER_YES',
   'TT_ALLOW_UNSIGNED', 'TT_ALLOW_DOWNGRADE', 'TERMTETHER_SRC', 'TERMTETHER_REPO', 'TT_INSTALL_LOG', 'TT_RELEASE_MANIFEST',
-  'TT_ALLOWED', 'TT_PIN_KEYS', 'TT_PIN_FROM_AUTHZ'];
+  'TT_ALLOWED', 'TT_PIN_KEYS', 'TT_PIN_FROM_AUTHZ',
+  'TT_ENROLL', 'TT_ENROLL_MODE', 'TT_OWNER_HINT'];
 export function shellQuote(v) {
   return `'${String(v ?? '').replace(/'/g, `'\\''`)}'`;
 }
@@ -170,16 +178,10 @@ export function readAttempt(configDir, read = readFileSync) {
   } catch (e) { return null; }
 }
 
-export function writeAttempt(configDir, { version, from = '', at = Date.now() },
-  fsx = { writeFileSync, renameSync, unlinkSync }) {
-  const dest = attemptPath(configDir);
-  const tmp = `${dest}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+export function writeAttempt(configDir, { version, from = '', at = Date.now() }, fsx = nodeFs) {
   try {
-    fsx.writeFileSync(tmp, JSON.stringify({ version, from, at }), { mode: 0o600, flag: 'wx' });
-    fsx.renameSync(tmp, dest);
-    return true;
+    return writeFileAtomicWith(fsx, attemptPath(configDir), JSON.stringify({ version, from, at }), { mode: 0o600 });
   } catch (e) {
-    try { fsx.unlinkSync(tmp); } catch (e2) {}
     return false;
   }
 }
@@ -207,7 +209,7 @@ export function startLine(d) {
     case 'apply': return `${p} ${d.installed} → ${d.version} applying (signed manifest verified for ${d.tier})`;
     case 'current': return `${p} up to date (${d.installed})`;
     case 'held': return `${p} skipping: last attempt at ${d.version} failed ${fmtAgo(d.failedAgoMs)} ago, retrying after ${new Date(d.retryAtMs).toISOString()}`;
-    case 'off': return `${p} skipping: auto-update is off (${AUTOUPDATE_OFF} present)`;
+    case 'off': return `${p} skipping: auto-update is off (${AUTOUPDATE_OFF} present, or not signed in and not turned on)`;
     case 'manual-channel': return `${p} skipping: TT_CHANNEL is a local: checkout (manual-only channel)`;
     case 'no-relay': return `${p} skipping: no RELAY_BASE_DOMAIN`;
     case 'relman-off': return `${p} skipping: TT_RELEASE_MANIFEST=0 holds this box still`;

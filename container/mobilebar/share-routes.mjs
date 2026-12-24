@@ -1,18 +1,27 @@
 import { addShare, removeShare, setShareCap, setShareRole, parseShareRole, readShares, SHARE_ROLES, parseShareTarget, MAX_SHARES, SHARE_EMAIL_NOTE, SHARE_ACCESS_NOTE, SHARE_LOGIN_NOTE, SHARE_KICK_NOTE, SHARE_CAP_NOTIFICATIONS } from './share-store.mjs';
 import { JSON_HEADERS } from './http-util.mjs';
 import { isMcpRequest, MCP_SHARE_UI_ONLY_MSG } from './mcp-token.mjs';
-import { CO_OWNER_GRANTS_CO_OWNER, ROLE_CO_OWNER } from './share-role-gate.mjs';
+import { CO_OWNER_GRANTS_CO_OWNER, ROLE_CO_OWNER, ROLE_READ_ONLY } from './share-role-gate.mjs';
 
 const kindOf = (sub) => (String(sub).startsWith('email:') ? 'email' : 'github');
 const capsOf = (e) => (e.caps && e.caps[SHARE_CAP_NOTIFICATIONS] ? { notifications: true } : {});
 const view = (shares) => shares.map((e) => ({ sub: e.sub, kind: kindOf(e.sub), added: e.added || '', role: e.role, caps: capsOf(e) }));
 
-export function createShareRoutes({ file, sync, owners = () => new Set(), allowedNow = () => new Set(), readJsonBody, log = console, now, callerRole = null, coOwnerGrantsCoOwner = CO_OWNER_GRANTS_CO_OWNER }) {
+export function createShareRoutes({ file, sync, owners = () => new Set(), allowedNow = () => new Set(), readJsonBody, log = console, now, callerRole = null, linksBy = null, coOwnerGrantsCoOwner = CO_OWNER_GRANTS_CO_OWNER }) {
   const reply = (res, status, body) => { res.writeHead(status, { ...JSON_HEADERS }); res.end(JSON.stringify(body)); };
   const state = () => {
     const cur = readShares(file);
+    const rows = view(cur.shares);
+    let unknown = 0;
+    for (const row of rows) {
+      if (row.role !== ROLE_READ_ONLY || typeof linksBy !== 'function') continue;
+      let by = null;
+      try { by = linksBy(row.sub); } catch { by = null; }
+      if (by && by.links.length) row.links = by.links;
+      if (by) unknown = by.unknown;
+    }
     return {
-      ok: true, shares: view(cur.shares), max: MAX_SHARES, roles: SHARE_ROLES,
+      ok: true, shares: rows, ...(unknown ? { linksUnknown: unknown } : {}), max: MAX_SHARES, roles: SHARE_ROLES,
       ...(cur.refused ? { refused: `shares.json ${cur.refused}` } : {}),
       notes: { access: SHARE_ACCESS_NOTE, email: SHARE_EMAIL_NOTE, login: SHARE_LOGIN_NOTE, kick: SHARE_KICK_NOTE },
     };
@@ -20,7 +29,7 @@ export function createShareRoutes({ file, sync, owners = () => new Set(), allowe
   return function serveShare(req, res) {
     if (req.method === 'GET') return reply(res, 200, state());
     if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS, allow: 'GET, POST' }); return res.end('{"ok":false,"error":"method"}'); }
-    return readJsonBody(req, (m) => {
+    return readJsonBody(req, res, (m) => {
       const op = m && m.op;
       if (op !== 'add' && op !== 'rm' && op !== 'cap' && op !== 'role') return reply(res, 400, { ok: false, error: 'op must be add, rm, cap or role' });
       if (isMcpRequest(req) && op !== 'rm') return reply(res, 403, { ok: false, code: 'ui-only', error: MCP_SHARE_UI_ONLY_MSG });

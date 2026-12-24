@@ -5,11 +5,11 @@ import { createHash } from 'node:crypto';
 export const EVENTS_DIR_REL = join('.local', 'state', 'termtether-agent-hooks');
 export const EVENTS_FILE = 'events.jsonl';
 export const LAST_MAX = 64 * 1024;
-export const STATES = Object.freeze(['idle', 'working', 'needs-approval', 'waiting-input', 'ended']);
+export const STATES = Object.freeze(['idle', 'working', 'needs-approval', 'waiting-input', 'limited', 'ended']);
 export const KINDS = Object.freeze([
   'session-start', 'prompt-submitted', 'working', 'needs-approval', 'waiting-input', 'finished', 'failed', 'session-end',
 ]);
-export const SETTLED = Object.freeze(['idle', 'needs-approval', 'waiting-input', 'ended']);
+export const SETTLED = Object.freeze(['idle', 'needs-approval', 'waiting-input', 'limited', 'ended']);
 
 const STATE_SET = new Set(STATES);
 const KIND_SET = new Set(KINDS);
@@ -28,6 +28,13 @@ export function ageOf(ev, now, staleMs = STALE_MS) {
   return { age_s: Math.floor(age / 1000), stale: !!ev && LIVE.has(ev.state) && age >= staleMs };
 }
 
+export function limitOver(s, now) { return !!s && s.state === 'limited' && now >= s.resets_at * 1000; }
+export function limitNote(s, now) {
+  if (!s || s.state !== 'limited') return '';
+  const at = new Date(s.resets_at * 1000).toISOString().replace('.000Z', 'Z');
+  return limitOver(s, now) ? ` (reset ${at})` : ` until ${at}`;
+}
+
 export function eventsDir(home) { return join(String(home || ''), EVENTS_DIR_REL); }
 
 export function parseEvent(line) {
@@ -38,6 +45,10 @@ export function parseEvent(line) {
   if (!PANE_RE.test(String(o.pane || ''))) return null;
   if (!HARNESS_SET.has(o.harness) || !KIND_SET.has(o.kind) || !STATE_SET.has(o.state)) return null;
   const ev = { ts: o.ts, pane: o.pane, harness: o.harness, kind: o.kind, state: o.state };
+  if (o.state === 'limited') {
+    if (!Number.isSafeInteger(o.resets_at) || o.resets_at <= 0) return null;
+    ev.resets_at = o.resets_at;
+  }
   if (/^\$\d{1,6}$/.test(String(o.tmux_session || ''))) ev.tmux_session = o.tmux_session;
   if (/^@\d{1,6}$/.test(String(o.window_id || ''))) ev.window_id = o.window_id;
   if (WS_RE.test(String(o.workspace || ''))) {
@@ -143,22 +154,36 @@ export function readFrom({ dir, cursor = '', limit = 100, keep = () => true, fs 
       if (cur) plan.push([cur, 0]);
     }
     const events = [];
+    const ends = [];
+    const gens = [old, cur].filter(Boolean).map((g) => g.id);
     let next = cur ? `${cur.id}:0` : '';
     for (const [gen, start] of plan) {
       next = `${gen.id}:${start}`;
       for (const { line, end } of linesFrom(gen, start, fs)) {
         const ev = parseEvent(line);
         if (ev && keep(ev)) {
-          if (events.length >= limit) return { events, cursor: next, more: true, gap };
+          if (events.length >= limit) return { events, ends, gens, cursor: next, more: true, gap };
           events.push(ev);
+          ends.push(`${gen.id}:${end}`);
         }
         next = `${gen.id}:${end}`;
       }
     }
-    return { events, cursor: next, more: false, gap };
+    return { events, ends, gens, cursor: next, more: false, gap };
   } finally {
     for (const g of [cur, old]) if (g) try { fs.closeSync(g.fd); } catch { /* empty */ }
   }
+}
+
+export function cursorAfter(pos, mark, gens) {
+  const split = (c) => { const i = String(c).lastIndexOf(':'); return [String(c).slice(0, i), Number(String(c).slice(i + 1))]; };
+  const at = (id) => (gens || []).findIndex((g) => g === id || id === `${g.slice(0, g.indexOf('.'))}.e`);
+  const [mid, moff] = split(mark);
+  const [pid, poff] = split(pos);
+  const i = at(mid);
+  if (i < 0) return true;
+  const j = at(pid);
+  return j === i ? poff > moff : j > i;
 }
 
 export function readLastMessage({ dir, pane, fs = nodeFs } = {}) {
@@ -211,4 +236,65 @@ export async function waitForPane({
     if (left <= 0) return { reached: false, event: latest };
     await sleep(Math.min(pollMs, left), signal);
   }
+}
+
+export const MCP_MARK_DIR = 'mcp';
+export const SEEN_EVERY_MS = 30 * 1000;
+const MARKS = new Set(['seen', 'notified']);
+const MARKED_MAX = 512;
+
+export function attestedPaneNumber(caller) {
+  if (!caller || caller.verification !== 'attested' || !caller.pane || caller.pane.claim === true) return '';
+  const m = /^%(\d{1,6})$/.exec(typeof caller.pane.id === 'string' ? caller.pane.id : '');
+  return m ? m[1] : '';
+}
+
+export function createMarkMemory(product = '') {
+  return { at: new Map(), open: new Map(), product: /^[a-z][a-z0-9-]{0,40}$/.test(product || '') ? product : 'termtether' };
+}
+
+export function clearSeen(dir, memory, n = '', fs = nodeFs) {
+  if (!dir || !memory) return;
+  if (n) memory.at.delete(n); else memory.at.clear();
+  const sub = join(dir, MCP_MARK_DIR);
+  let names = [`${n}.${memory.product}.seen`];
+  if (!n) { try { names = fs.readdirSync(sub).filter((f) => /^\d+$/.test(f.split('.')[0]) && f.slice(f.indexOf('.')) === `.${memory.product}.seen`); } catch { return; } }
+  for (const f of names) { try { fs.unlinkSync(join(sub, f)); } catch { /* empty */ } }
+}
+
+export function trackConnection(dir, caller, memory) {
+  const n = attestedPaneNumber(caller);
+  if (!n || !memory || caller.viaDaemon) return () => {};
+  memory.open.set(n, (memory.open.get(n) || 0) + 1);
+  return () => {
+    const left = memory.open.get(n) - 1;
+    if (left > 0) { memory.open.set(n, left); return; }
+    memory.open.delete(n);
+    clearSeen(dir, memory, n);
+  };
+}
+
+export function markMcp(dir, caller, what, now, memory = null, fs = nodeFs) {
+  const n = attestedPaneNumber(caller);
+  if (!dir || !n || !MARKS.has(what) || !Number.isSafeInteger(now) || now <= 0) return false;
+  if (what === 'seen' && caller.viaDaemon) return false;
+  if (what === 'seen' && memory) {
+    const last = memory.at.get(n);
+    if (Number.isSafeInteger(last) && now - last >= 0 && now - last < SEEN_EVERY_MS) return false;
+  }
+  try {
+    if (!fs.statSync(dir).isDirectory()) return false;
+    const sub = join(dir, MCP_MARK_DIR);
+    fs.mkdirSync(sub, { recursive: true, mode: 0o700 });
+    const file = join(sub, what === 'seen' ? `${n}.${memory ? memory.product : 'termtether'}.seen` : `${n}.${what}`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${now}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch { return false; }
+  if (what === 'seen' && memory) {
+    memory.at.delete(n);
+    memory.at.set(n, now);
+    while (memory.at.size > MARKED_MAX) memory.at.delete(memory.at.keys().next().value);
+  }
+  return true;
 }

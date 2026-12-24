@@ -8,6 +8,7 @@
   const DICT_LINE = '● Dictating into your draft · tap ■ to stop';
   const COMPOSER_LINES = 4;
   const UNDO_MS = 5000;
+  let trays = 0;
   function composerBox(scrollH, linePx, lines) {
     const line = linePx > 0 ? linePx : 22;
     const n = lines > 0 ? lines : COMPOSER_LINES;
@@ -22,6 +23,7 @@
     if (!Number.isFinite(n)) return PAUSE.def;
     return Math.min(PAUSE.max, Math.max(PAUSE.min, Math.round(n / PAUSE.step) * PAUSE.step));
   }
+  function capsFor(kind) { return kind && kind !== 'none' ? 'sentences' : 'off'; }
   function parseSettings(text) {
     let j = null;
     try { j = JSON.parse(String(text || '')); } catch (e) { j = null; }
@@ -45,6 +47,7 @@
       const ending = v.st === 'stopping';
       return { word: ending ? 'Ending…' : 'Connecting…', sub: ending ? 'Wait — the call is ending' : 'Wait — the call is connecting', tone: 'wait', agentLine: '' };
     }
+    if (v.agent === 'chat') return { word: v.heard ? 'Hearing you' : 'Listening', sub: auto ? 'Sends when you pause · tap to stop' : 'tap to stop', tone: 'rec', agentLine: '' };
     if (v.agent === 'codex') {
       if (hold) {
         if (v.pressed) return { word: 'Talking', sub: 'Release to mute', tone: 'rec', agentLine: agentLine };
@@ -82,8 +85,10 @@
     if (v.agent === 'codex') {
       return { agent: 'codex', note: CODEX_NOTE, noAgent: false, rows: [{ id: 'hold', label: 'Hold to talk', sub: 'Off: open mic', on: hold }] };
     }
+    const pause = { id: 'auto', label: 'Send when I pause', on: opts.auto === true, pauseMs: clampPause(opts.pauseMs == null ? PAUSE.def : opts.pauseMs) };
+    if (v.agent === 'chat') return { agent: 'chat', note: '', noAgent: false, rows: [pause] };
     const rows = [{ id: 'say', label: 'Read replies aloud', sub: 'Uses your voice from Settings', on: opts.say === true }];
-    if (!hold) rows.push({ id: 'auto', label: 'Send when I pause', on: opts.auto === true, pauseMs: clampPause(opts.pauseMs == null ? PAUSE.def : opts.pauseMs) });
+    if (!hold) rows.push(pause);
     rows.push({ id: 'hold', label: 'Hold to talk', sub: 'Off: tap to start and stop', on: hold });
     return { agent: 'claude', note: '', noAgent: false, rows: rows };
   }
@@ -97,19 +102,50 @@
     return { kind: 'status', line: t.replace(/^Voice:\s*/, ''), noAgent: false };
   }
 
+  function createDictation(hostOf, env) {
+    let o = null, on = false, heard = false, interim = '', t = 0, opts = {};
+    const tell = () => { if (o) o.onChange({ st: on ? 'live' : 'idle', menu: true, agent: 'chat', turn: on ? 'on' : 'off', heard: heard, listening: on, interim: interim }); };
+    const rest = () => { on = false; interim = ''; env.clearTimeout(t); tell(); };
+    function start() {
+      const h = hostOf();
+      if (!h.canDictate()) { o.toast('This app can\'t turn speech into text. Use the mic on your keyboard'); return; }
+      if (h.isRec()) return;
+      const put = h.voice(), same = h.same();
+      on = true; heard = false; tell();
+      h.dictate((full, m) => {
+        interim = on && m && m.interim || '';
+        if (full) heard = true;
+        put((m && m.finalized) || '');
+        env.clearTimeout(t);
+        if (on && opts.auto && heard && !interim) t = env.setTimeout(() => { if (on && opts.auto && same()) h.send(); }, opts.pauseMs);
+        tell();
+      }, (text) => { put(text); rest(); }, null, (m) => { rest(); o.toast(m); });
+    }
+    return {
+      open(x) { o = x; opts = x.opts || {}; if (x.quiet) tell(); else start(); },
+      tap() { if (on) hostOf().stopRec(); else start(); },
+      setOpts(x) { opts = x; },
+      exit() { if (!on) return; rest(); hostOf().stopRec(); },
+    };
+  }
+
   function createInputSheet(env) {
     let settings = parseSettings(env.load());
     let host = null, mode = 'type', wrap = null, ta = null, view = null;
-    let lastNotice = '', noAgent = false, dictating = false, dictSeed = '';
+    let lastNotice = '', noAgent = false, dictating = false, dictSeed = '', dictTo = null, opening = false;
     let typeBox = null, talkBox = null, barE = null, wordEl = null, subEl = null, agentEl = null;
     let talkBtn = null, optsEl = null, noteEl = null, statusType = null, statusTalk = null;
     let interimEl = null, micBtn = null, clearBtn = null, segType = null, segTalk = null, wired = null, hintEl = null;
+    let moreBtn = null, trayOpen = false;
     let undoText = null, undoUntil = 0, undoSel = [0, 0];
+    let target = '', composing = false, refocusing = false;
+    const dock = env.dock === true;
+    const own = dock ? createDictation(() => host, env) : null;
     const now = () => { try { return env.now ? env.now() : Date.now(); } catch (e) { return Date.now(); } };
 
     const doc = () => env.doc || g.document;
     function saveSettings() { try { env.save(JSON.stringify(settings)); } catch (e) {} }
-    function call() { try { return env.call(); } catch (e) { return null; } }
+    function call() { try { return own || env.call(); } catch (e) { return null; } }
     function iconEl(name) {
       try {
         const I = (env.icons && env.icons()) || g.__ttShellIcons;
@@ -131,6 +167,42 @@
         later(() => { done = false; });
       });
       b.addEventListener('click', (e) => { if (e && e.preventDefault) e.preventDefault(); if (done) return; fn(); });
+    }
+    function keep(el) {
+      const no = (e) => { if (e && e.preventDefault) e.preventDefault(); };
+      el.addEventListener('pointerdown', no);
+      el.addEventListener('mousedown', no);
+    }
+    function tileEl(label, cls, icon, fn) {
+      const b = doc().createElement('button');
+      b.type = 'button';
+      b.className = 'c7cbtn c7ctile' + (cls ? ' ' + cls : '');
+      if (icon) b.appendChild(typeof icon === 'string' ? iconEl(icon) : icon);
+      const l = doc().createElement('span');
+      l.className = 'c7clab';
+      l.textContent = label;
+      b.appendChild(l);
+      press(b, fn);
+      return b;
+    }
+    function labelOf(b, t) {
+      const l = b.children && [].slice.call(b.children).filter((c) => c.className === 'c7clab')[0];
+      (l || b).textContent = t;
+    }
+    function outside(e) {
+      const t = e && e.target;
+      if (t && ((barE && barE.contains && barE.contains(t)) || (moreBtn && moreBtn.contains && moreBtn.contains(t)))) return;
+      fold(false);
+    }
+    function fold(open) {
+      open = !!open && dock && mode === 'type' && !!barE && !!moreBtn;
+      if (!barE || !moreBtn || open === trayOpen) return;
+      trayOpen = open;
+      barE.hidden = !open;
+      moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (wrap) wrap.classList.toggle('c7tray', open);
+      const d = doc();
+      try { d[open ? 'addEventListener' : 'removeEventListener']('pointerdown', outside, true); } catch (e) {}
     }
     function icoBtn(label, cls) {
       const b = doc().createElement('button');
@@ -217,14 +289,23 @@
       if (undoText !== null && (now() >= undoUntil || (ta && String(ta.value || '').length))) undoText = null;
       return undoText !== null;
     }
+    function paintIdle() {
+      if (!dock || !wrap) return;
+      const a = doc().activeElement, idle = !ta.value && !dictating && !opening && !(view && view.listening) && !undoPending() && !(a && wrap.contains(a));
+      if (idle && mode === 'talk') { mode = 'type'; paint(); return; }
+      if (idle) fold(false);
+      wrap.classList.toggle('c7idle', idle);
+    }
     function paintField() {
       if (!clearBtn || !ta) return;
+      paintIdle();
       const undo = undoPending();
-      clearBtn.textContent = undo ? 'Undo' : 'Clear';
+      labelOf(clearBtn, undo ? 'Undo' : 'Clear');
       clearBtn.setAttribute('aria-label', undo ? 'Undo clear' : 'Clear the draft');
       clearBtn.classList.toggle('c7cundo', undo);
       const has = !!(ta.value && String(ta.value).length);
-      clearBtn.style.display = (undo || has) ? '' : 'none';
+      if (dock) clearBtn.disabled = !(undo || has);
+      else clearBtn.style.display = (undo || has) ? '' : 'none';
       if (wrap) wrap.classList.toggle('c7chas', undo || has);
       fitComposer(ta);
     }
@@ -236,8 +317,9 @@
         if (nav && nav.clipboard && nav.clipboard.readText) p = nav.clipboard.readText();
       } catch (e) { p = null; }
       if (!p || typeof p.then !== 'function') { say(); return; }
+      const same = host && host.same ? host.same() : null;
       p.then((t) => {
-        if (!ta) return;
+        if (!ta || (same && !same())) return;
         t = String(t == null ? '' : t);
         if (!t) { say('The clipboard is empty'); return; }
         const v = String(ta.value || '');
@@ -285,28 +367,29 @@
       }
     }
     function endDict(text) {
-      if (ta) ta.value = (dictSeed + (text || '')).trim();
-      try { if (host && host.saveDraft && ta) host.saveDraft(ta.value); } catch (e) {}
-      dictating = false;
+      if (ta && !dictTo) ta.value = (dictSeed + (text || '')).trim();
+      try { if (dictTo) dictTo(text); else if (host && host.saveDraft && ta) host.saveDraft(ta.value); } catch (e) {}
+      dictating = false; dictTo = null;
       if (interimEl) interimEl.textContent = '';
       if (statusType && statusType.textContent.indexOf('Dictating into your draft') >= 0) statusType.textContent = '';
       paintDict();
       paintField();
-      try { if (ta) ta.focus(); } catch (e) {}
+      try { if (ta && !dock) ta.focus(); } catch (e) {}
     }
     function toggleDict() {
       if (!host || !host.dictate) return;
       if ((host.isRec && host.isRec()) || dictating) { try { host.stopRec(); } catch (e) {} return; }
       dictSeed = ta && ta.value ? String(ta.value).replace(/\s*$/, '') + ' ' : '';
+      dictTo = host.voice ? host.voice() : null;
       dictating = true;
       paintDict();
       host.dictate(
         (full, meta) => {
           const fin = (meta && meta.finalized) || '';
           const interim = (meta && meta.interim) || '';
-          if (ta) ta.value = (dictSeed + fin).replace(/\s+$/, '');
-          try { if (host.saveDraft && ta) host.saveDraft(ta.value); } catch (e) {}
-          if (interimEl) interimEl.textContent = interim;
+          if (ta && !dictTo) ta.value = (dictSeed + fin).replace(/\s+$/, '');
+          try { if (dictTo) dictTo(fin); else if (host.saveDraft && ta) host.saveDraft(ta.value); } catch (e) {}
+          if (interimEl) interimEl.textContent = dictating ? interim : '';
           paintField();
         },
         (text) => endDict(text),
@@ -324,6 +407,7 @@
     }
     function onView(v) {
       view = v || view;
+      if (dock && interimEl) interimEl.textContent = v.interim || '';
       if (v && v.st === 'idle' && !v.menu) {
         if (!lastNotice) lastNotice = 'Voice session ended';
       }
@@ -354,7 +438,7 @@
 
     function faceNow() {
       const base = view || { st: 'idle', turn: 'off', agent: '' };
-      return talkFace(Object.assign({}, base, { opts: settings, noAgent: noAgent }));
+      return talkFace(Object.assign({}, base, dock ? { agent: 'chat' } : {}, { opts: settings, noAgent: noAgent }));
     }
     function paint() {
       if (!wrap) return;
@@ -362,13 +446,13 @@
       if (segType) segType.setAttribute('aria-pressed', mode === 'type' ? 'true' : 'false');
       if (segTalk) segTalk.setAttribute('aria-pressed', mode === 'talk' ? 'true' : 'false');
       if (segTalk) { const on = !!(view && view.listening); segTalk.setAttribute('data-voice', on ? 'listening' : ''); segTalk.setAttribute('aria-label', on ? 'Talk, listening' : 'Talk'); }
-      if (typeBox) typeBox.style.display = mode === 'type' ? '' : 'none';
+      if (typeBox) typeBox.style.display = mode === 'type' || dock ? '' : 'none';
       if (hintEl) hintEl.textContent = mode === 'talk' && host && host.keep ? '▾ minimize, Talk stays on' : '▾ type in terminal';
       if (talkBox) talkBox.style.display = mode === 'talk' ? '' : 'none';
       paintField();
       if (mode !== 'talk') return;
       const face = faceNow();
-      const opt = optionsFor(Object.assign({}, view || {}, { opts: settings, noAgent: noAgent }));
+      const opt = optionsFor(Object.assign({}, view || {}, dock ? { agent: 'chat' } : {}, { opts: settings, noAgent: noAgent }));
       if (agentEl) agentEl.textContent = face.agentLine || '';
       if (talkBtn) {
         talkBtn.setAttribute('data-tone', face.tone || '');
@@ -418,6 +502,23 @@
       });
     }
 
+    function applyTarget(kind) {
+      if (dock || !kind) return;
+      target = String(kind);
+      if (!ta) return;
+      const want = capsFor(target);
+      if (ta.getAttribute('autocapitalize') === want) return;
+      ta.setAttribute('autocapitalize', want);
+      const d = doc();
+      if (!d || d.activeElement !== ta || ta.value || composing) return;
+      refocusing = true;
+      try { ta.blur(); ta.focus(); } catch (e) {}
+      refocusing = false;
+    }
+    function askTarget() {
+      if (dock || refocusing || !host || typeof host.target !== 'function') return;
+      try { host.target(applyTarget); } catch (e) {}
+    }
     function focusType() {
       try { if (!ta) return; ta.focus(); const n = String(ta.value || '').length; if (ta.setSelectionRange) ta.setSelectionRange(n, n); } catch (e) {}
     }
@@ -430,15 +531,17 @@
         view = null;
         noAgent = false;
         lastNotice = '';
+        opening = true;
+        fold(false);
         paintDict();
       }
       paint();
-      if (mode === 'talk') beginTalk();
-      else focusType();
+      if (mode === 'talk') { beginTalk(); opening = false; paintField(); }
+      else { if (own) own.exit(); focusType(); }
     }
     function setMode(next) {
       if (!wrap) return;
-      if (mode === 'talk' && next === 'talk') return;
+      if (mode === 'talk' && next === 'talk') { if (own && !(view && view.listening)) own.tap(); return; }
       if (mode === 'type' && next !== 'talk') { focusType(); return; }
       applyMode(next);
     }
@@ -472,8 +575,8 @@
       if (host.onMode) host.onMode(mode);
       const d = doc();
       wrap = d.createElement('div');
-      wrap.id = 'termtethercompose';
-      wrap.setAttribute('id', 'termtethercompose');
+      if (dock) wrap.className = 'ttcompose';
+      else { wrap.id = 'termtethercompose'; wrap.setAttribute('id', 'termtethercompose'); }
       wrap.setAttribute('data-mode', mode);
 
       const top = d.createElement('div');
@@ -494,23 +597,39 @@
       segTalk.style.minHeight = '44px'; segTalk.style.minWidth = '44px';
       press(segType, () => setMode('type'));
       press(segTalk, () => setMode('talk'));
-      seg.appendChild(segType); seg.appendChild(segTalk);
+      seg.appendChild(segType);
+      if (dock) {
+        moreBtn = icoBtn('More buttons', 'c7cmore');
+        moreBtn.appendChild(iconEl('down'));
+        moreBtn.setAttribute('aria-expanded', 'false');
+        moreBtn.setAttribute('aria-controls', 'c7ctray' + (++trays));
+        keep(moreBtn);
+        press(moreBtn, () => fold(!trayOpen));
+        seg.appendChild(moreBtn);
+      }
+      seg.appendChild(segTalk);
       const x = icoBtn('Close', '');
       x.appendChild(iconEl('x'));
       press(x, () => closeInput());
-      top.appendChild(seg); top.appendChild(x);
+      top.appendChild(seg); if (!dock) top.appendChild(x);
 
       typeBox = d.createElement('div');
       typeBox.className = 'c7ctype';
       const field = d.createElement('div');
       field.className = 'c7cfield';
       ta = d.createElement('textarea');
+      composing = false;
       ta.className = 'c7cta';
-      ta.setAttribute('autocapitalize', 'sentences');
+      ta.setAttribute('autocapitalize', dock ? 'sentences' : capsFor(target));
+      ta.addEventListener('focus', askTarget);
+      ta.addEventListener('compositionstart', () => { composing = true; });
+      ta.addEventListener('compositionend', () => { composing = false; });
       ta.setAttribute('autocorrect', 'on');
       ta.spellcheck = true;
       ta.setAttribute('placeholder', 'Type here, then Send');
+      ta.addEventListener('keydown', () => fold(false));
       ta.addEventListener('input', (e) => {
+        if (e && e.isTrusted) fold(false);
         if (e && e.isTrusted && ta.value) undoText = null;
         paintField();
       });
@@ -520,13 +639,30 @@
       micBtn = icoBtn('Dictate', 'c7cmic');
       if (!(host.canDictate && host.canDictate())) micBtn.style.display = 'none';
       press(micBtn, () => toggleDict());
-      field.appendChild(ta); field.appendChild(interimEl); field.appendChild(micBtn);
+      field.appendChild(ta); field.appendChild(interimEl);
       statusType = d.createElement('div');
       statusType.className = 'c7cstatus';
       statusType.setAttribute('role', 'status');
       barE = d.createElement('div');
       barE.className = 'c7cbar';
-      typeBox.appendChild(field); typeBox.appendChild(statusType); typeBox.appendChild(barE);
+      let sendRow = null;
+      field.appendChild(micBtn);
+      if (dock) {
+        const row = d.createElement('div');
+        row.className = 'c7crow';
+        sendRow = d.createElement('div');
+        sendRow.className = 'c7cbar c7csendrow';
+        barE.className = 'c7cbar c7ctray';
+        barE.setAttribute('id', moreBtn.getAttribute('aria-controls'));
+        barE.setAttribute('role', 'group');
+        barE.setAttribute('aria-label', 'More buttons');
+        barE.hidden = true;
+        keep(barE);
+        row.appendChild(field); row.appendChild(barE);
+        typeBox.appendChild(row); typeBox.appendChild(statusType); typeBox.appendChild(sendRow);
+      } else {
+        typeBox.appendChild(field); typeBox.appendChild(statusType); typeBox.appendChild(barE);
+      }
 
       talkBox = d.createElement('div');
       talkBox.className = 'c7ctalkbox';
@@ -553,8 +689,17 @@
       talkBox.appendChild(agentEl); talkBox.appendChild(talkBtn); talkBox.appendChild(wordEl); talkBox.appendChild(subEl);
       talkBox.appendChild(noteEl); talkBox.appendChild(optsEl); talkBox.appendChild(statusTalk);
 
-      wrap.appendChild(grabHandle(d)); wrap.appendChild(top); wrap.appendChild(typeBox); wrap.appendChild(talkBox);
-      if (d.body) d.body.appendChild(wrap);
+      if (!dock) wrap.appendChild(grabHandle(d));
+      else {
+        if (!(host.canDictate && host.canDictate())) segTalk.style.display = 'none';
+        ['focusin', 'focusout'].forEach((e) => wrap.addEventListener(e, () => later(paintField, 1)));
+      }
+      wrap.appendChild(top);
+      if (dock) wrap.appendChild(talkBox);
+      wrap.appendChild(typeBox);
+      if (!dock) wrap.appendChild(talkBox);
+      const into = dock ? host.into : d.body;
+      if (into) into.appendChild(wrap);
       function mk(label, cls, fn) {
         const b = d.createElement('button');
         b.type = 'button';
@@ -565,21 +710,40 @@
         return b;
       }
       try { if (host.wire) wired = host.wire(ta, { bar: barE, mk: mk }) || null; } catch (e) {}
-      clearBtn = mk('Clear', 'c7cclr', () => clearOrUndo());
+      clearBtn = dock ? tileEl('Clear', 'c7cclr', 'x', () => clearOrUndo()) : mk('Clear', 'c7cclr', () => clearOrUndo());
       barE.insertBefore(clearBtn, barE.firstChild);
-      const pasteBtn = mk('Paste', 'c7cpaste', () => pasteIn());
+      const pasteBtn = dock ? tileEl('Paste', 'c7cpaste', 'paste', () => pasteIn()) : mk('Paste', 'c7cpaste', () => pasteIn());
       barE.insertBefore(pasteBtn, barE.firstChild);
+      if (sendRow) [].slice.call(barE.children || []).filter((b) => b.classList && b.classList.contains('c7csend')).forEach((b) => sendRow.appendChild(b));
       paintDict();
       paint();
       if (mode === 'talk') beginTalk();
-      else focusType();
+      else if (!dock) focusType();
       return wrap;
     }
 
     return {
       mount: mount,
       setMode: setMode,
+      tile: (label, cls, icon, fn, first) => {
+        if (!dock || !barE) return null;
+        const b = tileEl(label, cls, icon, fn);
+        if (first) barE.insertBefore(b, barE.firstChild); else barE.appendChild(b);
+        return b;
+      },
+      tray: (open) => { if (open !== undefined) fold(open); return trayOpen; },
       refit: () => { if (wrap && wrap.parentNode && ta) fitComposer(ta); },
+      swap: () => { undoText = null; paintField(); },
+      stop: () => {
+        if (own) own.exit();
+        if (!dictating || !host) return;
+        dictating = false;
+        if (interimEl) interimEl.textContent = '';
+        if (statusType) statusType.textContent = '';
+        paintDict(); paintField();
+        host.stopRec();
+      },
+      target: (kind) => applyTarget(kind),
       isOpen: () => !!(wrap && wrap.parentNode),
       mode: () => mode,
       _view: () => faceNow(),
@@ -662,14 +826,21 @@
 
   const store = (() => { try { return g.localStorage; } catch (e) { return null; } })();
   g.__ttSpeak = { speak: speak, stop: stopSpeak, prime: primeSpeak, pickVoice: pickVoice, allVoices: allVoices, voiceScore: voiceScore };
-  g.__ttInputSheet = createInputSheet({
+  const sheetEnv = {
     call: () => g.__ttVoiceCall,
     load: () => { try { return store ? store.getItem(KEY) : null; } catch (e) { return null; } },
     save: (t) => { try { if (store) store.setItem(KEY, t); } catch (e) {} },
     doc: g.document,
     icons: () => g.__ttShellIcons,
     setTimeout: (f, ms) => g.setTimeout(f, ms),
-  });
+    clearTimeout: (t) => g.clearTimeout(t),
+  };
+  g.__ttInputSheet = createInputSheet(sheetEnv);
+  g.__ttInputSheet.docked = () => createInputSheet(Object.assign({}, sheetEnv, {
+    dock: true,
+    load: () => JSON.stringify(Object.assign(parseSettings(sheetEnv.load()), { hold: false })),
+    save: (t) => { const n = parseSettings(t); sheetEnv.save(JSON.stringify(Object.assign(parseSettings(sheetEnv.load()), { auto: n.auto, pauseMs: n.pauseMs }))); },
+  }));
   g.__ttInputSheet._create = createInputSheet;
-  g.__ttInputSheet._pure = { parseSettings: parseSettings, clampPause: clampPause, talkFace: talkFace, optionsFor: optionsFor, mapNotice: mapNotice, fmtPause: fmtPause, composerBox: composerBox, COMPOSER_LINES: COMPOSER_LINES, PAUSE: PAUSE, NO_AGENT: NO_AGENT, CODEX_NOTE: CODEX_NOTE };
+  g.__ttInputSheet._pure = { parseSettings: parseSettings, clampPause: clampPause, talkFace: talkFace, optionsFor: optionsFor, mapNotice: mapNotice, capsFor: capsFor, fmtPause: fmtPause, composerBox: composerBox, COMPOSER_LINES: COMPOSER_LINES, PAUSE: PAUSE, NO_AGENT: NO_AGENT, CODEX_NOTE: CODEX_NOTE };
 })();

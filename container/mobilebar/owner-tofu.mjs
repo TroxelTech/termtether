@@ -28,6 +28,25 @@ export function describePinned(p) {
   return p.linked ? `${head} (+${p.linked} GitHub identit${p.linked === 1 ? 'y' : 'ies'} of linked ${shown(p.login)})` : head;
 }
 
+export function ownerChangeWarning({ pinned, incoming, guests = null, cliName = 'termtether' }) {
+  const inc = norm(incoming), lines = [];
+  if (!pinned.linked && inc.startsWith('email:')) {
+    lines.push(`  Same person? If ${shown(inc)} is a verified email on the GitHub account of the pinned owner, run \`${cliName} owner link\``,
+      '  instead: the box then counts it as its owner too, nothing is replaced, and nobody loses access.');
+  }
+  if (guests === null) {
+    lines.push(`  ! A new owner starts with nobody else let in. Who has access now could not be read: ${cliName} share ls`);
+    return lines;
+  }
+  const losing = [...new Set(guests.map((s) => norm(s)).filter(Boolean))].filter((s) => s !== inc).length;
+  if (losing) {
+    lines.push(`  ! A new owner starts with nobody else let in: ${losing} ${losing === 1 ? 'person' : 'people'} this box is shared with would lose access.`,
+      `    The old list is kept beside shares.json, and the new owner can add each one back with \`${cliName} share add\``,
+      '    (the commands are printed after the change).');
+  }
+  return lines;
+}
+
 export function preflightNote(p, { enrolled = false } = {}) {
   if (!p.ids.size) {
     return enrolled ? '  ! this box is already enrolled but has NO pinned owner (TT_OWNER is missing).\n'
@@ -36,7 +55,7 @@ export function preflightNote(p, { enrolled = false } = {}) {
   return `  this box's owner is pinned to ${describePinned(p)};\n  a login that names a different owner will be refused unless you confirm it here.`;
 }
 
-export async function decide({ current, rec, incoming, enrolled = false, accept = false, ask = null }) {
+export async function decide({ current, rec, incoming, enrolled = false, accept = false, ask = null, guests = null, cliName = 'termtether' }) {
   const p = pinnedIdentity(current, rec);
   const inc = norm(incoming);
   const confirm = async (q) => {
@@ -58,7 +77,8 @@ export async function decide({ current, rec, incoming, enrolled = false, accept 
   const viaLogin = !!(rec && rec.login) && inc === `github:${norm(rec.login)}` && inc !== linkedPin;
   if (p.ids.has(inc)) return out('same', p.current ? '' : (viaLogin ? linkedPin : inc));
   // SAFETY: A different owner named by infra is refused unless confirmed on the box; infra must never re-choose who owns it.
-  if (!(await confirm(`  Replace the pinned owner ${describePinned(p)} with ${shown(inc)}? [y/N] `))) return out('refuse', '', { reason: 'different' });
+  const warn = ownerChangeWarning({ pinned: p, incoming: inc, guests, cliName });
+  if (!(await confirm([...warn, `  Replace the pinned owner ${describePinned(p)} with ${shown(inc)}? [y/N] `].join('\n')))) return out('refuse', '', { reason: 'different', warn });
   // SAFETY: A link that does not cover the new owner is dropped, so the previous owner's verified emails do not stay in the owner set.
   return out('change', inc, { dropLink: p.linked > 0 && !pinnedIdentity('', rec).ids.has(inc) });
 }
@@ -66,7 +86,7 @@ export async function decide({ current, rec, incoming, enrolled = false, accept 
 // SAFETY: Only an explicit y or yes confirms; EOF, empty or anything else is no.
 export const isYes = (answer) => /^(y|yes)$/i.test(String(answer == null ? '' : answer).trim());
 
-export function refusalLines({ pinned, incoming, handle, reason = 'different', cliName = 'termtether' }) {
+export function refusalLines({ pinned, incoming, handle, reason = 'different', cliName = 'termtether', warn = [] }) {
   const tail = [
     `  Note: approving the code made this a new enrolment for "${handle}", so this box's previous one is`,
     '  superseded (still credentialed, not serving). Make it live again from the dashboard, or re-run login.',
@@ -86,6 +106,7 @@ export function refusalLines({ pinned, incoming, handle, reason = 'different', c
     `    pinned owner:  ${describePinned(pinned)}`,
     `    new owner:     ${shown(norm(incoming))}`,
     '  Nothing on this box was changed: the credential, the owner pin and the running proxy are as they were.',
+    ...warn,
     `  If the owner really is changing, confirm it on this box:  ${cliName} login ${handle} --accept-new-owner`,
     '  If it is not, do not confirm: something answering for TermTether named an owner you did not approve.',
     ...tail,

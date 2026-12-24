@@ -1,6 +1,9 @@
 import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, isAbsolute } from 'node:path';
-import { ESBUILD_VERSION, MINIFY_OPTS as OPTS, joinToolbarParts, joinLazyAssets, minifyKey } from './toolbar-prebuilt.mjs';
+import {
+  ESBUILD_VERSION, MINIFY_OPTS as OPTS, BUNDLE_OPTS, joinToolbarParts, joinLazyAssets, minifyKey, lazyManifest,
+} from './toolbar-prebuilt.mjs';
+import { TOOLBAR_PARTS, LAZY_ASSETS } from './toolbar-parts.mjs';
 
 export { ESBUILD_VERSION };
 
@@ -66,25 +69,32 @@ async function ensure(esbuild) {
   await pending;
 }
 
-async function buildBundle(dir, min) {
+async function buildBundle(dir, build) {
   const sources = joinLazyAssets(dir);
   if (!sources) return null;
   const lazy = {};
-  for (const [name, source] of Object.entries(sources)) lazy[name] = { source, body: await min(source) };
-  const joined = joinToolbarParts(dir, Object.fromEntries(Object.entries(lazy).map(([n, l]) => [n, l.body])));
+  for (const [name, source] of Object.entries(sources)) {
+    lazy[name] = { source, body: await build(LAZY_ASSETS[name], '', source) };
+  }
+  const bodies = Object.fromEntries(Object.entries(lazy).map(([n, l]) => [n, l.body]));
+  const joined = joinToolbarParts(dir, bodies);
   if (!joined) return null;
-  return { joined, body: await min(joined), lazy };
+  const manifest = lazyManifest(dir, bodies).toString('utf8');
+  return { joined, body: await build(TOOLBAR_PARTS, manifest, joined), lazy };
 }
 
 export async function minifyToolbarBundle(dir) {
-  return buildBundle(dir, minifyToolbar);
+  const esbuild = await requireCompiler();
+  return buildBundle(dir, (files, tail, joined) => bundleWith(esbuild, dir, files, tail, joined));
 }
 
 export async function servedToolbarBundle(dir) {
   if (!joinLazyAssets(dir) || !joinToolbarParts(dir)) return null;
   const esbuild = await loadCompiler();
   if (!esbuild) warnMissing();
-  return buildBundle(dir, esbuild ? (src) => minifyWith(esbuild, src) : async (src) => src);
+  return buildBundle(dir, esbuild
+    ? (files, tail, joined) => bundleWith(esbuild, dir, files, tail, joined)
+    : async (files, tail, joined) => joined);
 }
 
 export async function servedToolbar(dir) {
@@ -92,20 +102,24 @@ export async function servedToolbar(dir) {
   return b ? b.body : null;
 }
 
-export async function minifyToolbar(source) {
+async function requireCompiler() {
   const esbuild = await loadCompiler();
   if (!esbuild) {
     const err = new Error('toolbar minify: esbuild-wasm missing');
     err.missing = true;
     throw err;
   }
-  return minifyWith(esbuild, source);
+  return esbuild;
 }
 
-function cachePath(text) {
+export async function minifyToolbar(source) {
+  return minifyWith(await requireCompiler(), source);
+}
+
+function cachePath(text, kind) {
   const dir = process.env.TT_TOOLBAR_MINIFY_CACHE;
   if (!dir || !isAbsolute(dir)) return null;
-  return join(dir, minifyKey(text) + '.js');
+  return join(dir, `${kind}-${minifyKey(text)}.js`);
 }
 
 function cacheRead(file) {
@@ -126,7 +140,7 @@ function cacheWrite(file, bytes) {
 
 async function minifyWith(esbuild, source) {
   const text = Buffer.isBuffer(source) ? source.toString('utf8') : String(source);
-  const file = cachePath(text);
+  const file = cachePath(text, 'min');
   const hit = cacheRead(file);
   if (hit && hit.length) return hit;
   const saved = nodeOnPath();
@@ -137,6 +151,40 @@ async function minifyWith(esbuild, source) {
       throw new Error('toolbar minify: ' + result.warnings.map((w) => w.text).join('; '));
     }
     const out = Buffer.from(result.code);
+    cacheWrite(file, out);
+    return out;
+  } finally {
+    restorePath(saved);
+  }
+}
+
+const ENTRY = '<entry>';
+
+async function bundleWith(esbuild, dir, files, tail, joined) {
+  const file = cachePath(joined, 'bundle');
+  const hit = cacheRead(file);
+  if (hit && hit.length) return hit;
+  const contents = files.map((f) => `import ${JSON.stringify('./' + f)};`).join('\n') + '\n' + (tail ? tail + '\n' : '');
+  const saved = nodeOnPath();
+  try {
+    await ensure(esbuild);
+    const result = await esbuild.build({
+      ...BUNDLE_OPTS,
+      stdin: { contents, resolveDir: dir, sourcefile: ENTRY, loader: 'js' },
+      absWorkingDir: dir,
+      write: false,
+      metafile: true,
+      logLevel: 'silent',
+    });
+    if (result.warnings.length) {
+      throw new Error('toolbar bundle: ' + result.warnings.map((w) => w.text).join('; '));
+    }
+    const inputs = Object.keys(result.metafile.inputs).filter((k) => k !== ENTRY).sort();
+    const want = [...files].sort();
+    if (JSON.stringify(inputs) !== JSON.stringify(want)) {
+      throw new Error(`toolbar bundle: read ${inputs.join(', ')}; want exactly ${want.join(', ')}`);
+    }
+    const out = Buffer.from(result.outputFiles[0].contents);
     cacheWrite(file, out);
     return out;
   } finally {

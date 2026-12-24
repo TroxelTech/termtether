@@ -14,7 +14,7 @@ tt_outside_block() {
 
 tt_outside_durable() {
   case "$1" in
-    installed|merged|wrote|upgraded|cloned|applied) return 0 ;;
+    installed|merged|wrote|upgraded|linked|cloned|applied) return 0 ;;
   esac
   return 1
 }
@@ -24,6 +24,16 @@ tt_outside_ephemeral() {
     skipped|already|kept|declined|failed|refused) return 0 ;;
   esac
   return 1
+}
+
+tt_outside_state() {
+  local line
+  [ -n "$1" ] && [ -f "$1" ] || return 0
+  line="$(grep "^${2}	" "$1" 2>/dev/null || true)"
+  line="${line%%$'\n'*}"
+  [ -n "$line" ] || return 0
+  line="${line#*	}"
+  printf '%s\n' "${line%%	*}"
 }
 
 tt_outside_record() {
@@ -58,8 +68,8 @@ tt_outside_preview() {
   local platform="$1"
   tt_step "Changes outside TermTether's own directories"
   tt_say "  Optional steps ask next. Enter leaves each one unchanged (the default is no)."
-  tt_hint "tmux config (~/.tmux.conf) — written when you have none, or when it is still TermTether's stock file. A file you edited is left alone."
-  tt_hint "    Undo: delete ~/.tmux.conf, or copy ~/.tmux.conf.pre-termtether back, only while its sha256 still matches."
+  tt_hint "tmux config — TermTether's own ~/.tmux/termtether.conf, loaded by one source-file line in ~/.tmux.conf. A ~/.tmux.conf you edited gets just that line, at its bottom; any option your file sets is left out of termtether's, so yours still win."
+  tt_hint "    Undo: delete that line, or ~/.tmux.conf / copy ~/.tmux.conf.pre-termtether back while its sha256 still matches."
   tt_hint "    tmux-resurrect and tmux-continuum are cloned under ~/.tmux/plugins when that directory is not already a checkout."
   tt_hint "    Undo: delete only a plugin whose origin and commit still match the clone that was recorded."
   if [ "$platform" != mac ]; then
@@ -265,6 +275,12 @@ tt_outside_tmux_note() {
       tt_outside_record "$ledger" tmux-conf upgraded "$undo"
       tt_notice note "Replaced TermTether's stock ~/.tmux.conf. The previous file is ~/.tmux.conf.pre-termtether." \
         "Undo: copy ~/.tmux.conf.pre-termtether back only while the sha256 is still ${hash:-unknown}" ;;
+    linked)
+      tt_outside_record "$ledger" tmux-conf linked "remove termtether's source-file line from ~/.tmux.conf"
+      tt_notice note "Added one line to the bottom of your ~/.tmux.conf: it loads ~/.tmux/termtether.conf (termtether's settings and session persistence), leaving out every option your file sets. The previous file is ~/.tmux.conf.pre-termtether." \
+        "Undo: delete the line (termtether uninstall does)" ;;
+    kept-linked)
+      tt_outside_record "$ledger" tmux-conf linked "remove termtether's source-file line from ~/.tmux.conf" ;;
     kept-custom)
       tt_outside_record "$ledger" tmux-conf kept "left your edited ~/.tmux.conf alone"
       tt_notice info "Left your edited ~/.tmux.conf alone." "" ;;

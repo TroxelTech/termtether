@@ -19,22 +19,26 @@
     }
     let p = null, gone = false, note = null;
     const draw = (F) => { p = F.panel(body, { onTap: api.onTap, toast: api.toast }); };
+    let retry = null;
+    const say = (text, wait) => { note.className = 'ttnote' + (wait ? ' ttreconn' : ''); note.textContent = text; };
+    const failed = (f) => say(f.wait ? f.text : 'Could not load HTTP forwarding. Check the connection, then tap ↻.', f.wait);
     const load = () => {
-      if (!note) { note = h('div', { class: 'ttnote', text: 'Loading HTTP forwarding…' }); body.appendChild(note); }
-      note.textContent = 'Loading HTTP forwarding…';
+      if (!note) { note = h('div', { attrs: { role: 'status' } }); body.appendChild(note); }
+      say('Loading HTTP forwarding…');
       api.loadFwd().then((F) => {
         if (gone || p) return;
         if (!ready(F)) throw new Error('no panel');
-        note.remove(); note = null; draw(F);
-      }).catch(() => { if (!gone && note) note.textContent = 'Could not load HTTP forwarding. Check the connection, then tap ↻.'; });
+        retry.stop(); note.remove(); note = null; draw(F);
+      }).catch((e) => { if (!gone && note) failed(retry.failed(e)); });
     };
-    if (ready(F0)) draw(F0); else load();
+    if (ready(F0)) draw(F0);
+    else { retry = window.__ttShellRetry.make({ attempt: load, onConn: api.onConn, onLink: failed }); load(); }
     host.acts.appendChild(iconBtn('plus', 'Add a forward', () => { if (p) p.add(); }));
     const info = iconBtn('info', 'About HTTP forwarding', () => { if (p) p.info(info); });
     host.acts.appendChild(info);
-    const reload = () => { if (p) p.reload(); else load(); };
+    const reload = () => { if (p) p.reload(); else retry.retryNow(); };
     host.acts.appendChild(iconBtn('refresh', 'Refresh', reload));
-    return { unmount() { gone = true; }, focus() { try { body.focus(); } catch (e) {} }, reload };
+    return { unmount() { gone = true; if (retry) retry.stop(); }, focus() { try { body.focus(); } catch (e) {} }, reload };
   }
 
   V.ports = { title: 'HTTP Forwarding', icon: 'ports', mount };

@@ -23,7 +23,10 @@ export const TOOLBAR_PARTS = Object.freeze([
   'shell-files.js',
   'shell-snippets.js',
   'shell-ports.js',
+  'shell-chat-thread.js',
+  'shell-chat.js',
   'shell-settings.js',
+  'shell-full.js',
   'shell-desktop.js',
   'shell-phone.js',
   'shell-restore.js',
@@ -33,6 +36,8 @@ export const TOOLBAR_PARTS = Object.freeze([
   'agent-kind.js',
   'info-tip.js',
   'fp-view.js',
+  'chat-presence.js',
+  'wheel-scroll.js',
   'tb-share-upload.js',
   'tb-window-picker.js',
   'tb-box-switcher.js',
@@ -43,6 +48,7 @@ export const TOOLBAR_PARTS = Object.freeze([
   'tb-compose.js',
   'tb-links.js',
   'tb-shortcuts.js',
+  'retry-offer.js',
   'link-quality.js',
   'quality-switch.js',
   'toolbar.js',
@@ -54,6 +60,7 @@ export const LAZY_ASSETS = Object.freeze({
   'toolbar-sheets.js': Object.freeze(['tb-settings-sheets.js', 'tb-telemetry-sheets.js', 'tb-backup-sheet.js', 'tb-tmux-sheet.js', 'tb-quickstart.js', 'fwd-sheet.js', 'files-tree.js', 'shell-helper.js', 'path-pane.js']),
   'agent-usage.js': Object.freeze(['agent-usage-view.js']),
   'link-mode.js': Object.freeze(['link-mode.js']),
+  'load-strip.js': Object.freeze(['load-strip-view.js']),
 });
 export const LAZY_PARTS = Object.freeze(Object.values(LAZY_ASSETS).flat());
 

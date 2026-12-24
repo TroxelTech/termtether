@@ -375,18 +375,23 @@
   const bootKey = (k) => location.origin + '/__tt_boot__/' + k;
   // Did the worker hand THIS document the cached entry page and its bootstrap.js? No answer reads as no,
   // and no only ever leads to the manual card.
+  // { soon, late }: the one answer, waited for 500 ms (a connect must not be held up) or BOOT_WAIT_MS (the offline
+  // open, where nothing else is coming: a slow phone's late yes must not hide the saved chat).
   function bootFromCache() {
-    return new Promise((res) => {
-      try {
-        const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
-        if (!sw || typeof MessageChannel !== 'function') return res(false);
+    let answer;
+    const said = new Promise((res) => { answer = res; });
+    // The worker just answered this navigation, so it is awake; an older worker never answers at all.
+    const within = (ms) => new Promise((res) => { const t = setTimeout(() => res(false), ms); said.then((v) => { clearTimeout(t); res(v); }); });
+    try {
+      const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+      if (!sw || typeof MessageChannel !== 'function') answer(false);
+      else {
         const ch = new MessageChannel();
-        // The worker just answered this navigation, so it is awake; an older worker never answers at all.
-        const t = setTimeout(() => res(false), 500);
-        ch.port1.onmessage = (e) => { clearTimeout(t); res(!!(e.data && e.data.type === 'tt-boot-a' && e.data.cached === true)); };
+        ch.port1.onmessage = (e) => answer(!!(e.data && e.data.type === 'tt-boot-a' && e.data.cached === true));
         sw.postMessage({ type: 'tt-boot-q' }, [ch.port2]);
-      } catch (e) { res(false); }
-    });
+      }
+    } catch (e) { answer(false); }
+    return { soon: within(500), late: within(BOOT_WAIT_MS) };
   }
   // What this origin serves right now, read as DATA and never executed: body, hash and headers of each
   // pinned path. null on any failure, and bounded.
@@ -679,6 +684,9 @@
   // ctrl is the only authority for running toolbar/ttyd. Keep this block small — it is pinned.
   const BUNDLE_CACHE = 'tt-bundle-v1';
   const bundlePointerKey = () => 'tt_bundle:' + (ttHandle() || '?');
+  // The bundle the box ATTESTED on this device's last load (the pointer above is also written for an older box that
+  // sends no attestation). Only this one may run with no link (openOffline).
+  const bundleOkKey = () => 'tt_bundle_ok:' + (ttHandle() || '?');
   const bundlePartUrl = (hash, part) => 'https://tt.bundle/v1/' + hash + '/' + part;
   async function bundleId(parts) {
     const th = await hexSha(parts.toolbar);
@@ -775,6 +783,253 @@
    } catch (e) { /* cosmetic only — a return visit must still connect */ }
   }
 
+  // ---- Whose chat this device keeps ---------------------------------------------------------------
+  // A copy of handle-keys.js's block (this file is pinned and cannot load a module); bootstrap.test.mjs asserts the two
+  // are identical. Here for a sign-in stored before, or without, any toolbar: another person's drops what the last
+  // owner kept.
+  const KEPT_OWNER = 'termtetherOwnerSeen', KEPT_PARTS = 'termtetherPartsSeen', KEPT_CACHE = 'tt-parts-v1', KEPT_PRE = 'tt-part-', KEPT_OK = 'tt_bundle_ok:', KEPT_OWED = 'termtetherDropOwed';
+  // 's:<the token's sub>', or '' for a token that names nobody.
+  function ttWhoOf(token) {
+    try {
+      const p = String(token).split('.')[1];
+      const sub = JSON.parse(atob(p.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(p.length / 4) * 4, '='))).sub;
+      return typeof sub === 'string' && sub ? 's:' + encodeURIComponent(sub) : '';
+    } catch (e) { return ''; }
+  }
+  // Empties a part's database, its key too, in one transaction. It is never deleted: a delete waits for every tab that
+  // has the database open, and an open made meanwhile waits behind it, for good in some Chromium builds. Emptying waits
+  // for no tab. -> the name once it is empty, else ''.
+  function ttEmptyDb(idb, name) {
+    return new Promise((ok) => {
+      const r = idb.open(name);
+      r.onupgradeneeded = () => r.transaction.abort();   // gone since it was listed: make none
+      r.onerror = () => ok('');
+      r.onsuccess = () => {
+        const d = r.result, end = (n) => { d.close(); ok(n); };
+        try {
+          const all = Array.from(d.objectStoreNames);
+          if (!all.length) return end(name);
+          const t = d.transaction(all, 'readwrite');
+          t.oncomplete = () => end(name); t.onabort = () => end('');
+          all.forEach((n) => t.objectStore(n).clear());
+        } catch (e) { end(''); }
+      };
+    });
+  }
+  // Every part's database that goes(name). all: nothing stays, and KEPT_OWED says so until each one is empty.
+  async function ttEmptyDbs(goes, all) {
+    try { if (all) localStorage.setItem(KEPT_OWED, '1'); } catch (e) {}
+    const idb = window.indexedDB, list = idb && typeof idb.databases === 'function' ? await idb.databases() : [];
+    const done = await Promise.all((list || []).map((d) => String(d && d.name)).filter(goes).map((n) => ttEmptyDb(idb, n).catch(() => '')));
+    try { if (all && done.every(Boolean)) localStorage.removeItem(KEPT_OWED); } catch (e) {}
+    return done.filter(Boolean);
+  }
+  // Still owed from a page before this one (it closed, or the browser did not answer): done now.
+  try { if (localStorage.getItem(KEPT_OWED)) ttEmptyDbs((n) => n.indexOf(KEPT_PRE) === 0, true).catch(() => {}); } catch (e) {}
+  // Clears what the optional parts keep on this device: each one's database tt-part-<name> and its tt-part-<name>:…
+  // entries in this tab. `keep` names the parts that stay. With no list (a sign-out, another person) nothing stays,
+  // and the kept parts list, page files, owner mark and attested-bundle mark (bootstrap.js) go
+  // too. Without indexedDB.databases() no database is emptied (a part's own scope check still applies). -> a promise of the database names emptied; it never rejects.
+  function ttDropKept(keep) {
+    const all = !Array.isArray(keep), stays = (n) => !all && keep.indexOf(n.slice(KEPT_PRE.length).split(':')[0]) >= 0;
+    const goes = (n) => String(n).indexOf(KEPT_PRE) === 0 && !stays(String(n));
+    const jobs = [];
+    try { if (all) Object.keys(localStorage).filter((k) => k === KEPT_OWNER || k === KEPT_PARTS || k.indexOf(KEPT_OK) === 0).forEach((k) => localStorage.removeItem(k)); } catch (e) {}
+    try { Object.keys(sessionStorage).filter(goes).forEach((k) => sessionStorage.removeItem(k)); } catch (e) {}
+    try { if (all) jobs.push(caches.delete(KEPT_CACHE).catch(() => {})); } catch (e) {}
+    const dbs = ttEmptyDbs(goes, all).catch(() => []);
+    // A browser whose database call never answers holds up no sign-in.
+    let t = null;
+    return Promise.race([Promise.all([dbs].concat(jobs)).then((x) => x[0]), new Promise((ok) => { t = setTimeout(() => ok([]), 3000); })])
+      .then((ns) => { clearTimeout(t); return ns; });
+  }
+  // A new sign-in is stored: what is kept stays only when the box last called this same person the owner (null). Else
+  // it goes: the promise says when, for the page to wait on.
+  function ttKeptFor(token) {
+    let seen = null;
+    try { seen = localStorage.getItem(KEPT_OWNER); } catch (e) {}
+    const who = ttWhoOf(token);
+    return who && seen === who ? null : ttDropKept();
+  }
+
+  // ---- The offline cold open ------------------------------------------------------------------------
+  // With the device offline, or the connect itself failed on the network (main(): NET_FAIL and no-route only), a
+  // page whose last UI was a part's (shell-full.js keeps its name in `termtetherUi`) and that holds a sign-in may
+  // run the bundle this box attested on this device in the last BUNDLE_OK_MAX_MS: its bytes must still hash to that
+  // attestation, and this document must be the trusted boot copy. Device storage then decides what runs, as it does
+  // for the boot copy. It runs with window.__ttOffline = { hash }. The tunnel (ctrl-tunnel.js) adopts no peer and
+  // sends nothing on a link until the box attests that hash again, and reloads on any other answer. A page whose
+  // last UI was the terminal, or that has no attested bundle, gets the error card from main().
+  // Record the bundle that runs as the one the box attested, only when it is (got: its content id).
+  // The mark is "<hash> <ms> <who> <box> <label>": who is the signed-in person (ttWhoOf; 's:' on a box with no id
+  // host), box the key pinned for this handle (its x), label this origin's own. One older than BUNDLE_OK_MAX_MS, dated
+  // ahead of this clock, or naming any other person, box or origin opens nothing offline.
+  const BUNDLE_OK_MAX_MS = 10 * 864e5;
+  function bundleFor() {
+    try {
+      const who = idHost() ? ttWhoOf(accessToken()) : 's:', box = JSON.parse(localStorage.getItem(ttBoxKey()) || '{}').x;
+      return who && typeof box === 'string' && box ? who + ' ' + box + ' ' + ttOriginLabel() : '';
+    } catch (e) { return ''; }
+  }
+  function bundleOkNote(got, attested) {
+    const whose = bundleFor();
+    try { if (whose && /^[a-f0-9]{64}$/.test(got) && got === attested) localStorage.setItem(bundleOkKey(), got + ' ' + Date.now() + ' ' + whose); else localStorage.removeItem(bundleOkKey()); } catch (e) {}
+  }
+  function offlinePart() {
+    try { const v = localStorage.getItem('termtetherUi') || ''; return v !== 'terminal' && /^[a-z][a-z0-9-]{0,39}$/.test(v); } catch (e) { return false; }
+  }
+  // The hash openOffline may run here, or ''. Nothing is run or fetched to say so.
+  function offlineHash(trusted) {
+    try {
+      if (!trusted || !offlinePart()) return '';
+      // A held sign-in, as a connect would need (the same test as window.__ttHoldsSignIn).
+      const now = Date.now();
+      if (idHost() && (accountRefused(now) || !accessToken())) return '';
+      const [hash, at, ...whose] = String(localStorage.getItem(bundleOkKey()) || '').split(' ');
+      if (whose.length !== 3 || whose.join(' ') !== bundleFor()) return '';
+      if (!/^[a-f0-9]{64}$/.test(hash) || !(now - Number(at) <= BUNDLE_OK_MAX_MS) || Number(at) > now + 60000) return '';
+      return hash;
+    } catch (e) { return ''; }
+  }
+  async function openOffline(trusted) {
+    try {
+      const hash = offlineHash(trusted);
+      if (!hash) return false;
+      // Who the mark was just matched to. The toolbar runs before the page's own scripts (renderApp), handle-keys.js
+      // among them, so it is told here.
+      const who = bundleFor().split(' ')[0];
+      const parts = await bundleRead(hash);
+      if (!who || !parts || (await bundleId(parts)) !== hash) return false;
+      // No peer of this load's connect is adopted offline: the tunnel builds its own and has the box attest first.
+      try { const b = window.__ttBootRtc; window.__ttBootRtc = null; if (b && b.pc) b.pc.close(); } catch (e) {}
+      Object.defineProperty(window, '__ttOffline', { value: Object.freeze({ hash, who }), writable: false, configurable: false, enumerable: false });
+      renderApp(parts.toolbar, parts.ttyd);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // ---- Straight to the part ----------------------------------------------------------------
+  // Online, a box last open on a part's UI (the agent chat) opens that UI at once from the attested bundle, exactly as
+  // the offline cold open does, instead of the card: the tunnel links in the background, has the box attest the
+  // bundle and its parts again before it uses the link (ctrl-tunnel.js _offAttest), and the bar shows the load. It
+  // runs only where openOffline would (offlineHash: the trusted copy, a held sign-in, this person's and this box's
+  // mark within BUNDLE_OK_MAX_MS), and only when the origin serves exactly the trusted copy within EARLY_SERVED_MS: a
+  // copy to adopt, or no answer, takes the connect below, where bootGate decides. A box last open on the terminal
+  // never gets here (offlinePart).
+  const EARLY_SERVED_MS = 1500;
+  // Can this device run that part for this person? What the toolbar's partsOffline asks: the box last called them owner,
+  // and the kept parts list names the part with every one of its files kept. Otherwise there is no chat to open on.
+  async function partKept() {
+    try {
+      const ui = localStorage.getItem('termtetherUi'), who = bundleFor().split(' ')[0];
+      if (!who || localStorage.getItem(KEPT_OWNER) !== who) return false;
+      const p = JSON.parse(localStorage.getItem(KEPT_PARTS) || '[]').find((x) => x && x.name === ui);
+      if (!p || !p.pages.length) return false;
+      const c = await caches.open(KEPT_CACHE);
+      return (await Promise.all(p.pages.map((g) => c.match('https://tt.parts/v1/' + encodeURIComponent(String(g.sri)))))).every(Boolean);
+    } catch (e) { return false; }
+  }
+  async function earlyOpen(trusted, servedP) {
+    try {
+      if (!servedP || !offlineHash(trusted)) return false;
+      const [served, meta] = await Promise.all([paintRace(servedP, EARLY_SERVED_MS), bootMeta()]);
+      if (!served || !meta || BOOT_PATHS.some((p) => !served[p] || served[p].sha !== meta[p])) return false;
+      if (!(await partKept()) || !(await openOffline(trusted))) return false;
+      // What bootGate does for a copy that matches what is served.
+      try { Promise.resolve(bootRefreshCsp(meta)).catch(() => {}); bootPrune(); bootActivateSw(meta['/assets/sw.js']); } catch (e) {}
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // ---- Keep trying ---------------------------------------------------------------
+  // A copy of keep-trying.mjs (this file is pinned and cannot load a module); bootstrap.test.mjs asserts
+  // the bodies are identical, and keep-trying.test.mjs drives the module. Read its header for the rules.
+  const KT_KEY = 'tt_keeptry';
+  // The wait after attempt n (1-based), in ms. `r` is a random number in [0, 1).
+  function keepTryDelay(n, r) {
+    const base = Math.min(30000, 2000 * Math.pow(2, Math.max(0, Math.min(10, n - 1))));
+    return Math.round(base * (0.8 + 0.4 * r));
+  }
+
+  // The attempt count a Keep-trying reload carried into this load (0 for none), removed as it is read.
+  function keepTryTake(store, key) {
+    let v = '';
+    try { v = String(store.getItem(key) || ''); store.removeItem(key); } catch (e) { return 0; }
+    return /^[1-9][0-9]{0,5}$/.test(v) ? Number(v) : 0;
+  }
+
+  // o: { probe() -> Promise<'up'|'down'|'unknown'>, reload(attempt), paint(state), attempt (carried count),
+  //      win (setTimeout/clearTimeout/addEventListener/removeEventListener), doc (visibilityState and events),
+  //      now(), random() }
+  // paint gets { phase: 'probe'|'wait'|'load'|'stopped', attempt, secs }.
+  function keepTrying(o) {
+    const w = o.win, d = o.doc;
+    // `probing` is the gen of the probe in flight (-1: none). Stop bumps gen, so a click after Stop probes at once
+    // instead of waiting on the stopped run's probe, whose answer is then dropped.
+    let n = Math.max(0, Number(o.attempt) || 0), resumed = n > 0, on = false, probing = -1, gen = 0, timer = 0, tick = 0, due = 0;
+    const busy = () => probing === gen;
+    const clear = () => { if (timer) w.clearTimeout(timer); if (tick) w.clearTimeout(tick); timer = 0; tick = 0; };
+    const show = () => {
+      tick = 0;
+      if (!on || busy()) return;
+      const left = Math.max(0, due - o.now());
+      o.paint({ phase: 'wait', attempt: n, secs: Math.ceil(left / 1000) });
+      if (left > 0) tick = w.setTimeout(show, (left % 1000) || 1000);
+    };
+    const wait = () => {
+      clear();
+      const ms = keepTryDelay(Math.max(1, n), o.random());
+      due = o.now() + ms;
+      timer = w.setTimeout(attempt, ms);
+      show();
+    };
+    async function attempt() {
+      if (!on || busy()) return;
+      clear();
+      const g = gen;
+      probing = g;
+      n += 1;
+      o.paint({ phase: 'probe', attempt: n, secs: 0 });
+      let r = 'down';
+      try { r = await o.probe(); } catch (e) { r = 'down'; }
+      if (probing === g) probing = -1;
+      if (!on || g !== gen) return;
+      if (r === 'up' || r === 'unknown') {
+        on = false;
+        detach();
+        o.paint({ phase: 'load', attempt: n, secs: 0 });
+        o.reload(n);
+        return;
+      }
+      wait();
+    }
+    const now = () => { if (on && !busy()) attempt(); };
+    const onVis = () => { if (d.visibilityState === 'visible') now(); };
+    function attach() { w.addEventListener('online', now); d.addEventListener('visibilitychange', onVis); }
+    function detach() { w.removeEventListener('online', now); d.removeEventListener('visibilitychange', onVis); }
+    return {
+      start() {
+        if (on) return;
+        on = true;
+        attach();
+        // Only the run a reload carried in waits first; a click (also after Stop) tries at once.
+        if (resumed) { resumed = false; wait(); } else attempt();
+      },
+      stop() {
+        if (!on) return;
+        on = false;
+        gen += 1;
+        clear();
+        detach();
+        o.paint({ phase: 'stopped', attempt: n, secs: 0 });
+      },
+      running: () => on,
+    };
+  }
+  // The attempt count this load was reloaded with by Keep trying, taken (and removed) once, at load.
+  let ktCarried = 0;
+  try { ktCarried = keepTryTake(window.sessionStorage, KT_KEY); } catch (e) {}
+
   const ui = (function () {
     let el = document.getElementById('ttboot');
     if (!el) {
@@ -809,7 +1064,47 @@
     reloadBtn.textContent = 'Reload';
     reloadBtn.style.cssText = 'display:none;margin-top:14px;padding:8px 18px;border:0;border-radius:999px;background:#282a2c;color:#e3e3e3;font-size:14px;cursor:pointer';
     reloadBtn.addEventListener('click', () => { try { location.reload(); } catch (e) {} });
-    el.appendChild(reloadBtn);
+    // Keep trying, beside Reload on a can't-reach card (a fail() given a probe). While it runs the
+    // same button is Stop, and the line under the row counts down. set() and actions() end it.
+    const keepBtn = document.createElement('button');
+    keepBtn.type = 'button';
+    keepBtn.textContent = 'Keep trying';
+    keepBtn.style.cssText = reloadBtn.style.cssText + ';margin-left:8px';
+    const keepLine = document.createElement('div');
+    keepLine.style.cssText = 'display:none;margin-top:10px;font-size:13px;color:#ababab';
+    const btnRow = document.createElement('div');
+    btnRow.appendChild(reloadBtn);
+    btnRow.appendChild(keepBtn);
+    el.appendChild(btnRow);
+    el.appendChild(keepLine);
+    let keep = null, keepProbe = null;
+    function keepPaint(st) {
+      const on = st.phase !== 'stopped';
+      keepBtn.textContent = on ? 'Stop' : 'Keep trying';
+      keepLine.style.display = on ? 'block' : 'none';
+      keepLine.textContent = st.phase === 'probe' ? 'Checking your box... · attempt ' + st.attempt
+        : st.phase === 'wait' ? 'Trying again in ' + st.secs + ' s · attempt ' + st.attempt
+          : st.phase === 'load' ? 'Your box answered. Loading...' : '';
+    }
+    function keepStart() {
+      if (!keepProbe || (keep && keep.running())) return;
+      keep = keepTrying({
+        probe: keepProbe,
+        // The one thing carried across the reload is the attempt count; nothing typed rides along.
+        reload: (n) => { try { sessionStorage.setItem(KT_KEY, String(n)); } catch (e) {} try { location.reload(); } catch (e) {} },
+        paint: keepPaint, attempt: ktCarried, win: window, doc: document,
+        now: () => Date.now(), random: () => Math.random(),
+      });
+      ktCarried = 0;
+      keep.start();
+    }
+    function keepOff() {
+      if (keep) keep.stop();
+      keep = null; keepProbe = null;
+      keepBtn.style.display = 'none';
+      keepLine.style.display = 'none';
+    }
+    keepBtn.addEventListener('click', () => { if (keep && keep.running()) keep.stop(); else keepStart(); });
     const stub = { phase: 'init', ice: '', gather: '', cands: [], signal: '?', retry: '', err: '' };
     function summary() {
       const types = [];
@@ -838,16 +1133,23 @@
         } else { window.prompt('Copy status', line); }
       } catch (e) { try { window.prompt('Copy status', line); } catch (e2) {} }
     });
-    function set(t) { msg.textContent = t; stub.phase = String(t || '').slice(0, 80); paintDetail(); reloadBtn.style.display = 'none'; }
+    function set(t) { msg.textContent = t; stub.phase = String(t || '').slice(0, 80); paintDetail(); reloadBtn.style.display = 'none'; keepOff(); }
     // `nodes`: an action under the message (the no-relay failure's Sign in), each on its own line. The status
     // line and Copy status stay: this is still a failure someone may need to report.
-    function fail(t, nodes) {
+    // `probe`: this card is a can't-reach card, and Keep trying asks `probe` (keepTrying's contract) before it
+    // reloads. A load that Keep trying reloaded into (ktCarried) carries on by itself.
+    function fail(t, nodes, probe) {
       set(t);
       (nodes || []).forEach((n) => { const row = document.createElement('div'); row.style.marginTop = '14px'; row.appendChild(n); msg.appendChild(row); });
       reloadBtn.style.display = 'inline-block';
+      if (typeof probe !== 'function') return;
+      keepProbe = probe;
+      keepBtn.style.display = 'inline-block';
+      if (ktCarried) keepStart();
     }
     function diag(patch) { if (patch) Object.assign(stub, patch); paintDetail(); }
     function actions(nodes) {
+      keepOff();
       msg.innerHTML = '';
       nodes.forEach((n) => msg.appendChild(n));
       detail.textContent = '';
@@ -888,6 +1190,28 @@
       if (!exp || (Date.now() / 1000) > exp - 30) { localStorage.removeItem(ttRelayKey()); return ''; }
       return c;
     } catch (e) { return ''; }
+  }
+  // Keep trying's probes. One small request each, and none of them sends anything typed.
+  // aliveProbe: is the box's connector attached? signal /alive, behind the same relay cap and share gate as
+  // /offer. 204 up, 503 (or 429, or no network) down. Anything else (no cap, a refused cap, a tier without the
+  // route yet) is 'unknown', and Keep trying reloads, so the page itself shows what is wrong.
+  async function aliveProbe() {
+    const cap = relayCap();
+    if (!cap) return 'unknown';
+    let r;
+    try { r = await fetch(sig('alive').url, { cache: 'no-store', credentials: 'include', headers: { 'x-tt-relay': cap } }); } catch (e) { return 'down'; }
+    if (r.status === 204) return 'up';
+    return (r.status === 503 || r.status === 429) ? 'down' : 'unknown';
+  }
+  // lookupProbe: does the origin lookup answer? A 429 or a 5xx is still down; any other answer reloads, and
+  // the page then shows it (an unknown handle, say).
+  async function lookupProbe(handle) {
+    const base = ttBase();
+    if (!base) return 'unknown';
+    try {
+      const r = await fetch('https://auth.' + base + '/__origin-hash?h=' + encodeURIComponent(handle), { cache: 'no-store' });
+      return (r.status === 429 || r.status >= 500) ? 'down' : 'up';
+    } catch (e) { return 'down'; }
   }
   // The relay cap expires (the echo Worker's RELAY_TTL_SEC; the cap carries its own exp), and the
   // identity token and the Access session can outlive it. Without a cap /ice answers 401, and a client
@@ -1191,10 +1515,12 @@
             const capOk = typeof d.relayCap === 'string' && d.relayCap && !d.relayCapError;
             try { localStorage.setItem(ttAtKey(), d.token); if (capOk) localStorage.setItem(ttRelayKey(), d.relayCap); } catch (e2) {}
             markAtFresh(d.token);
+            const kept = ttKeptFor(d.token);
             try { w && w.close(); } catch (e2) {}
             // The popup came back without a usable cap: mint it here, or the reload comes straight back to
             // this card for want of one.
             if (!capOk) await remintRelayCap(true);
+            if (kept) await kept;
             location.reload();
           }
         };
@@ -1235,19 +1561,50 @@
       return !!at && now >= at && now - at < SILENT_AFTER_REFUSAL_MS;
     } catch (e) { return true; }
   }
-  // The automatic sign-in mark (autoSignInAsk, below), per tab: a timestamp while the kernel's top-level trip
-  // is out, 'done' once spent. Back within AUTO_BACK_MS, the first silentSignIn skips its one-a-minute gap.
+  // The automatic sign-in mark (autoSignInAsk, below), per tab: '<ms>' while the kernel's top-level trip
+  // is out, 'done:<ms>' once spent, 'live:<ms>' once the box then took a token (autoRearm), where <ms> is
+  // when the trip began. A plain 'done' (the Signed-out card) never re-arms. Back within AUTO_BACK_MS, the
+  // first silentSignIn skips its one-a-minute gap.
   const AUTO_BACK_MS = 10 * 60 * 1000;
+  // A long-lived tab (a pinned tab, an installed web app) outlives the weekly Access expiry, so one trip per
+  // tab would leave it on the card, a click away from signing in. The trip may run again,
+  // at most once per AUTO_REARM_MS, and only after the box took a token since the last one: a trip that did
+  // not end in a sign-in the box accepted never re-arms, so it cannot loop.
+  const AUTO_REARM_MS = 6 * 60 * 60 * 1000;
   const ttAutoKey = () => ttAtKey() + ':auto';
+  // Set for the rest of this tab after "Sign in with a different account", an account refusal or a revoke
+  // re-issue: then the trip is never re-armed here (a sign-out must not sign back in on its own).
+  const ttAutoOffKey = () => ttAtKey() + ':auto-off';
   let _ttAutoSigninTier = false;
   function autoSignInBack(now) {
     try {
       const v = sessionStorage.getItem(ttAutoKey());
       if (!v || !/^\d+$/.test(v)) return false;
-      sessionStorage.setItem(ttAutoKey(), 'done');
+      sessionStorage.setItem(ttAutoKey(), 'done:' + v);
       const at = Number(v);
       return now >= at && now - at < AUTO_BACK_MS;
     } catch (e) { return false; }
+  }
+  // May this tab ask for the trip now? No mark: yes, the first time. 'live:<ms>': yes, once
+  // AUTO_REARM_MS has passed since that trip began, unless a revoke re-issue is pending. Anything else (a
+  // trip still out, 'done', 'done:<ms>', the off mark): no. Throws on storage errors; the caller treats that as no.
+  function autoAskOpen(now) {
+    if (sessionStorage.getItem(ttAutoOffKey())) return false;
+    const v = sessionStorage.getItem(ttAutoKey());
+    if (!v) return true;
+    const m = /^live:(\d+)$/.exec(v);
+    const at = m ? Number(m[1]) : 0;
+    return !!at && now >= at && now - at >= AUTO_REARM_MS && !reissueWanted();
+  }
+  // The box just took a token. A trip (or the card's top-level click) that came before it re-arms: its mark
+  // becomes 'live:<when the trip began>'. Called BEFORE the refusal and re-issue marks are cleared, so a
+  // sign-in that ends an account refusal or a revoke re-issue turns the trip off for this tab instead.
+  function autoRearm(now) {
+    try {
+      if (reissueWanted() || accountRefused(now)) { sessionStorage.setItem(ttAutoOffKey(), '1'); return; }
+      const m = /^(?:done:)?(\d+)$/.exec(String(sessionStorage.getItem(ttAutoKey()) || ''));
+      if (m) sessionStorage.setItem(ttAutoKey(), 'live:' + m[1]);
+    } catch (e) {}
   }
   function silentSignIn() {
     const host = idHost();
@@ -1265,17 +1622,19 @@
     const h = ttHandle() || '';
     const origin = 'https://' + host;
     const url = origin + '/bridge2?origin=' + encodeURIComponent(location.origin) + (h ? '&h=' + encodeURIComponent(h) : '');
-    return new Promise((resolve) => {
+    // One more try when the frame never even loaded before the deadline (a slow network or id
+    // host), never when Access or the bridge answered: a refusal stays a refusal. Same frame, same checks.
+    const attempt = () => new Promise((resolve) => {
       const f = document.createElement('iframe');
       f.setAttribute('aria-hidden', 'true');
       f.tabIndex = -1;
       f.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden';
-      let done = false, got = false, t = null;
+      let done = false, got = false, loaded = false, t = null;
       const end = (ok) => {
         if (done) return;
         done = true; clearTimeout(t); window.removeEventListener('message', onMsg);
         try { f.remove(); } catch (e) {}
-        resolve(ok);
+        resolve(ok === true ? 'ok' : (ok === 'timeout' ? 'timeout' : 'no'));
       };
       const onMsg = async (e) => {
         if (e.origin !== origin || e.source !== f.contentWindow) return;
@@ -1288,14 +1647,17 @@
         got = true; clearTimeout(t);   // a token arrived: no timer may end this as a failure now
         const capOk = typeof d.relayCap === 'string' && d.relayCap && !d.relayCapError;
         try { localStorage.setItem(ttAtKey(), d.token); if (capOk) localStorage.setItem(ttRelayKey(), d.relayCap); } catch (e2) { end(false); return; }
+        const kept = ttKeptFor(d.token);
         if (!capOk) await remintRelayCap(true);
+        if (kept) await kept;
         end(true);
       };
       const deadline = Date.now() + SILENT_MS;
-      t = setTimeout(() => end(false), SILENT_MS);
+      t = setTimeout(() => end(loaded ? false : 'timeout'), SILENT_MS);
       // A frame Access refused still fires load; the bridge page posts shortly after its own load. The grace
       // never runs past the absolute deadline, however often the frame navigates.
       f.addEventListener('load', () => {
+        loaded = true;
         if (got) return;
         clearTimeout(t);
         t = setTimeout(() => end(false), Math.max(0, Math.min(SILENT_GRACE_MS, deadline - Date.now())));
@@ -1304,6 +1666,7 @@
       f.src = url;
       document.body.appendChild(f);
     });
+    return attempt().then((r) => (r === 'timeout' ? attempt().then((r2) => r2 === 'ok') : r === 'ok'));
   }
 
   // Automatic sign-in with no click, on a tier whose /__origin-hash says `autoSignin: true` (a server-side
@@ -1315,8 +1678,9 @@
   // SAFETY: Never after the box refused this account on this device (the same week as silentSignIn),
   // never in the Android app (its WebView has its own native
   // sign-in), never after "Sign in with a different account" in that tab (its mark is spent; the switch lifts
-  // the refusal, since the refused account was signed out), and never twice in one tab: the mark is set
-  // BEFORE asking, so a missing GitHub session cannot loop. The kernel keeps its own once-per-tab mark too.
+  // the refusal, since the refused account was signed out), and never twice in one tab unless the box took a
+  // token after the last trip and AUTO_REARM_MS has passed (autoAskOpen): the mark is set BEFORE asking, so
+  // a missing GitHub session cannot loop. The kernel keeps its own once-per-tab mark too.
   // The message carries nothing: the kernel uses the handle it mounted this frame for.
   function autoSignInAsk() {
     if (!_ttAutoSigninTier || !idHost() || inAndroidApp()) return false;
@@ -1327,12 +1691,31 @@
     try {
       const now = Date.now();
       if (accountRefused(now)) return false;
-      if (sessionStorage.getItem(ttAutoKey())) return false;
+      if (!autoAskOpen(now)) return false;
       sessionStorage.setItem(ttAutoKey(), String(now));
     } catch (e) { return false; }
     try { up.postMessage({ type: 'tt-autosignin' }, 'https://sh.' + base); } catch (e) { return false; }
     return true;
   }
+  // The toolbar's tunnel (ctrl-tunnel.js) reconnects in place, with no page load, so without this a long-lived
+  // tab whose token ran out there would go straight to the card, skipping the silent sign-in and the automatic
+  // trip that openCtrl runs on a load. signInAgain is that same pair for the tunnel, each step with its own
+  // guards (silentSignIn: the account refusal and the one-a-minute gap; autoSignInAsk: autoAskOpen and the
+  // kernel's mark). While a re-issue is pending (a revoke, or "Sign out all devices") it does nothing, and the
+  // tunnel shows the card. Resolves true only when a token landed. One run at a time: a second
+  // caller gets the run in flight. `rearm` is autoRearm, for a token the tunnel's own peer got accepted.
+  let _ttAgainP = null;
+  function signInAgain() {
+    if (_ttAgainP) return _ttAgainP;
+    if (reissueWanted()) return Promise.resolve(false);
+    _ttAgainP = silentSignIn().then((ok) => {
+      if (ok && accessToken()) return true;
+      autoSignInAsk();
+      return false;
+    }, () => false).then((r) => { _ttAgainP = null; return r; });
+    return _ttAgainP;
+  }
+  try { window.__ttSignInAgain = Object.freeze({ run: signInAgain, rearm: () => autoRearm(Date.now()) }); } catch (e) {}
 
   function showSignIn(rejectedAs, hint, note) {
     ui.raise();
@@ -1392,6 +1775,7 @@
   function signOutForAnotherAccount(out, who) {
     try { localStorage.removeItem(ttAtKey()); localStorage.removeItem(ttRelayKey()); } catch (e) {}
     try { localStorage.removeItem(ttRefusedKey()); } catch (e) {}
+    try { sessionStorage.setItem(ttAutoOffKey(), '1'); } catch (e) {}   // a sign-out: never re-arm the trip in this tab
     const top = switchAccountTopUrl();
     if (top) {
       // A timestamp, not 'done': back within AUTO_BACK_MS the first silent sign-in skips its gap
@@ -1605,16 +1989,29 @@
     }
     // Only offer to trust a NAME when GitHub actually vouched for it just now; otherwise the thing the
     // user is being asked to trust is the fingerprint, and the button has to say so.
+    // Hack audit B11: says why the page stays here when the browser will not keep the decision (below).
+    const notSaved = document.createElement('div');
+    notSaved.style.cssText = 'color:#f1857c;max-width:300px;margin:8px auto 0';
     let clicked = false;
     const b = ui.btn(gistChecked && gistOwner ? ('Trust ' + gistOwner) : 'Trust this fingerprint', async () => {
       if (clicked) return;   // one reload per decision, however many taps land on the button
       clicked = true;
-      try {
-        if (info && info.keyId && handle) localStorage.setItem(ttBoxKey(handle), info.keyId);
-        if (gistChecked && gistOwner) rememberOwner(gistOwner, handle);
-        const sha = await selfSha();
-        if (sha) localStorage.setItem(ttBootPinKey(), sha);
-      } catch (e) {}
+      // The reload skips this prompt only if the browser kept the key pin. A write it refuses (storage full,
+      // blocked or partitioned) reloaded into this same prompt, forever, with no word why: read the pin back,
+      // and stay here saying so. conn-card.js's trustBox does the same; this pinned file cannot share code.
+      const pinKey = info && info.keyId && handle ? ttBoxKey(handle) : '';
+      if (pinKey) {
+        let kept = false;
+        try { localStorage.setItem(pinKey, info.keyId); kept = localStorage.getItem(pinKey) === info.keyId; } catch (e) { kept = false; }
+        if (!kept) {
+          notSaved.textContent = 'This browser did not save your choice: storage for this site is full or blocked. Allow it, then tap again.';
+          clicked = false;
+          return;
+        }
+      }
+      if (gistChecked && gistOwner) rememberOwner(gistOwner, handle);
+      // Best effort: a boot pin that is not kept is seeded again on the next load.
+      try { const sha = await selfSha(); if (sha) localStorage.setItem(ttBootPinKey(), sha); } catch (e) {}
       // The reload is a whole second connect. Fired straight away it lands inside the same 10 s edge
       // window as this load's burst and draws the 429, so hold it until that window is behind
       // us. See trustReloadWait for why this is a spaced reload and not a continuation of this peer.
@@ -1626,7 +2023,7 @@
     const parts = [title, msg];
     if (note) parts.push(note);
     if (wordEl) parts.push(wordEl);
-    parts.push(fp, b);
+    parts.push(fp, b, notSaved);
     ui.actions(parts);
   }
 
@@ -2609,7 +3006,7 @@
       if (peer.lost) return;   // the race's other peer won: nothing from this one reaches the tab
       let m; try { m = JSON.parse(typeof e.data === 'string' ? e.data : new TextDecoder().decode(e.data)); } catch (er) { return; }
       if (m && m.type === 'auth') {
-        if (m.ok) { peer.authOk = true; clearAtFresh(); try { localStorage.removeItem(ttRefusedKey()); localStorage.removeItem(ttReissueKey()); } catch (er) {} ctrlReady(); }
+        if (m.ok) { peer.authOk = true; clearAtFresh(); autoRearm(Date.now()); try { localStorage.removeItem(ttRefusedKey()); localStorage.removeItem(ttReissueKey()); } catch (er) {} ctrlReady(); }
         // The box REFUSED a token that is still inside its lifetime. signInRejected() raises
         // the sign-in UI, but nothing else settles `ready` -- so the wait on it would never return and
         // openCtrl would hang, holding the attempt open with no route out. Reject it so the
@@ -2746,7 +3143,8 @@
     if (cfg instanceof Error) throw cfg;
     const signalOk = !!cfg;
     if (!cfg) {
-      cfg = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+      // The test tier (ttGhTest, test-tier.mjs) has no egress: its STUN is the stack's own coturn.
+      cfg = { iceServers: [{ urls: ttGhTest() ? ['stun:turn.termtether.test:3478'] : ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
       ui.diag({ signal: 'stun-fallback' });
     }
     // One handshake: term + ctrl. Toolbar/ttyd attach to these instead of opening a second offer
@@ -2837,6 +3235,7 @@
     const look = await bundleLookup(attested);
     // A hit's card part is not kept: paintCachedCard has already run it.
     if (look.parts) { tb = look.parts.toolbar; page = look.parts.ttyd; fromCache = true; }
+    if (fromCache) bundleOkNote(attested, attested);
     try { window.__ttBundle = { hit: fromCache, why: look.why }; } catch (e) {}   // read by the tunnel's churn report
     if (!fromCache) {
       const tbR = await get('/__termtether/toolbar.js');
@@ -2848,7 +3247,12 @@
       const card = (cardR.status === 200 && cardR.body.length) ? cardR.body : new Uint8Array();
       const got = await bundleId({ toolbar: tb, ttyd: page, card: card });
       if (got && (!attested || got === attested)) await bundleWrite(got, { toolbar: tb, ttyd: page, card: card });
+      bundleOkNote(got, attested);
     }
+    renderApp(tb, page);
+  }
+  // Run the toolbar and the ttyd client: loadApp's, and the offline cold open's (openOffline).
+  function renderApp(tb, page) {
     // Cached card may already be in document.body from paintCachedCard — pull it out before ttyd
     // render(App, document.body) or we black-screen.
     try { if (window.__termtetherConn && window.__termtetherConn.unmount) window.__termtetherConn.unmount(); } catch (e) {}
@@ -2915,7 +3319,7 @@
     try {
       r = await fetch('https://auth.' + base + '/__origin-hash?h=' + encodeURIComponent(handle), { cache: 'no-store' });
     } catch (e) {
-      if (retried) throw e;
+      if (retried) { e.noAnswer = true; throw e; }   // main(): the one failure that is not somebody's answer
       await new Promise((res) => setTimeout(res, RESOLVE_429_WAIT_MS));
       return resolveOrigin(handle, true);
     }
@@ -2962,6 +3366,9 @@
   //                             list, and a shared box runs code its owner controls. The frame still posts
   //                             these after each fetch of its own and on each raise, so the kernel asks
   //                             again (throttled) once a sign-in has given the id host a session.
+  //   {type:'tt-title', name}    any mounted frame, about ITSELF: the name of the window or chat it shows,
+  //                             '' for none. Cleaned again here, kept per frame, and only the front frame's
+  //                             goes in the tab title, with that frame's handle.
   //   {type:'tt-signout'}        ANY mounted frame: tear every frame down (the kernel reloads)
   //   {type:'tt-autosignin'}     the FRONT frame only: one top-level trip to the id host, once per tab,
   //                             on a tier that switched it on (kernelAutoSignIn)
@@ -3010,10 +3417,23 @@
   // an already-authorized browser there, and the id host 302s back to https://sh.<base>/<handle>, a target it
   // computes itself (never one from this URL). No token rides either URL.
   // SAFETY: Only on a tier whose /__origin-hash said `autoSignin: true`, only for the front frame, never in
-  // the Android app (launch param or WebView), and at most once per tab: the mark is in the kernel's own
-  // sessionStorage and is set BEFORE navigating, so a browser with no GitHub session lands on GitHub's login
-  // once and then, back here, on the ordinary card.
+  // the Android app (launch param or WebView), and at most once per tab until it re-arms (below): the mark
+  // is in the kernel's own sessionStorage and is set BEFORE navigating, so a browser with no GitHub session
+  // lands on GitHub's login once and then, back here, on the ordinary card.
+  // The mark is '<ms>' once a trip began, 'live:<ms>' once a frame then reported live (a box
+  // took a token), and 'off' after any frame asked to sign the tab out. Only 'live:<ms>' re-arms, and only
+  // TT_AUTO_REARM_MS after that trip began, so a long-lived tab is not stuck on the card after the weekly
+  // Access expiry. A frame that lies about 'live' gains at most the trip it could already ask for, once per
+  // TT_AUTO_REARM_MS; the trip carries no token and grants nothing.
   const TT_AUTO_TAB_KEY = 'tt_autosignin';
+  const TT_AUTO_REARM_MS = 6 * 60 * 60 * 1000;
+  function kernelAutoMark(what) {
+    try {
+      const v = sessionStorage.getItem(TT_AUTO_TAB_KEY);
+      if (what === 'off') sessionStorage.setItem(TT_AUTO_TAB_KEY, 'off');
+      else if (what === 'live' && v && /^\d+$/.test(v)) sessionStorage.setItem(TT_AUTO_TAB_KEY, 'live:' + v);
+    } catch (e) {}
+  }
   function kernelAutoSignIn(handle) {
     if (!_ttAutoSigninTier || _ttLaunch.ttapp) return false;
     try { if (/; wv\)/.test(navigator.userAgent || '')) return false; } catch (e) { return false; }
@@ -3021,7 +3441,12 @@
     const h = _ttValidHandle(handle);
     if (!h || !/^[a-z0-9.-]+$/i.test(host)) return false;
     try {
-      if (sessionStorage.getItem(TT_AUTO_TAB_KEY)) return false;
+      const v = sessionStorage.getItem(TT_AUTO_TAB_KEY);
+      if (v) {
+        const m = /^live:(\d+)$/.exec(v);
+        const at = m ? Number(m[1]) : 0, now = Date.now();
+        if (!at || now < at || now - at < TT_AUTO_REARM_MS) return false;
+      }
       sessionStorage.setItem(TT_AUTO_TAB_KEY, String(Date.now()));
     } catch (e) { return false; }
     location.assign('https://' + host + '/signin-return?h=' + encodeURIComponent(h));
@@ -3119,18 +3544,26 @@
     // the path. Display only, as before: a pick still resolves through /__origin-hash and the box's sign-in.
     // No session yet: Access redirects, `redirect: 'error'` refuses it, and the menu keeps what it had.
     // Asked when the bridge arms, and again (throttled) on a nudge: a frame's tt-boxes / tt-shared, or a
-    // frame reporting `live` (it just signed in, so the id host has a session now). One in flight; after a
-    // good answer at most once a minute, after a failure at most once every 10 s.
+    // frame reporting `live` (it just signed in, so the id host has a session now), or the menu opening. One in
+    // flight; after a good answer at most once a minute, after a failure at most once every 10 s.
+    // With no good list yet, a nudge is never dropped. One that lands while a request is out, or inside the
+    // 10 s after a failure, asks once more when that ends, so a box that signs in or connects a few seconds
+    // after a failed first ask (no session yet, a slow start) still fills the menu.
     const LIST_GAP_MS = 60 * 1000, LIST_RETRY_MS = 10 * 1000, LIST_MS = 8000;
-    let listAt = 0, listOk = false, listFlight = false;
+    let listAt = 0, listOk = false, listFlight = false, listAgain = false, listLater = null;
     function kernelListRefresh() {
       try { listFetch(); } catch (e) { listFlight = false; }
     }
     function listFetch() {
       const host = idHost();
-      if (listFlight || typeof fetch !== 'function' || !/^[a-z0-9.-]+$/i.test(host)) return;
+      if (typeof fetch !== 'function' || !/^[a-z0-9.-]+$/i.test(host)) return;
+      if (listFlight) { listAgain = true; return; }
       const now = Date.now();
-      if (listAt && now >= listAt && now - listAt < (listOk ? LIST_GAP_MS : LIST_RETRY_MS)) return;
+      const gap = listOk ? LIST_GAP_MS : LIST_RETRY_MS;
+      if (listAt && now >= listAt && now - listAt < gap) {
+        if (!listOk && !listLater) listLater = setTimeout(() => { listLater = null; kernelListRefresh(); }, listAt + gap - now);
+        return;
+      }
       listAt = now;
       listFlight = true;
       const ctl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -3150,9 +3583,14 @@
           mgr.setShared(shared);
         })
         .catch(() => { listOk = false; })
-        .then(() => { clearTimeout(t); listFlight = false; });
+        .then(() => {
+          clearTimeout(t);
+          listFlight = false;
+          if (listAgain) { listAgain = false; if (!listOk) kernelListRefresh(); }
+        });
     }
     kernelListRefresh();
+    mgr.onMenu = kernelListRefresh;
     window.addEventListener('message', function onFrameMsg(e) {
       try {
         if (!isSecBoxOrigin(e.origin, ttBase())) return;
@@ -3165,6 +3603,7 @@
           if (keys.length !== 2 || !_ttOwn(d, 'state') || !_ttOwn(_TT_FRAME_STATES, d.state)) return;
           mgr.setState(hit.handle, d.state);
           if (d.state === 'live') kernelListRefresh();
+          if (d.state === 'live') { try { kernelAutoMark('live'); } catch (e) {} }
 //#if TT_BOOT_NEXT
 //+          if (d.state === 'live' && hit.handle === mgr.front()) rememberLocatorHandle(hit.handle);
 //#endif
@@ -3184,6 +3623,12 @@
           if (a) mgr.setAlerts(hit.handle, a);
           return;
         }
+        // Any mounted frame, about ITSELF. A frame in the back keeps its name for its next raise.
+        if (d.type === 'tt-title') {
+          if (keys.length !== 2 || !_ttOwn(d, 'name') || typeof d.name !== 'string' || d.name.length > 1024) return;
+          mgr.setTitle(hit.handle, d.name);
+          return;
+        }
         // Any mounted frame, about ITSELF: filed under the handle the kernel mounted it for.
         // A frame cannot name another handle, and nothing is sent back.
         if (d.type === 'tt-trusted') {
@@ -3193,6 +3638,8 @@
         }
         if (d.type === 'tt-signout') {
           if (keys.length !== 1) return;
+          // A sign-out (or a re-key, which uses the same message) never re-arms the trip in this tab.
+          try { kernelAutoMark('off'); } catch (e) {}
 //#if TT_BOOT_NEXT
 //+          // Only the frame in front signs the tab out. A frame in the back loses just its own
 //+          // frame; its tab stays, and opening it again resolves and mounts it fresh.
@@ -3608,8 +4055,19 @@
       b.addEventListener('click', (e) => { if (e && e.stopPropagation) e.stopPropagation(); closeMenu(); fn(); });
       return b;
     }
+    // Opening the menu also asks for the account's list (the kernel throttles it), and a list that arrives
+    // while the menu is open repaints it in place, so "The full list loads once a box connects" holds.
     function openMenu() {
       if (menu) { closeMenu(); return; }
+      if (typeof api.onMenu === 'function') { try { api.onMenu(); } catch (e) {} }
+      if (!menu) drawMenu();
+    }
+    function repaintMenu() {
+      if (!menu) return;
+      try { if (menu.parentNode) menu.parentNode.removeChild(menu); } catch (e) {}
+      drawMenu();
+    }
+    function drawMenu() {
       menu = o.doc.createElement('div');
       menu.setAttribute('id', 'tt-kernel-boxes');
       menu.setAttribute('role', 'menu');
@@ -3671,10 +4129,12 @@
     function setBoxes(list) {
       boxes = Array.isArray(list) ? list.map((b) => ({ h: b.h, on: !!b.on })) : null;
       paintFaces();
+      repaintMenu();
     }
     function setShared(list) {
       shared = Array.isArray(list) ? list.map((b) => (b.role ? { h: b.h, by: String(b.by), role: String(b.role) } : { h: b.h, by: String(b.by) })) : [];
       paintFaces();
+      repaintMenu();
     }
     const TAB_CSS = 'flex:0 0 auto;box-sizing:border-box;height:100%;display:inline-flex;align-items:center;gap:6px;padding:0 8px 0 10px;max-width:220px;overflow:hidden;white-space:nowrap;border-radius:0;font:inherit;text-decoration:none;cursor:pointer;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none;';
     // What a tab shows that a state, a list or a count can change: its dot (or bell) and its words.
@@ -3907,7 +4367,7 @@
       const rec = frames.get(handle);
       if (!rec) return;
       frames.delete(handle);
-      if (front === handle) front = '';
+      if (front === handle) { front = ''; paintTitle(); }
       try { if (rec.el.parentNode) rec.el.parentNode.removeChild(rec.el); } catch (e) {}
       paintStrip();
     }
@@ -3947,6 +4407,7 @@
       tellKb(rec);
       tellLaunch(rec);
       try { rec.el.focus(); } catch (e) {}
+      paintTitle();
       try { o.onRaise(handle); } catch (e) {}
       // A tab closed while it was in front lost its tab at once; its frame goes now that another is up.
       Array.from(frames.keys()).forEach((h) => { if (h !== front && tabs.indexOf(h) < 0) drop(h); });
@@ -3967,6 +4428,7 @@
       if (state === 'live') rec.was = true;   // a later drop paints as reconnecting, not as never connected
       try { rec.el.setAttribute('data-tt-state', state); } catch (e) {}
       paintFaces();
+      if (handle === front) paintTitle();
     }
     // Counts for the handle the kernel already mounted. A bad shape is ignored. The strip shows no
     // numbers, only the bell (bellOn) while a box in the back has unread ones. Nothing is posted into a frame.
@@ -3985,18 +4447,40 @@
       if (handle === front || rec.seen === undefined || n < rec.seen) rec.seen = n;
       paintFaces();
     }
+    // The browser tab's title: "<window or chat name> · <box>" for the box in front, else "TermTether". Plain
+    // text on one line, at most 80 code points of name. A frame that waits on the user (sign-in, trust) shows
+    // no name. Only the front frame's own name is ever used, so no other box's name reaches the title.
+    function titleText(v) {
+      const s = String(typeof v === 'string' ? v : '').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, '')
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+      const cps = Array.from(s);
+      return cps.length > 80 ? cps.slice(0, 79).join('') + '…' : s;
+    }
+    function paintTitle() {
+      const rec = front ? frames.get(front) : null;
+      const name = rec && rec.state !== 'needs-signin' && rec.state !== 'needs-trust' ? (rec.title || '') : '';
+      const t = name ? name + ' · ' + front : 'TermTether';
+      try { if (o.doc.title !== t) o.doc.title = t; } catch (e) {}
+    }
+    function setTitle(handle, name) {
+      const rec = frames.get(handle);
+      if (!rec) return;
+      rec.title = titleText(name);
+      if (handle === front) paintTitle();
+    }
     // Sign-out: every frame goes and so does the strip. The tabs stay in this tab's storage, so the
     // reload that follows shows them again.
-    function teardown() { tabs = []; for (const h of Array.from(frames.keys())) drop(h); front = ''; removeStrip(); }
+    function teardown() { tabs = []; for (const h of Array.from(frames.keys())) drop(h); front = ''; removeStrip(); paintTitle(); }
     function pushLaunch() {
       const rec = front ? frames.get(front) : null;
       if (rec) tellLaunch(rec);
     }
     const api = { frames: frames, mount: mount, raise: raise, drop: drop, teardown: teardown, byWindow: byWindow,
-      setState: setState, setAlerts: setAlerts, strip: () => strip, setKb: setKb, pushLaunch: pushLaunch,
+      setState: setState, setAlerts: setAlerts, setTitle: setTitle, title: () => o.doc.title, strip: () => strip, setKb: setKb, pushLaunch: pushLaunch,
       warm: warm, front: () => front, has: (h) => frames.has(h),
       tabs: () => tabs.slice(), isTab: (h) => tabs.indexOf(h) >= 0, closeTab: closeTab, moveTab: (h, to) => { const ok = moveTab(h, to); if (ok) paintStrip(); return ok; },
       setBoxes: setBoxes, setShared: setShared, shared: () => shared.map((b) => (b.role ? { h: b.h, by: b.by, role: b.role } : { h: b.h, by: b.by })), face: (h) => pillFace(h).slice(), bell: bellOn, boxes: () => (boxes ? boxes.map((b) => ({ h: b.h, on: b.on })) : null), menu: () => menu, openMenu: openMenu, activate: activate };
+    paintTitle();
     return api;
   }
   // Watch THIS page's visualViewport — the only one the on-screen keyboard shrinks — and hand
@@ -4036,7 +4520,7 @@
       ui.raise();
       if (m === 'unknown-handle') ui.fail('No box is registered as "' + handle + '"');
       else if (m === 'no-origin') ui.fail('This tier has no origin for "' + handle + '" yet — the registry migration has not been applied');
-      else ui.fail('Could not look up your box (' + m + ')');
+      else ui.fail('Could not look up your box (' + m + ')', null, () => lookupProbe(handle));
       try { ui.diag({ err: m.slice(0, 80) }); } catch (er) {}
       return;
     }
@@ -4312,16 +4796,29 @@
     // storage. That is the shared-origin problem reconstructed one level down. The check makes that fail closed
     // instead: a frame may only ever serve the handle its own label was minted for.
     // Asked before anything awaits: the worker's record of what it served this document is memory only.
-    const trustedP = bootFromCache();
+    const boot = bootFromCache();
     const _handle = ttHandle();
     if (!_handle) { ui.raise(); ui.fail('No handle in this URL'); return; }
+    // With no network the lookup below cannot answer. What stands in for it is this handle's attested bundle mark
+    // (offlineHash): only a load that passed the lookup on this origin writes it, for this person and this box's key.
+    // `away` (why) then opens that bundle or the card, never a connect from here. The bundle's tunnel links as on any
+    // reconnect, to the key pinned here.
+    let away = '';
+    const noNet = async (why) => { if (offlineHash(await boot.late)) away = why; return !!away; };
+    const cantConfirm = (m) => {
+      ui.raise();
+      ui.fail('Could not confirm this box\'s origin (' + m + ')', null, () => lookupProbe(_handle));
+      try { ui.diag({ err: m.slice(0, 80) }); } catch (er) {}
+    };
     try {
-      const mine = await resolveOrigin(_handle);
-      if ('sec-' + mine !== ttOriginLabel()) throw new Error('origin-mismatch');
+      if (!(navigator.onLine === false && await noNet('offline'))) {
+        const mine = await resolveOrigin(_handle);
+        if ('sec-' + mine !== ttOriginLabel()) throw new Error('origin-mismatch');
+      }
     } catch (e) {
       const m = String((e && e.message) || e);
-      ui.raise();
       if (m === 'origin-mismatch') {
+        ui.raise();
         // Verified above: this document's label is not the handle's. No storage write, and no
         // navigation to the looked-up label. The kernel (or a top-level open of sh.<base>/<handle>)
         // resolves it again. The loop guard stops a reload that would land back on this same page.
@@ -4333,12 +4830,11 @@
         try { ui.diag({ err: 'origin-mismatch' }); } catch (er) {}
         return;
       }
-      ui.fail('Could not confirm this box\'s origin (' + m + ')');
-      try { ui.diag({ err: m.slice(0, 80) }); } catch (er) {}
-      return;
+      // Only a lookup nothing answered (a rejected fetch) counts as no network. Any answer, or part of one, does not.
+      if (!(e && e.noAnswer === true && await noNet(m))) { cantConfirm(m); return; }
     }
     // Confirmed this origin is for _handle — only now remember it (write ordering).
-    try { localStorage.setItem('tt_handle', _handle); } catch (e) {}
+    try { if (!away) localStorage.setItem('tt_handle', _handle); } catch (e) {}
     // For the box-served multibox-frame.js, which reports this frame's state to the kernel's strip: does
     // this browser still hold a sign-in to this box? A parked frame that went live hours ago re-dials on
     // the raise, so a green pill must not outlive the token. A yes/no only; never the token.
@@ -4353,7 +4849,9 @@
 
     // Bounded at the call site as well as inside: this await is the last statement before the try that
     // guards the connect, so anything unbounded here stalls main() with no error path at all.
-    await paintRace(paintCachedCard(), PAINT_BUDGET_MS);
+    // A box last open on a part's UI may open it at once (earlyOpen): no cached card flashes first. It comes on a no.
+    const early = !!(navigator.onLine !== false && !away && offlineHash(await boot.soon));
+    if (!early) await paintRace(paintCachedCard(), PAINT_BUDGET_MS);
     // A kernel frame in the back does not connect — no peer, no `term`, nothing
     // streaming while covered. It keeps its painted card and waits for the raise (the bridge was armed
     // synchronously at load, below).
@@ -4362,7 +4860,7 @@
     ui.set('Connecting...');
     try { if (document.getElementById('termtethercard')) ui.hide(); } catch (e) {}
     if (!window.__TT_SIGNAL_HOST) { ui.raise(); ui.fail('Missing signal host (stub did not boot)'); return; }
-    let trusted = false, servedP = null;
+    let trusted = false, servedP = null, connected = false;
     try {
       // Don't block the offer on hashing this file - a hung fetch would leave the client on Connecting
       // forever.
@@ -4380,10 +4878,16 @@
       //
       // That gap is what the trusted boot cache closes: when the worker served THIS document from the cache,
       // bootGate() decides with the box and the lines below never run.
-      trusted = await trustedP;
+      trusted = await boot.soon;
+      // The device says it is offline: no connect to wait out first.
+      if ((away || navigator.onLine === false) && await openOffline(await boot.late)) { try { ui.hide(); } catch (er) {} ttTellKernel('down'); return; }
+      if (away) { ttTellKernel('down'); cantConfirm(away); return; }
       const pin = localStorage.getItem(ttBootPinKey()) || '';
       servedP = trusted ? bootServed() : null;
+      if (await earlyOpen(trusted, servedP)) { try { ui.hide(); } catch (er) {} return; }
+      if (early) await paintRace(paintCachedCard(), PAINT_BUDGET_MS);
       const sess = await openCtrl();
+      connected = true;   // past here a failure is not "the box cannot be reached": nothing opens offline
       if (trusted) {
         if (!(await bootGate(sess, servedP))) return;
       } else {
@@ -4398,8 +4902,11 @@
     } catch (e) {
       const m = String((e && e.message) || e);
       if (m === 'sign-in' || m === 'no-relay' || m === 'trust' || m === 'gist') { ttTellKernel(m === 'trust' ? 'needs-trust' : (m === 'gist' ? 'down' : 'needs-signin')); return; }
-      if (m === 'no-route') { ttTellKernel('down'); return; }   // the card is up, and it is not a sign-in
+      if (m === 'no-route') { if (!connected && await openOffline(await boot.late)) ui.hide(); ttTellKernel('down'); return; }   // the card is up, and it is not a sign-in
       if (trusted && await bootStaleCard(servedP, m)) { ttTellKernel('needs-trust'); return; }
+      // Only a connect that failed on the network (NET_FAIL, an allow-list) may open a part's UI offline: never a
+      // failure of the box's identity, an answer the box or infra gave, or anything after the connect.
+      if (!connected && NET_FAIL[m] && await openOffline(await boot.late)) { try { ui.hide(); } catch (er) {} ttTellKernel('down'); return; }
       ttTellKernel('down');
       ui.raise();
       try { ui.diag({ err: m.slice(0, 80) }); } catch (er) {}
@@ -4410,7 +4917,7 @@
         ui.fail('Your box refused this connection: the page infra is serving is not in its signed pin set. Run `termtether doctor` on the box.');
         return;
       }
-      ui.fail('Could not reach your box (' + m + ')');
+      ui.fail('Could not reach your box (' + m + ')', null, aliveProbe);
     }
   }
   armFgBridge();   // synchronously, before main() and before any await

@@ -32,10 +32,14 @@ tt_socket_reason() {
 tt_socket_conflict() {
   local name="$1" self="$2" root="$3" f other
   [ -n "$name" ] || return 0
+  if ! type tt_env_get >/dev/null 2>&1; then
+    # shellcheck source=../notify/termtether-product-dirs.sh
+    . "$(CDPATH="" cd -- "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../notify/termtether-product-dirs.sh"
+  fi
   for f in "$root"/termtether*/relay.env; do
     [ -f "$f" ] || continue
     [ "$f" != "$self" ] || continue
-    other="$(sed -n 's/^TT_TMUX_SOCKET=//p' "$f" 2>/dev/null | head -1 || true)"
+    other="$(tt_env_get "$f" TT_TMUX_SOCKET)"
     if [ "$(tt_socket_normalise "$other")" = "$name" ]; then printf '%s' "$f"; return 0; fi
   done
 }

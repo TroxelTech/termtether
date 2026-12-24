@@ -32,10 +32,7 @@
         const up = !!(o && o.up);
         if (hidden || !up) { state.misses = 0; state.pending = false; return 'idle'; }
         const alive = !!(state.heard || (o && o.buffered));
-        if (!state.heardPong) {
-          if (alive) { state.heard = false; return 'idle'; }
-          return 'ping';
-        }
+        if (!state.heardPong) { state.heard = false; return 'ping'; }
         if (alive) { state.heard = false; state.misses = 0; state.pending = false; return 'idle'; }
         if (!state.pending) { state.pending = true; return 'ping'; }
         state.misses = (state.misses | 0) + 1;
@@ -100,10 +97,18 @@
       class _CtLiveness {
         _armLiveness(pc, dc) {
           if (this._disarmLiveness) { try { this._disarmLiveness(); } catch (e) {} }
+          let beatProbe = null;
           if (typeof applyBeat === 'function') {
             try { clearInterval(this._beatTimer); } catch (e) {}
             this._beat = { misses: 0, heardPong: false, heard: false, pending: false };
             try { _ctrl.beat = this._beat; } catch (e) {}
+            beatProbe = () => {
+              const beat = this._beat, dcCtrl = _ctrl.dc;
+              if (!beat || beat.heardPong || beat.probedOn === dcCtrl || !dcCtrl || dcCtrl.readyState !== 'open') return;
+              try { dcCtrl.send(JSON.stringify({ type: 'ping' })); beat.probedOn = dcCtrl; beat.pingAt = _perfNow(); } catch (e) {}
+            };
+            try { _ctrl.beatProbe = beatProbe; } catch (e) {}
+            beatProbe();
             let brkAt = _perfNow();
             try { const Q = window.__ttLinkQ; if (Q && Q.brk) Q.brk.attach(brkAt); } catch (e) {}
             this._beatTimer = setInterval(() => {
@@ -147,13 +152,16 @@
           const FORE_GRACE_MS = 4000;
           const iceLive = () => dc.readyState === 'open';
           const pageHidden = () => typeof document !== 'undefined' && !!document.hidden && window.__ttLinkMode !== true;
+          const appHoldMs = () => {
+            try { const h = window.__ttAppHold, v = h && typeof h.ms === 'function' ? h.ms() : 0; return Number.isInteger(v) && v > 0 ? Math.min(v, 30 * 60 * 1000) : 0; } catch (e) { return 0; }
+          };
           this._iceRestarts = 0;
           this._armIceGrace = () => {
             clearTimeout(this._iceGrace);
             if (!pageHidden() && !iceLive()) { this._rtcDead('dc-closed'); return; }
-            const grace = pageHidden() ? KEEPALIVE_MS : FORE_GRACE_MS;
+            const grace = pageHidden() ? Math.max(KEEPALIVE_MS, appHoldMs()) : FORE_GRACE_MS;
             if (!pageHidden() && (globalThis.__ttContention && globalThis.__ttContention.lost('ice-stall'))) { this._rtcDead('contended'); return; }
-            if (!pageHidden()) conn('stall', pc.iceConnectionState === 'failed' ? 'ice failed' : 'ice disconnected');
+            if (!pageHidden()) { try { if (this._wakeHold) this._wakeHold.show(); } catch (e) {} conn('stall', pc.iceConnectionState === 'failed' ? 'ice failed' : 'ice disconnected'); }
             if (!pageHidden()) { try { this._qsLiveStall(); } catch (e) {} }
             if (!pageHidden()) this._raceChallenger(pc);
             this._iceGrace = setTimeout(() => {
@@ -175,11 +183,34 @@
           };
           this._wake = { phase: 'idle', held: false };
           this._wakeTimer = null;
+          const WAKE_HOLD_SHOW_MS = 300;
+          const holdEnd = (clear) => {
+            const h = this._wakeHold;
+            if (!h) return;
+            this._wakeHold = null;
+            try { clearTimeout(h.timer); } catch (e) {}
+            if (clear && h.shown && !this._wakeDoubt) { conn('unstall'); if (this._keyGate) this._keyGate.shown = 0; }
+          };
+          const holdStart = () => {
+            holdEnd(false);
+            const h = { shown: false, dropped: 0, timer: null };
+            const show = () => { if (this._wakeHold === h && !h.shown) { h.shown = true; conn('stall', 'checking the link · typing is not sent'); } };
+            h.show = show;
+            h.drop = () => { h.dropped++; show(); };
+            h.timer = setTimeout(show, WAKE_HOLD_SHOW_MS);
+            this._wakeHold = h;
+          };
           const noteWake = (event) => {
             try {
               if (typeof wakeProbe !== 'function' || !this._wake) return 'idle';
+              if (event === 'pong' && this._wakeDoubt) this._wakeDoubt.heard();
               const v = wakeProbe(this._wake, event);
-              if (v === 'live') { try { clearTimeout(this._wakeTimer); } catch (e) {} this._wakeTimer = null; }
+              if (v === 'live') {
+                try { clearTimeout(this._wakeTimer); } catch (e) {}
+                this._wakeTimer = null;
+                holdEnd(true);
+                try { window.__ttRetry.confirmed(); } catch (e) {}
+              }
               return v;
             } catch (e) { return 'idle'; }
           };
@@ -194,11 +225,77 @@
             return false;
           };
           const wakeDead = () => {
-            if (wakeBusy()) return;
+            if (wakeBusy()) { holdEnd(true); return; }
             let ice = '';
-            try { ice = pc.iceConnectionState; } catch (e) { return; }
+            try { ice = pc.iceConnectionState; } catch (e) { holdEnd(false); return; }
             if (ice === 'disconnected' || ice === 'failed' || ice === 'closed') return;
-            this._rtcDead('wake');
+            wakeDoubt();
+            holdEnd(false);
+          };
+          const WAKE_DOUBT_MS = 8000;
+          const wakeDoubt = () => {
+            if (this._wakeDoubt) return;
+            const rx0 = this._rx | 0;
+            let poll = null, deadline = null;
+            const stop = () => { try { clearTimeout(poll); clearTimeout(deadline); } catch (e) {} poll = null; deadline = null; };
+            const end = () => {
+              stop();
+              if (this._wakeDoubt === d) this._wakeDoubt = null;
+            };
+            const raceOpts = { heard: () => (this._rx | 0) !== rx0 || d.kept };
+            const d = {
+              kept: false,
+              paused: false,
+              heard: () => {
+                if (this._wakeDoubt !== d) return;
+                d.kept = true;
+                end();
+                try { console.log('[termtether/rtc] wake: the link answered late — kept'); } catch (e) {}
+                if (this._challenger) this._challenger.abandoned = true;
+                conn('unstall');
+                if (this._keyGate) this._keyGate.shown = 0;
+                try { window.__ttRetry.confirmed(); } catch (e) {}
+              },
+              pause: () => {
+                if (this._wakeDoubt !== d || d.paused) return;
+                d.paused = true;
+                stop();
+                if (this._challenger) this._challenger.abandoned = true;
+              },
+              resume: () => {
+                if (this._wakeDoubt !== d || !d.paused) return;
+                d.paused = false;
+                if (this._pc !== pc || this.readyState !== 1) { end(); return; }
+                if ((this._rx | 0) !== rx0) { d.heard(); return; }
+                if (this._challenger) this._challenger.abandoned = false;
+                else this._raceChallenger(pc, raceOpts);
+                if (!this._challenger) { end(); this._rtcDead('wake'); return; }
+                arm();
+              },
+            };
+            this._wakeDoubt = d;
+            const tick = () => {
+              poll = null;
+              if (this._wakeDoubt !== d) return;
+              if (this._pc !== pc || this.readyState !== 1) { end(); return; }
+              if ((this._rx | 0) !== rx0) { d.heard(); return; }
+              if (!this._challenger) { end(); this._rtcDead('wake'); return; }
+              poll = setTimeout(tick, 200);
+            };
+            const expire = () => {
+              deadline = null;
+              if (this._wakeDoubt !== d) return;
+              end();
+              if (this._challenger) this._challenger.abandoned = true;
+              this._rtcDead('wake');
+            };
+            const arm = () => { poll = setTimeout(tick, 200); deadline = setTimeout(expire, WAKE_DOUBT_MS); };
+            try { console.log('[termtether/rtc] wake: no reply — keeping the link and racing a replacement'); } catch (e) {}
+            conn('stall', 'no reply');
+            this._raceChallenger(pc, raceOpts);
+            if (!this._challenger) { end(); this._rtcDead('wake'); return; }
+            d.end = end;
+            arm();
           };
           const armWakeTimer = () => {
             try { clearTimeout(this._wakeTimer); } catch (e) {}
@@ -207,9 +304,10 @@
               this._wakeTimer = null;
               if (pageHidden()) { noteWake('hidden'); noteWake('timeout'); return; }
               if ((this._rx | 0) !== (this._wakeRx | 0)) { noteWake('pong'); return; }
-              if (wakeBusy()) { this._wake.phase = 'idle'; this._wake.held = false; return; }
+              if (wakeBusy()) { this._wake.phase = 'idle'; this._wake.held = false; holdEnd(true); return; }
               if (!this._wakePongOk) { noteWake('pong'); return; }
               if (noteWake('timeout') === 'dead') wakeDead();
+              else holdEnd(true);
             }, wakeMs);
           };
           const armWake = () => {
@@ -222,7 +320,7 @@
             if (!dcCtrl || dcCtrl.readyState !== 'open' || typeof dcCtrl.send !== 'function') return;
             const verdict = noteWake('visible');
             if (verdict === 'hold') {
-              if (this._wake && this._wake.phase === 'wait' && !this._wakeTimer) armWakeTimer();
+              if (this._wake && this._wake.phase === 'wait' && !this._wakeTimer) { armWakeTimer(); if (this._wakePongOk) holdStart(); }
               return;
             }
             if (verdict !== 'ping') return;
@@ -230,6 +328,7 @@
             try { this._wakeRx = this._rx | 0; } catch (e) { this._wakeRx = 0; }
             try { dcCtrl.send(JSON.stringify({ type: 'ping' })); }
             catch (e) { this._wake.phase = 'idle'; this._wake.held = false; return; }
+            if (this._wakePongOk) holdStart();
             armWakeTimer();
           };
           this._onVis = () => {
@@ -237,11 +336,14 @@
             if (pageHidden()) {
               try { noteWake('hidden'); } catch (e) {}
               try { clearTimeout(this._wakeTimer); this._wakeTimer = null; } catch (e) {}
+              try { holdEnd(true); } catch (e) {}
+              try { if (this._wakeDoubt && this._wakeDoubt.pause) this._wakeDoubt.pause(); } catch (e) {}
               if (down) this._armIceGrace();
               else clearTimeout(this._iceGrace);
               return;
             }
             if (down) this._armIceGrace();
+            try { if (this._wakeDoubt && this._wakeDoubt.resume) this._wakeDoubt.resume(); } catch (e) {}
             try { armWake(); } catch (e) {}
           };
           try { document.addEventListener('visibilitychange', this._onVis); } catch (e) {}
@@ -249,7 +351,7 @@
           try { document.addEventListener('resume', this._onVis); } catch (e) {}
           pc.oniceconnectionstatechange = () => {
             const s = pc.iceConnectionState;
-            if (s === 'connected' || s === 'completed') { clearTimeout(this._iceGrace); this._iceRestarts = 0; if (this._challenger) conn('step', 'resume', 'recovered'); noteWake('pong'); conn('unstall'); _failQFlush(); }
+            if (s === 'connected' || s === 'completed') { clearTimeout(this._iceGrace); this._iceRestarts = 0; if (this._challenger) conn('step', 'resume', 'recovered'); noteWake('pong'); holdEnd(false); if (this._keyGate) this._keyGate.shown = 0; conn('unstall'); _failQFlush(); }
             else if (s === 'disconnected' || s === 'failed') this._armIceGrace();
           };
           const onVis = this._onVis;
@@ -258,7 +360,10 @@
             try { clearTimeout(this._iceGrace); } catch (e) {}
             try { clearInterval(this._beatTimer); this._beatTimer = null; } catch (e) {}
             try { clearTimeout(this._wakeTimer); this._wakeTimer = null; } catch (e) {}
+            try { if (this._wakeDoubt && this._wakeDoubt.end) this._wakeDoubt.end(); } catch (e) {}
+            try { holdEnd(false); } catch (e) {}
             try { if (typeof _ctrl !== 'undefined' && _ctrl && _ctrl.wakeNote === noteWake) _ctrl.wakeNote = null; } catch (e) {}
+            try { if (beatProbe && _ctrl.beatProbe === beatProbe) _ctrl.beatProbe = null; } catch (e) {}
             try { document.removeEventListener('visibilitychange', onVis); } catch (e) {}
             try { document.removeEventListener('freeze', onVis); } catch (e) {}
             try { document.removeEventListener('resume', onVis); } catch (e) {}

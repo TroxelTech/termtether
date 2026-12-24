@@ -1,10 +1,12 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFileAtomic } from './http-util.mjs';
 import { join } from 'node:path';
+import { TICKET } from './install-rules.mjs';
 
 export const REDEEM_PREFIX = 'tt-enroll-redeem-v1';
 export const SESSION_START_PREFIX = 'tt-enroll-start-session-v1';
-export const TICKET_RE = /^tte_[A-Za-z0-9_-]{43}$/;
+export const TICKET_RE = new RegExp(`^${TICKET.prefix}[${TICKET.chars}]{${TICKET.length}}$`);
 export const SESSION_ID_RE = /^[0-9a-f]{64}$/;
 export const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 const KEY_NAME = 'key.pem';
@@ -14,8 +16,9 @@ export function sessionDir(home, product) {
   return join(home, '.local', 'state', product, 'enroll-session');
 }
 
+const TICKET_ANY_LENGTH = new RegExp(`${TICKET.prefix}[${TICKET.chars}]+`, 'g');
 export function redactTicket(text) {
-  return String(text == null ? '' : text).replace(/tte_[A-Za-z0-9_-]+/g, 'tte_…');
+  return String(text == null ? '' : text).replace(TICKET_ANY_LENGTH, `${TICKET.prefix}…`);
 }
 
 export function ticketHash(ticket) {
@@ -42,6 +45,19 @@ export function dashboardPointer(base) {
     url,
     message: `This setup command has expired or was already used. Get a new one from your dashboard: ${url}`,
   };
+}
+
+const TICKET_IN_TEXT = new RegExp(`(?<![${TICKET.chars}])${TICKET.prefix}[${TICKET.chars}]{${TICKET.length}}(?![${TICKET.chars}])`, 'g');
+export function ticketFrom(input) {
+  const s = typeof input === 'string' ? input.trim() : '';
+  if (!s || TICKET_RE.test(s)) return s;
+  const found = s.match(TICKET_IN_TEXT) || [];
+  return found.length === 1 ? found[0] : s;
+}
+
+export function closedSessionMessage(base) {
+  const p = dashboardPointer(base);
+  return `The setup session an earlier run left on this machine has ended (a newer setup command was made, or it expired). It was removed. Run the newest setup command from your dashboard: ${p.url}`;
 }
 
 export function incompleteSetupMessage() {
@@ -128,10 +144,7 @@ export function writeSession(dir, obj) {
   ensureDir(dir);
   const p = join(dir, SESSION_NAME);
   assertNotSymlink(p);
-  const tmp = join(dir, `.session.${process.pid}.tmp`);
-  writeFileSync(tmp, `${JSON.stringify(sessionObject(obj))}\n`, { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, p);
+  writeFileAtomic(p, `${JSON.stringify(sessionObject(obj))}\n`, { mode: 0o600 });
   chmodSync(p, 0o600);
   chmodSync(dir, 0o700);
 }
@@ -204,8 +217,8 @@ export async function redeemOrResume({ home, product, ticket, base, fetchImpl, n
     if (e && e.code === 'ELOOP') return { ok: false, refused: true, message: e.message, url: pointer.url };
     throw e;
   }
-  if (sessionLive(existing, nowSec)) return { ok: true, resumed: true, session: existing, dir };
-  const fresh = typeof ticket === 'string' ? ticket : '';
+  const fresh = ticketFrom(typeof ticket === 'string' ? ticket : '');
+  if (!fresh && sessionLive(existing, nowSec)) return { ok: true, resumed: true, session: existing, dir };
   if (!fresh) {
     if (existing || present) return { ok: false, expired: true, message: pointer.message, url: pointer.url };
     return { ok: false, absent: true };

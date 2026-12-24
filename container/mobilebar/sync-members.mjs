@@ -1,6 +1,6 @@
 
 import { createHash } from 'node:crypto';
-import { canon, BOX_ID_RE, SyncError } from './sync-version.mjs';
+import { canon, BOX_ID_RE } from './sync-version.mjs';
 import { publicKeyFingerprint, signSyncRecord, verifySyncRecord, signSyncHello, verifySyncHello } from './identity.mjs';
 import { buildHello, checkHello } from './collab-hello.mjs';
 
@@ -93,9 +93,10 @@ function tombsAuthored(doc, by, key) {
   return n;
 }
 
-export function versionAcceptor({ verify = verifySyncRecord } = {}) {
+export function versionAcceptor({ verify = verifySyncRecord, pubOf } = {}) {
   return (ns, key, v, doc) => {
     if (typeof v.sig !== 'string') return false;
+    if (typeof pubOf !== 'function') return false;
     if (ns === MEMBERS_NS) {
       if (v.by === key) return false;
       if (!v.del) {
@@ -105,139 +106,33 @@ export function versionAcceptor({ verify = verifySyncRecord } = {}) {
         return false;
       }
     }
-    const m = memberOf(doc, v.by);
-    if (m.state !== 'member') return false;
-    return verify(m.pub, v.sig, recordText(ns, key, v)) === true;
+    let pub = null;
+    try { pub = pubOf(v.by); } catch { pub = null; }
+    if (!pub) return false;
+    return verify(pub, v.sig, recordText(ns, key, v)) === true;
   };
 }
 
-export function memberDecision({ ownGithubId, stateOf }) {
-  return ({ githubId, keyFp, live }) => {
-    const own = ownGithubId();
-    if (!Number.isSafeInteger(own) || own <= 0) return { outcome: 'refused', reason: 'no-own-identity' };
-    if (live !== true) return { outcome: 'refused', reason: 'not-live' };
-    if (githubId !== own) return { outcome: 'refused', reason: 'other-owner' };
-    if (stateOf(keyFp) === 'removed') return { outcome: 'refused', reason: 'removed' };
-    return { outcome: 'ok', via: 'same-owner' };
+export function memberDecision({ activeOf }) {
+  return ({ keyFp }) => {
+    let on = false;
+    try { on = typeof activeOf === 'function' && activeOf(keyFp) === true; } catch { on = false; }
+    if (!on) return { outcome: 'refused', reason: 'not-in-chain' };
+    return { outcome: 'ok', via: 'chain' };
   };
 }
 
 export function buildSyncHello(args) {
-  return buildHello({ sign: signSyncHello, ...args });
+  return buildHello({ sign: signSyncHello, ...args, requireGist: false });
 }
 
-export function checkSyncHello(h, ctx, { gist, ownGithubId, stateOf, verify = verifySyncHello }) {
+export function checkSyncHello(h, ctx, { activeOf, verify = verifySyncHello } = {}) {
   return checkHello(h, ctx, {
-    gist: (a) => gist({ ...a, pinned: null }),
+    gist: async (a) => ({ ok: true, live: true, githubId: null, gistId: a && a.gistId, keyFp: null }),
     verify,
     pinnedFor: () => null,
-    decide: memberDecision({ ownGithubId, stateOf }),
+    decide: memberDecision({ activeOf }),
+    requireGist: false,
   });
 }
 
-export function tombsOf(store, fp) {
-  return memberOf(store.read(), fp).tombs;
-}
-
-export function removePeer(store, fp) {
-  return store.delete(MEMBERS_NS, fp) !== null;
-}
-
-export function selfState(store, fp) {
-  const s = memberOf(store.read(), fp).state;
-  return s === 'removed' ? 'removed' : 'ok';
-}
-
-const capCheck = (doc, self, key) => {
-  if (liveAuthored(doc, self, key) >= MEMBER_WRITES_MAX) throw new SyncError('member-cap');
-};
-
-export function admitPeer(store, { fp, handle, gist, pub }, { self, now = Date.now, before } = {}) {
-  if (publicKeyFingerprint(pub) !== fp) throw new TypeError('sync members: key does not match fingerprint');
-  const doc = store.read();
-  const cur = memberOf(doc, fp);
-  if (cur.state === 'removed') return 'removed';
-  const seen = Array.isArray(before) ? cur.tombs.filter((id) => before.includes(id)) : cur.tombs;
-  store.setVerified(fp, { pub, handle, gist, at: now(), seen: seen.slice(-32) });
-  const st = memberOf(store.read(), fp).state;
-  if (st !== 'member') return st === 'removed' ? 'removed' : 'pending';
-  const how = cur.state === 'member' ? 'known' : cur.state === 'readd' ? 'readmitted' : 'joined';
-  const lives = entryOf(doc, fp).filter((v) => liveOk(fp, v));
-  if (!lives.some((v) => v.val.handle === handle && v.val.gist === gist)) {
-    const re = [...new Set(lives.flatMap((v) => v.val.re || []))].filter((id) => cur.tombs.includes(id)).slice(0, RE_MAX);
-    if (self) capCheck(doc, self, fp);
-    store.set(MEMBERS_NS, fp, { handle, gist, pub, ...(re.length ? { re } : {}) });
-  }
-  return how;
-}
-
-export function confirmPeer(store, { fp, handle, gist, pub }, { self } = {}) {
-  if (publicKeyFingerprint(pub) !== fp) throw new TypeError('sync members: key does not match fingerprint');
-  if (fp === self) throw new SyncError('self');
-  if (!memberValueOk({ handle, gist, pub })) throw new SyncError('bad-entry');
-  const doc = store.read();
-  const cur = memberOf(doc, fp);
-  if (cur.state === 'removed' || cur.state === 'readd') return 'removed';
-  if (cur.state !== 'unknown') return 'known';
-  if (self) capCheck(doc, self, fp);
-  store.set(MEMBERS_NS, fp, { handle, gist, pub });
-  return 'confirmed';
-}
-
-export function readmitPeer(store, { fp, handle, gist, pub }, { self, checked = false, now = Date.now } = {}) {
-  if (publicKeyFingerprint(pub) !== fp) throw new TypeError('sync members: key does not match fingerprint');
-  if (checked !== true) throw new SyncError('not-verified');
-  const doc = store.read();
-  const cur = memberOf(doc, fp);
-  if (cur.state !== 'removed' && cur.state !== 'readd') return false;
-  if (cur.tombs.length > RE_MAX) throw new SyncError('record-too-large');
-  if (self) capCheck(doc, self, fp);
-  store.set(MEMBERS_NS, fp, { handle, gist, pub, re: cur.tombs });
-  store.setVerified(fp, { pub, handle, gist, at: now(), seen: cur.tombs });
-  return true;
-}
-
-export function createVerifier({ store, gist, ownGithubId, self, now = Date.now, perHour = VERIFY_PER_HOUR }) {
-  const failed = new Map();
-  const started = [];
-  let running = null;
-  async function run() {
-    const out = [];
-    const own = ownGithubId();
-    if (!Number.isSafeInteger(own) || own <= 0) return out;
-    const doc = store.read();
-    const recs = doc.ns && Object.hasOwn(doc.ns, MEMBERS_NS) ? Object.keys(doc.ns[MEMBERS_NS]) : [];
-    for (const fp of [...recs.sort().filter((k) => !failed.has(k)), ...recs.filter((k) => failed.has(k))]) {
-      if (fp === self) continue;
-      const m = memberOf(store.read(), fp);
-      if (m.state !== 'hint' && m.state !== 'readd') continue;
-      const f = failed.get(fp);
-      if (f && f.tombs === m.tombs.join() && now() - f.at < f.wait) continue;
-      const t = now();
-      while (started.length && started[0] <= t - 3_600_000) started.shift();
-      if (started.length >= perHour) break;
-      started.push(t);
-      let g = null;
-      try { g = await gist({ gistId: m.gist, pub: m.pub, handle: m.handle, pinned: null }); } catch { g = null; }
-      const ok = !!g && g.ok === true && g.live === true && g.githubId === own && (!g.keyFp || g.keyFp === fp);
-      if (!ok) {
-        failed.set(fp, { at: now(), wait: Math.min(VERIFY_RETRY_MAX_MS, f ? f.wait * 2 : VERIFY_RETRY_MS), tombs: m.tombs.join() });
-        if (failed.size > 512) failed.delete(failed.keys().next().value);
-        continue;
-      }
-      failed.delete(fp);
-      const after = memberOf(store.read(), fp);
-      if (after.state === 'removed') continue;
-      store.setVerified(fp, { pub: m.pub, handle: m.handle, gist: m.gist, at: now(), seen: m.tombs.filter((id) => after.tombs.includes(id)) });
-      if (memberOf(store.read(), fp).state === 'member') out.push(fp);
-    }
-    return out;
-  }
-  return {
-    scan() {
-      if (!running) running = run().finally(() => { running = null; });
-      return running;
-    },
-    pending: () => failed.size,
-  };
-}

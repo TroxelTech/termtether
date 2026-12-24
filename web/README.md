@@ -11,6 +11,14 @@ bundle, and the cache is never the authority. Prod builds (`node build.mjs` with
 emit the legacy fat page (ttyd + toolbar from Pages) until this is promoted. Dev
 (`TT_TINY_BOOTSTRAP=1`, wrangler `--env dev`) emits the tiny stub.
 
+One exception, offline: when the device says it is offline, or the connect itself failed on the network
+(`no-route`, `ice-failed`, `connect-timeout`; never a failed box identity, an HTTP answer, or anything after the
+connect), a page whose last UI was a part's, with a sign-in held, may run the bundle the box attested on this
+device in the last 30 days, from the trusted boot copy only. There, device storage decides what runs, as it does
+for the boot copy: safe against the network and Pages, not against a same-origin script writer. Its first link
+carries no request, app call or terminal byte until the box attests that bundle, and the parts the page ran,
+again; any other answer reloads the page from the box (`bootstrap.js` `openOffline`, `ctrl-tunnel.js` `_offAttest`).
+
 ## Trust model
 
 We try not to trust infra with the terminal or with who is allowed in. We **do** trust it to hand

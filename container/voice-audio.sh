@@ -85,7 +85,6 @@ tt_voice_audio_setup() {
   tt_pkg_installing
   tt_pkg_sudo_prime || { tt_hint "voice stays off until they are installed:   sudo apt-get install -y ${pkgs}"; return 0; }
   tt_pkg_apt_argv
-  tt_pkg_wait_lock
   # shellcheck disable=SC2086  # pkgs is a word list
   if ! tt_pkg_run "apt-get install (voice audio)" "${TT_PKG_APT[@]}" install $pkgs; then
     tt_warn "the voice audio packages did not install — voice stays off (see the log)."

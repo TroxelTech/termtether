@@ -1,5 +1,5 @@
 
-import { isTestTierBase, TEST_GITHUB } from './test-tier.mjs';
+import { tierPolicy, PUBLIC_GITHUB, TEST_GITHUB } from './tier-policy.mjs';
 
 const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
@@ -16,21 +16,19 @@ export function tierBase(signalHost) {
 
 export function apkHost(base) {
   const b = bareHost(base);
-  if (!b || b === 'termtether.io') return '';
-  return b === 'termtether.dev' ? 'get.termtether.io' : 'get.' + b;
+  return !b || b === 'termtether.io' ? '' : 'get.' + b;
 }
 
-export const DEV_CHANNEL_HOST = 'dl.termtether.dev';
 export function apkHosts(base) {
   const h = apkHost(base);
-  if (!h) return [];
-  return bareHost(base) === 'termtether.dev' ? [h, DEV_CHANNEL_HOST] : [h];
+  return h ? [h] : [];
 }
 
-export const GITHUB_HOSTS = Object.freeze(['api.github.com', 'gist.githubusercontent.com']);
-export const TEST_GITHUB_HOSTS = Object.freeze([TEST_GITHUB.api, TEST_GITHUB.raw].map((u) => u.replace(/^https:\/\//, '')));
+const gistHosts = (gh) => Object.freeze([gh.api, gh.raw].map((u) => u.replace(/^https:\/\//, '')));
+export const GITHUB_HOSTS = gistHosts(PUBLIC_GITHUB);
+export const TEST_GITHUB_HOSTS = gistHosts(TEST_GITHUB);
 export function githubHosts(base) {
-  return isTestTierBase(base) ? TEST_GITHUB_HOSTS : GITHUB_HOSTS;
+  return gistHosts(tierPolicy(base).github);
 }
 
 export function connectHosts({ signalHost, idHost } = {}) {

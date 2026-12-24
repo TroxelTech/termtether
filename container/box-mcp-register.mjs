@@ -238,3 +238,96 @@ export function unregisterAll({ home, product, env = {}, fs = nodeFs, run = defa
 export function resultLines(res) {
   return res.results.map((r) => `  ${r.cli}: ${r.outcome} — ${r.detail}${r.backup ? ` (backup: ${r.backup})` : ''}`);
 }
+
+
+export const HOOK_MARK = 'termtether-agent-hook';
+export const HOOK_EVENTS = Object.freeze({
+  claude: Object.freeze(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'PostToolUse', 'PostToolUseFailure', 'Notification', 'Stop', 'StopFailure', 'SessionEnd']),
+  codex: Object.freeze(['SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd']),
+  grok: Object.freeze(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Notification', 'Stop', 'StopFailure', 'StopCancelled', 'SessionEnd']),
+});
+export const OPTIONAL_HOOK_EVENTS = Object.freeze({ claude: Object.freeze(['Interrupt']), codex: Object.freeze([]), grok: Object.freeze([]) });
+export const HOOK_HARNESSES = Object.freeze(['claude', 'codex', 'grok']);
+export const HOOK_NAMES = Object.freeze({ claude: 'Claude Code', codex: 'Codex', grok: 'Grok' });
+
+export function hookFile(harness, home, env = {}) {
+  if (harness === 'claude') return join(home, '.claude', 'settings.json');
+  if (harness === 'codex') return join(env.CODEX_HOME || join(home, '.codex'), 'hooks.json');
+  return join(home, '.grok', 'hooks', 'termtether-agent.json');
+}
+
+export function hookRoot(harness, home, env = {}) {
+  if (harness === 'claude') return join(home, '.claude');
+  if (harness === 'codex') return env.CODEX_HOME || join(home, '.codex');
+  return join(home, '.grok');
+}
+
+export function hookRecordFile(harness, home, env = {}) {
+  return join(env.TT_AGENT_HOOK_DIR || join(home, '.local', 'state', 'termtether-agent-hooks'), `${harness}-hooks-installed`);
+}
+
+export function hookCommands(home) {
+  return [join(home, '.local', 'bin', HOOK_MARK), `/usr/local/bin/${HOOK_MARK}`];
+}
+
+const plainObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+const SAFE_CMD = /^\/[A-Za-z0-9_./~+@-]+$/;
+
+export function agentHooksCheck(harness, { home, env = {}, fs = nodeFs } = {}) {
+  const file = hookFile(harness, home, env);
+  let recorded = '';
+  try {
+    const t = String(fs.readFileSync(hookRecordFile(harness, home, env), 'utf8')).trim();
+    if (SAFE_CMD.test(t)) recorded = t;
+  } catch { /* empty */ }
+  let text = null;
+  try { text = String(fs.readFileSync(file, 'utf8')); } catch (e) {
+    if (!(e && e.code === 'ENOENT')) return { harness, file, state: 'unreadable', missing: [], found: '', want: '', changed: false };
+  }
+  if (text === null) {
+    let root = false;
+    try { fs.statSync(hookRoot(harness, home, env)); root = true; } catch { /* empty */ }
+    if (!root || (!recorded && harness !== 'claude')) return { harness, file, state: 'absent', missing: [], found: '', want: '', changed: false };
+  }
+  let o = {};
+  if (text !== null && text.trim()) {
+    try { o = JSON.parse(text); } catch { o = null; }
+    if (!plainObj(o)) return { harness, file, state: 'unreadable', missing: [], found: '', want: '', changed: false };
+  }
+  const wants = (recorded ? [recorded] : hookCommands(home)).map((c) => `${c} ${harness}`);
+  const hooks = plainObj(o.hooks) ? o.hooks : {};
+  const missing = [];
+  let found = '';
+  for (const ev of HOOK_EVENTS[harness] || []) {
+    const mine = (Array.isArray(hooks[ev]) ? hooks[ev] : [])
+      .flatMap((g) => (plainObj(g) && Array.isArray(g.hooks) ? g.hooks : []))
+      .filter((h) => plainObj(h) && typeof h.command === 'string' && h.command.includes(HOOK_MARK))
+      .map((h) => h.command.trim());
+    if (mine.some((c) => wants.includes(c))) continue;
+    missing.push(ev);
+    if (!found && mine.length) found = mine[0];
+  }
+  const state = !missing.length ? 'ok' : found && missing.every((ev) => hasOurs(hooks[ev])) ? 'replaced' : 'missing';
+  return { harness, file, state, missing, found, want: wants[0], changed: !!recorded && state !== 'ok', noFile: text === null };
+}
+
+function hasOurs(groups) {
+  return (Array.isArray(groups) ? groups : []).some((g) => plainObj(g) && Array.isArray(g.hooks)
+    && g.hooks.some((h) => plainObj(h) && typeof h.command === 'string' && h.command.includes(HOOK_MARK)));
+}
+
+export function agentHooksLine(r, { home = '', cli = 'termtether' } = {}) {
+  if (!r || r.state === 'absent') return '';
+  const name = HOOK_NAMES[r.harness] || r.harness;
+  const where = home && r.file.startsWith(`${home}/`) ? `~/${r.file.slice(home.length + 1)}` : r.file;
+  const fix = `Re-install: ${cli} update`;
+  if (r.state === 'ok') return `  ✓ ${name} hooks: in ${where}`;
+  if (r.state === 'unreadable') return `  ? ${name} hooks: ${where} could not be read as JSON, so they cannot be checked`;
+  const evs = r.missing.length > 3 ? `${r.missing.slice(0, 3).join(', ')} and ${r.missing.length - 3} more` : r.missing.join(', ');
+  const all = r.missing.length === (HOOK_EVENTS[r.harness] || []).length;
+  const now = r.state === 'replaced' ? `run ${r.found} now` : all ? 'are gone now' : `are gone now (${evs})`;
+  if (r.changed) return `  ! ${name} hooks: TermTether's hooks were in ${where} at install and ${now}: another program may have changed your ${name === 'Claude Code' ? 'Claude' : name} settings. ${fix}`;
+  if (r.state === 'replaced') return `  ! ${name} hooks: TermTether's hooks in ${where} run ${r.found}, not this box's ${r.want}. ${fix}`;
+  if (r.noFile) return `  ! ${name} hooks: ${where} does not exist, so TermTether's hooks are not installed. ${fix}`;
+  return `  ! ${name} hooks: TermTether's hooks are missing from ${where} (${evs}). ${fix}`;
+}

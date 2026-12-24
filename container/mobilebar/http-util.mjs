@@ -1,48 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 
 
-import * as nodeFs from 'node:fs';
-import { dirname } from 'node:path';
-
-export function writeFileAtomic(path, data, opts) { return writeFileAtomicWith(nodeFs, path, data, opts); }
-
-const DIR_FSYNC_UNSUPPORTED = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'EISDIR', 'EPERM', 'EBADF']);
-
-export function writeFileAtomicWith(fs, path, data, opts) {
-  const mode = opts && opts.mode;
-  const tmp = `${path}.tmp.${process.pid}.${Date.now().toString(36)}`;
-  let fd = null;
-  try {
-    fd = fs.openSync(tmp, 'wx', mode != null ? mode : 0o666);
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
-    for (let off = 0; off < buf.length;) off += fs.writeSync(fd, buf, off, buf.length - off);
-    fs.fsyncSync(fd);
-    fs.closeSync(fd); fd = null;
-    if (opts && typeof opts.precondition === 'function' && !opts.precondition()) {
-      try { fs.unlinkSync(tmp); } catch (e2) { /* empty */ }
-      return false;
-    }
-    fs.renameSync(tmp, path);
-  } catch (e) {
-    if (fd != null) { try { fs.closeSync(fd); } catch (e2) { /* empty */ } }
-    try { fs.unlinkSync(tmp); } catch (e2) { /* empty */ }
-    throw e;
-  }
-  fsyncDir(fs, dirname(path));
-  return true;
-}
-
-function fsyncDir(fs, dir) {
-  let dfd = null;
-  try {
-    dfd = fs.openSync(dir, 'r');
-    fs.fsyncSync(dfd);
-  } catch (e) {
-    if (!DIR_FSYNC_UNSUPPORTED.has(e && e.code)) throw e;
-  } finally {
-    if (dfd != null) { try { fs.closeSync(dfd); } catch (e2) { /* empty */ } }
-  }
-}
+export { writeFileAtomic, writeFileAtomicWith } from './atomic-write.mjs';
 
 export const safeEqual = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && timingSafeEqual(x, y); };
 
@@ -60,9 +19,41 @@ export function contentDisposition(type, name) {
   return `${type === 'inline' ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${star}`;
 }
 
-export function readJsonBody(req, cb, max = 65536) {
-  let b = ''; req.setEncoding('utf8'); req.on('data', (c) => { b += c; if (b.length > max) req.destroy(); });
-  req.on('error', () => cb(null)); req.on('end', () => { try { cb(JSON.parse(b || '{}')); } catch (e) { cb(null); } });
+import { BODY_MAX, BodyError, collectBody } from './body-reader.mjs';
+export { BODY_MAX, BodyError, readBody } from './body-reader.mjs';
+
+export function replyBodyError(res, e) {
+  if (!(e instanceof BodyError)) throw e;
+  if (res.headersSent) { res.destroy(); return; }
+  res.writeHead(e.status, { ...JSON_HEADERS, ...(e.status === 413 ? { connection: 'close' } : {}) });
+  res.end(JSON.stringify({ ok: false, error: e.code }));
+}
+
+function jsonBody(req, res, max, got) {
+  collectBody(req, max, false, (e, text) => {
+    if (e && e.status === 413) { replyBodyError(res, e); got(undefined); return; }
+    let m = null;
+    if (!e) { try { m = JSON.parse(text || '{}'); } catch (e2) { m = null; } }
+    got(m);
+  });
+}
+
+export function readJson(req, res, max = BODY_MAX) {
+  return new Promise((resolve) => jsonBody(req, res, max, resolve));
+}
+
+export function readJsonBody(req, res, cb, max = BODY_MAX) {
+  const failed = (err) => {
+    console.error('[termtether/proxy] body handler failed', String(req.method).slice(0, 16), JSON.stringify(String(req.url || '').split('?')[0].slice(0, 200)), err && err.stack || err);
+    try { if (res.headersSent) res.destroy(); else { res.writeHead(500, { ...JSON_HEADERS }); res.end('{"ok":false,"error":"internal error"}'); } } catch (e2) { res.destroy(); }
+  };
+  return new Promise((ran) => jsonBody(req, res, max, (m) => {
+    if (m === undefined) { ran(false); return; }
+    ran(true);
+    let r;
+    try { r = cb(m); } catch (err) { failed(err); return; }
+    if (r && typeof r.then === 'function') r.then(undefined, failed);
+  }));
 }
 
 export function sameOrigin(req) {

@@ -3,7 +3,7 @@
 
   (function stripTtydOpts() {
     try {
-      const u = new URL(location.href), keep = /^(arg|ws|h|win|k|n|play|tt_share|ttice|ttapp|ttlna)$/;
+      const u = new URL(location.href), keep = /^(arg|ws|h|win|k|n|play|tt_share|ttice|ttapp|ttlna|loadstrip|view|vp)$/;
       let cut = 0;
       [...u.searchParams.keys()].forEach((q) => { if (!keep.test(q)) { u.searchParams.delete(q); cut = 1; } });
       if (cut) history.replaceState(history.state, '', u.pathname + u.search + u.hash);
@@ -13,7 +13,7 @@
   const _K = () => window.__ttKeys || {};
   const _ttValidHandle = (...a) => _K().validHandle(...a), ttHandle = (...a) => _K().handle(...a);
   const ttBoxUrl = (...a) => _K().boxUrl(...a);
-  const CHROME_SEL = '#termtetherbar,#termtethersheet,#termtethercompose,#termtethertoast,#termtethermenu,#ttshell,#ttrestore,#tt-path-confirm,#termtetherlanhint,#ttinfotip,#ttslow,#ttslowpop,.ttsetpage,.ttfwdmodal';
+  const CHROME_SEL = '#termtetherbar,#termtethersheet,#termtethercompose,#termtethertoast,#termtethermenu,#ttshell,#ttfull,.ttfov,#ttchatnote,#tt-rekeyed,.ttloadpanel,#ttrestore,#tt-path-confirm,#ttretry,#termtetherlanhint,#ttinfotip,#ttslow,#ttslowpop,.ttsetpage,.ttfwdmodal,.ttpk';
 
   window.__ttTunnel.install({ cid: () => _cid, cidArgs: () => _cidArgs(), cidConflict: (c) => _cidConflict(c) });
 
@@ -56,32 +56,32 @@
 
   const _tbApi = {
     CHROME_SEL, _K, _ttValidHandle, allVoices, bumpFont, closeSheet, closeTap, configQuiet, curFont, disablePush, disarmMods,
-    checkNotifySub, enablePush, endSelectMode, extractLinks, fmtMin, getJson, hookSheetKeyboard, imeApply, isOwnerUi, isWebLinkHit,
+    checkNotifySub, dropPartStores, enablePush, endSelectMode, extractLinks, fmtMin, getJson, hookSheetKeyboard, imeApply, isOwnerUi, isWebLinkHit,
     kbInset, lazyFailed, loadFwdSheet, loadPart, loadPathPane, mayNotify, modBytes, moveItem, onTap, ownerOnlyEl, ownerOnlyToast, ownerUiShows, pickVoice, postBody,
     postJson, pushBlockedHere, pushEnabled, quiet, raiseKeyboardForGesture, rebuildRows, saveOrder, setMyWs,
     sheetKeep, showSettings, showSheet, summonKeyboard, telemetrySet, toast, ttBoxUrl, twoTap, updateGripBadge, viaNotify, voiceScore, winAct,
-    winsErrPanel, winsLoad, writeClip,
+    winsErrPanel, winsLoad, writeClip, loadStripPref, loadStripState, setLoadStrip, loadStripAt, saveLoadStripAt,
     get SpeechRec() { return SpeechRec; }, get TH() { return TH; }, get _order() { return _order; },
     get _tbTheme() { return _tbTheme; }, get aiFix() { return aiFix; }, get aiModelShort() { return aiModelShort; },
     get apkDownloadUrl() { return apkDownloadUrl; }, get bootDrop() { return bootDrop; },
     get bootJson() { return bootJson; }, get boxMcpView() { return boxMcpView; },
     get browseFiles() { return browseFiles; }, get cidP() { return cidP; }, get clearFix() { return clearFix; },
-    get cmd() { return cmd; }, get deskOn() { return deskOn; }, get dictate() { return dictate; },
+    get paneAct() { return paneAct; }, get deskOn() { return deskOn; }, get dictate() { return dictate; },
     get dlUrl() { return dlUrl; }, get exitCopyThen() { return exitCopyThen; },
     get installedAppVer() { return installedAppVer; }, get isMac() { return isMac; }, get key() { return key; },
-    get liveJson() { return liveJson; }, get noteSwitch() { return noteSwitch; },
+    get liveJson() { return liveJson; }, get noteSwitch() { return noteSwitch; }, get switchWindowNow() { return switchWindowNow; },
     get orderedEss() { return orderedEss; }, get orderedTmux() { return orderedTmux; },
     get refocus() { return refocus; }, get runSnippet() { return runSnippet; }, get send() { return send; },
-    get sendSubmit() { return sendSubmit; }, get showAIModel() { return showAIModel; },
+    get sendSubmit() { return sendSubmit; }, get showAIModel() { return showAIModel; }, get termPaste() { return termPaste; },
     get showAgents() { return showAgents; }, get showBackup() { return showBackup; }, get showBoxMcp() { return showBoxMcp; },
     get showBoxSettings() { return showBoxSettings; }, get showChannels() { return showChannels; },
     get showCollab() { return showCollab; }, get showPeople() { return showPeople; }, get showFeedback() { return showFeedback; },
     get showNotifications() { return showNotifications; }, get showPane() { return showPane; },
     get showShare() { return showShare; }, get showSnippets() { return showSnippets; },
     get showTelemetry() { return showTelemetry; }, get showThemes() { return showThemes; },
-    get showTmux() { return showTmux; }, get showUsage() { return showUsage; },
+    get showTmux() { return showTmux; },
     get showQuickstart() { return showQuickstart; }, get setupWindow() { return setupWindow; },
-    get _qs() { return _qs; }, set _qs(v) { _qs = v; },
+    get _qs() { return _qs; }, set _qs(v) { _qs = v; }, get _parts() { return _parts; }, get partSettingSaved() { return partSettingSaved; },
     get showVoices() { return showVoices; }, get showWindows() { return showWindows; },
     get stopRec() { return stopRec; }, get ttHandle() { return ttHandle; }, get ttXferCap() { return ttXferCap; },
     get verName() { return verName; }, get voiceLabel() { return voiceLabel; }, get withInfo() { return withInfo; },
@@ -103,20 +103,8 @@
     get showTalk() { return showTalk; },
   };
 
-  if (!window.__termtetherNoUnload) {
-    window.__termtetherNoUnload = true;
-    try {
-      const _add = window.addEventListener.bind(window);
-      window.addEventListener = function (type, listener, opts) {
-        if (type === 'beforeunload') return;
-        return _add(type, listener, opts);
-      };
-    } catch (e) {}
-    try {
-      window.onbeforeunload = null;
-      Object.defineProperty(window, 'onbeforeunload', { configurable: true, get() { return null; }, set() {} });
-    } catch (e) {}
-  }
+  const _winAdd = window.addEventListener.bind(window);
+  window.addEventListener = (type, fn, opts) => (type === 'beforeunload' && fn && fn.name === 'bound onWindowUnload' ? undefined : _winAdd(type, fn, opts));
 
   const onBoxOrigin = /^sec-[0-9a-f]{32}\./.test(String(location.hostname || '').toLowerCase());
   if ('serviceWorker' in navigator) {
@@ -245,19 +233,22 @@
       await _awaitCtrlReady(8000);
       let sub = await reg.pushManager.getSubscription();
       if (!sub) {
-        const key = (await (await fetch('/__termtether/vapidPublicKey', { cache: 'no-store' })).text()).trim();
+        const kr = await fetch('/__termtether/vapidPublicKey', { cache: 'no-store' });
+        if (!kr.ok) throw new Error('http ' + kr.status);
+        const key = (await kr.text()).trim();
         if (!key) { if (interactive) toast('Push not configured'); return; }
         sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8(key) });
       }
       const sr = await fetch('/__termtether/subscribe', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(sub) });
       if (sr.status === 403) { if (interactive) toast('This share does not include notifications'); return; }
+      if (!sr.ok) { if (interactive) toast('Enable failed'); return; }
       if (interactive) toast('Notifications on ✓');
     } catch (e) { if (interactive) toast('Enable failed'); }
   }
   setTimeout(() => {
     try {
-      if (viaNotify()) { loadNotifyLive(); loadRole().then((o) => { if (o || mayNotify()) { loadVapidKey(); enablePush(false); } else checkNotifySub(); }); }
-      else if (('Notification' in window) && Notification.permission === 'granted') loadRole().then((o) => { if (o || mayNotify()) enablePush(false); });
+      if (viaNotify()) { loadNotifyLive(); whenRole((o) => { if (o || mayNotify()) { loadVapidKey(); enablePush(false); } else checkNotifySub(); }); }
+      else if (('Notification' in window) && Notification.permission === 'granted') whenRole((o) => { if (o || mayNotify()) enablePush(false); });
     } catch (e) {}
   }, 1500);
   function pushEnabled() { if (viaNotify()) return !!notifyEndpoint(); return ('Notification' in window) && Notification.permission === 'granted'; }
@@ -409,9 +400,9 @@
   let _lockWatched = null;
   let _lastConnTitle = '';
   const lockCopy = () => _lastConnTitle || 'Link lost';
-  function barLockState(ws, everSendable) {
+  function barLockState(ws, everSendable, linkUp) {
     const ok = sendableSock(ws);
-    return { sendable: ok, locked: !ok && !!everSendable };
+    return { sendable: ok, locked: !ok && !linkUp && !!everSendable };
   }
   function paintBarLock(bar, locked, text) {
     if (!bar) return false;
@@ -434,23 +425,28 @@
     if (!locked && armed) return 'disarm';
     return '';
   }
+  let _gaveUp = false, _relink = () => {};
   function refreshBarLock() {
     const ws = window.__termtetherSock;
-    const st = barLockState(ws, _everSendable);
+    const ui = window.__ttUiTerm, rest = !!(ui && ui.parked());
+    const st = barLockState(ws, _everSendable, rest && ui.linkUp());
     if (st.sendable) { _everSendable = true; _sendFailToasted = false; }
-    const changed = paintBarLock(document.getElementById('termtetherbar'), st.locked, lockCopy());
+    const calm = st.locked && !_gaveUp && document.documentElement.classList.contains('tt-full');
+    _relink(calm);
+    const changed = paintBarLock(document.getElementById('termtetherbar'), st.locked && !calm, lockCopy());
     if (changed) { try { if (_reserveBar) _reserveBar(); } catch (e) {} }
     if (ws && ws !== _lockWatched && typeof ws.addEventListener === 'function') {
       _lockWatched = ws;
       try { ws.addEventListener('close', () => refreshBarLock()); } catch (e) {}
     }
-    const want = lockPollWanted(st.locked, !!_lockPoll);
+    const want = lockPollWanted(st.locked || rest, !!_lockPoll);
     if (want === 'arm') _lockPoll = setInterval(refreshBarLock, LOCK_POLL_MS);
     else if (want === 'disarm') { clearInterval(_lockPoll); _lockPoll = 0; }
     return changed;
   }
   function onConnSnapshot(s) {
     _lastConnTitle = (s && !s.connected && s.title) ? s.title : '';
+    _gaveUp = !!s && !s.connected && !s.connecting;
     refreshBarLock();
   }
   function noteSendFailed() {
@@ -460,7 +456,7 @@
     toast(lockCopy() + ' — that tap did not reach the terminal', 2600);
   }
 
-  try { window.__ttBarHost = { kbDown: (...a) => ttKbDownBurst(...a), reserveBar: (...a) => (_reserveBar ? _reserveBar(...a) : undefined) }; } catch (e) {}
+  try { window.__ttBarHost = { kbDown: (...a) => ttKbDownBurst(...a), reserveBar: (...a) => (_reserveBar ? _reserveBar(...a) : undefined), foldHeld: (v) => { const b = document.getElementById('termtetherbar'); return !!(b && b._foldHeld && b._foldHeld(v)); } }; } catch (e) {}
 
   (function hookGrip() {
     let n = 0;
@@ -501,7 +497,7 @@
   function hookContextMenu() {
     const inChrome = (el) => !!(el && el.closest && el.closest(CHROME_SEL));
     const getMenu = () => document.getElementById('termtethermenu');
-    const buttons = (m) => Array.prototype.slice.call((m && m.children) || []).map((c) => c._ttMain || c).filter((b) => !b.disabled);
+    const buttons = (m) => Array.prototype.slice.call((m && m.children) || []).map((c) => c._ttMain || c).filter((b) => b._ttLabel && !b.disabled);
     function closeContextMenu() {
       const m = getMenu();
       if (m) m.remove();
@@ -510,14 +506,16 @@
       const ws = _myWs;
       winAct('new', '', wsHint('s'), true).then((r) => {
         closeSheet(); refocus();
+        if (r && r.error === 'no-such-workspace' && !_wsClient) r = { retry: true };
         if (r && r.target) switchWindowNow(r.target, () => setMyWs(ws));
-        else toast('Could not create window');
+        else toast(r && r.error === 'no-such-workspace' ? 'That workspace was closed' : r && r.retry ? 'Still connecting: try again' : 'Could not create window');
       });
     }
     function activate(btn) {
       if (btn._ttConfirm && !btn._ttArmed) {
         btn._ttArmed = true;
-        btn.textContent = btn._ttConfirm;
+        btn._ttLabel.textContent = btn._ttConfirm;
+        btn.classList.add('ttmarmed');
         try { btn.focus(); } catch (err) {}
         return;
       }
@@ -525,20 +523,35 @@
       closeContextMenu();
       fn();
     }
-    function openMenu(x, y, items) {
+    let byKey = false;
+    document.addEventListener('pointerdown', () => { byKey = false; }, true);
+    document.addEventListener('keydown', () => { byKey = true; const m = getMenu(); if (m) m.classList.remove('ttmptr'); }, true);
+    const RO_ROWS = ['Copy', 'Copy link', 'Open link', 'Settings', 'Open in new window', 'Open in new tab'];
+    const roRows = (items) => {
+      let ro = false; try { ro = _ro; } catch (err) {}
+      return ro ? items.filter((it) => !it || RO_ROWS.indexOf(it[0]) >= 0) : items;
+    };
+    function openMenu(x, y, items, opts) {
       closeContextMenu();
+      items = items || [];
+      if (opts && opts.boxRows) items = roRows(items);
+      if (!items.some(Boolean)) return;
+      const D = window.__ttShellDom;
       const menu = document.createElement('div');
       menu.id = 'termtethermenu';
+      if (!byKey) menu.className = 'ttmptr';
+      menu.setAttribute('role', 'menu'); menu.setAttribute('aria-label', 'Actions');
       menu.style.position = 'absolute';
       const sx = window.scrollX || window.pageXOffset || 0, sy = window.scrollY || window.pageYOffset || 0;
       menu.style.left = Math.max(0, x + sx) + 'px';
       menu.style.top = Math.max(0, y + sy) + 'px';
       menu.style.zIndex = '2147483647';
       const later = [];
-      for (const [label, fn, confirm, opts] of items) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.textContent = label;
+      for (const it of D.menuRows(items)) {
+        if (!it) { menu.appendChild(D.h('div', { class: 'ttmsep', attrs: { role: 'separator' } })); continue; }
+        const [label, fn, confirm, opts] = it;
+        const b = D.menuBtn(label, opts);
+        b.setAttribute('role', 'menuitem');
         const dot = opts && opts.dot;
         if (dot) { b.title = dot; b.setAttribute('aria-label', label + ', ' + dot); b.setAttribute('data-d', dot); }
         const on = (yes) => { b.disabled = !yes; b._ttAct = yes ? fn : null; };
@@ -547,13 +560,12 @@
         if (confirm) b._ttConfirm = confirm;
         const sides = [].concat((opts && opts.side) || []).filter((sd) => sd && typeof sd.fn === 'function');
         if (sides.length) {
-          const D = window.__ttShellDom;
           b._ttSideBtns = sides.map((side, i) => {
             const sb = document.createElement('button');
             sb.type = 'button';
             sb.className = 'ttmside';
             let ic = null;
-            if (side.icon && D && D.icon) { try { ic = D.icon(side.icon); } catch (err) { ic = null; } }
+            if (side.icon) { try { ic = D.icon(side.icon); } catch (err) { ic = null; } }
             if (ic) sb.appendChild(ic); else sb.textContent = '\u29C9';
             if (sb.setAttribute) { sb.setAttribute('aria-label', side.label); sb.setAttribute('title', side.label); }
             sb._ttAct = side.fn;
@@ -561,7 +573,7 @@
             sb._ttSideIdx = i;
             return sb;
           });
-          b.className = 'ttmmain';
+          b.className = (b.className ? b.className + ' ' : '') + 'ttmmain';
           const row = document.createElement('div');
           row.className = 'ttmrow';
           row._ttMain = b;
@@ -575,7 +587,9 @@
       try {
         if (menu.getBoundingClientRect) {
           const r = menu.getBoundingClientRect();
-          const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+          const de = document.documentElement || {};
+          const vw = Math.min(window.innerWidth || Infinity, de.clientWidth || Infinity) || 0;
+          const vh = Math.min(window.innerHeight || Infinity, de.clientHeight || Infinity) || 0;
           if (vw && r.right > vw) menu.style.left = Math.max(0, (x + sx) - (r.right - vw) - 4) + 'px';
           if (vh && r.bottom > vh) menu.style.top = Math.max(0, (y + sy) - (r.bottom - vh) - 4) + 'px';
         }
@@ -585,30 +599,36 @@
     _openMenu = openMenu;
     function showContextMenu(e) {
       const x = (e && e.clientX) || 0, y = (e && e.clientY) || 0;
+      const arrange = paneLayoutItems(x, y);
       const items = [
         ['Copy', () => copySelection()],
         ['Paste', () => pasteClipboard()],
-        ['Split horizontal', () => { closeSheet(); cmd('"'); refocus(); }],
-        ['Split vertical', () => { closeSheet(); cmd('%'); refocus(); }],
+        null,
+        ['Split right', () => { closeSheet(); paneAct('split-h'); }],
+        ['Split down', () => { closeSheet(); paneAct('split-v'); }],
+        ['Maximize pane', () => { closeSheet(); paneAct('zoom'); }],
+        ['Switch pane', () => { closeSheet(); paneAct('next'); }, null, arrange[0][3]],
+        null,
+        ...arrange,
+        null,
         ['New window', () => newWindowHere()],
-        ['Maximize pane', () => { closeSheet(); cmd('z'); refocus(); }],
         ['Break out to new window', () => breakPaneOut()],
-        ['Close pane', () => { cmd('x'); setTimeout(() => key('y\r'), 200); closeSheet(); refocus(); }, confirmCloses() ? 'Confirm close?' : undefined],
-        ...paneLayoutItems(x, y),
+        null,
         ['Nav', () => showWindows()],
         ['Snippets', () => showSnippets()],
         ['Files', () => browseFiles('')],
         ['Settings', () => showSettings()],
+        ['Close pane', () => { closeSheet(); paneAct('kill'); }, confirmCloses() ? 'Close pane — confirm?' : undefined],
       ];
       let hit = null;
       if (!inChrome(e && e.target)) { try { hit = linkHitAt(x, y); } catch (err) {} }
+      items.unshift(null);
       if (isWebLinkHit(hit) && hit.url) items.unshift(['Copy link', () => { writeClip(hit.url); toast('Link copied'); }]);
       if (isWebLinkHit(hit)) items.unshift(['Open link', () => openLinkHit(hit)]);
       let ph = null;
       if (!inChrome(e && e.target) && _paths) { try { ph = _paths.hitAt(x, y); } catch (err) {} }
       if (ph) items.unshift(..._paths.menuItems(ph));
-      let ro = false; try { ro = _ro; } catch (err) {}
-      openMenu(x, y, ro ? items.filter((it) => ['Copy', 'Copy link', 'Open link', 'Settings'].indexOf(it[0]) >= 0) : items);
+      openMenu(x, y, items, { boxRows: true });
     }
     document.addEventListener('mousedown', swallowRightMouse, true);
     document.addEventListener('contextmenu', (e) => {
@@ -680,18 +700,17 @@
   hookContextMenu();
 
   const ENC = new TextEncoder();
-  const PFX = '\x02';
   let _imeOwn = false;
   const send = (seq) => {
     try { if (_ro) return false; } catch (e) {}
+    try { if (window.__ttTermHidden && window.__ttTermHidden()) return false; } catch (e) {}
     if (!_imeOwn && window.__ttIme) { try { window.__ttIme.external(seq); } catch (e) {} }
     const ws = window.__termtetherSock;
-    if (!sendableSock(ws)) { noteSendFailed(); return false; }
+    if (!sendableSock(ws)) { noteSendFailed(); try { window.__ttRetry.drop('0' + seq); } catch (e) {} return false; }
     if (ws.send(ENC.encode('0' + seq)) === false) { noteSendFailed(); return false; }
     if (_barLocked !== false) refreshBarLock();
     return true;
   };
-  const cmd = (k) => send(PFX + k);
   const key = (s) => send(s);
   const inputSheetOpen = () => { try { const m = window.__ttInputSheet; return !!(m && m.isOpen && m.isOpen()); } catch (e) { return false; } };
   const refocus = () => { if (window.__ttConnecting || inputSheetOpen()) return; try { (document.querySelector('.xterm-helper-textarea') || document.querySelector('textarea') || {}).focus(); } catch (e) {} };
@@ -718,16 +737,12 @@
     if (done) done(ok);
   }); };
   try { window.__ttVoiceCall.s = sendSubmit; } catch (e) {}
-  let _paneArmed = false, _paneT = null;
-  function _killPaneGuarded() {
-    if (_paneArmed) { _paneArmed = false; clearTimeout(_paneT); cmd('x'); setTimeout(() => key('y\r'), 200); return; }
-    _paneArmed = true; toast('Tap ✕ Pane again to close it'); _paneT = setTimeout(() => { _paneArmed = false; }, 3000);
-  }
 
   let _reserveBar = null;
   let _deskKeys = false, _toggleDeskKeys = null;
   let _shell = null;
   let _phone = null;
+  let _linkSeq = 0;
   let _store = null;
   const deskOn = () => !!(_shell && _shell.desk());
   let _notifCount = 0, _gripBadge = null;
@@ -747,7 +762,14 @@
     const text = s || lastClip;
     if (text) { writeClip(text); toast('Copied to clipboard'); } else { toast('Nothing selected'); }
   }
-  function pasteClipboard() { try { if (navigator.clipboard && navigator.clipboard.readText) navigator.clipboard.readText().then((t) => { if (!t) return; const term = window.term; if (term && term.paste) { try { term.paste(t); return; } catch (e) {} } key(t); }).catch(() => {}); } catch (e) {} }
+  function termPaste(text) {
+    if (!text) return false;
+    try { if (window.__ttTermHidden && window.__ttTermHidden()) return false; } catch (e) {}
+    const t = window.term;
+    if (t && t.paste) { try { t.paste(text); return true; } catch (e) {} }
+    return key(text);
+  }
+  function pasteClipboard() { try { if (navigator.clipboard && navigator.clipboard.readText) navigator.clipboard.readText().then((t) => { termPaste(t); }).catch(() => {}); } catch (e) {} }
   let _selectMode = false, _selectBtn = null;
   function setSelectBtn(on) { if (_selectBtn) _selectBtn.classList.toggle('c7arm', !!on); }
   function endSelectMode() { _selectMode = false; setSelectBtn(false); }
@@ -798,7 +820,7 @@
   (function hookMiddlePaste() {
     const inTerm = (el) => el && el.closest && el.closest('#terminal-container,.xterm,.terminal');
     const eat = (e) => { if (e.button === 1 && inTerm(e.target)) { e.preventDefault(); e.stopPropagation(); } };
-    const pasteOnce = (text) => { if (!text) return; const t = window.term; if (t && t.paste) { try { t.paste(text); return; } catch (e) {} } key(text); };
+    const pasteOnce = (text) => { termPaste(text); };
     document.addEventListener('mousedown', eat, true);
     document.addEventListener('mouseup', eat, true);
     document.addEventListener('auxclick', (e) => {
@@ -820,7 +842,7 @@
         t.attachCustomKeyEventHandler((e) => {
           if (e.type === 'keydown' && _ctrlVPaste && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === 'v' || e.key === 'V')) {
             e.preventDefault();
-            try { if (navigator.clipboard && navigator.clipboard.readText) navigator.clipboard.readText().then((txt) => { if (txt) { try { t.paste(txt); } catch (x) { key(txt); } } }).catch(() => {}); } catch (x) {}
+            try { if (navigator.clipboard && navigator.clipboard.readText) navigator.clipboard.readText().then((txt) => { termPaste(txt); }).catch(() => {}); } catch (x) {}
             return false;
           }
           return true;
@@ -833,7 +855,7 @@
     const p = window.__ttCtrlReady || Promise.resolve();
     return Promise.race([p, new Promise((r) => setTimeout(r, ms || 8000))]);
   }
-  const OWNER_ONLY_UI = ['share', 'signOutAll', 'boxSettings', 'updates', 'notifs', 'usage', 'telemetry', 'feedback', 'aiModel', 'aiFix', 'aiRead', 'collab', 'agents', 'channels', 'boxMcp', 'agentUsage'];
+  const OWNER_ONLY_UI = ['share', 'signOutAll', 'boxSettings', 'updates', 'notifs', 'telemetry', 'feedback', 'aiModel', 'aiFix', 'aiRead', 'collab', 'agents', 'channels', 'boxMcp', 'agentUsage', 'loadStrip', 'partSettings'];
   function roleIsOwner(d) {
     return !!d && typeof d === 'object' && d.ok === true && d.isOwner === true;
   }
@@ -870,7 +892,13 @@
   function roStdin() {
     try { const t = window.term; if (t && t.options) { t.options.disableStdin = _ro; if (t.textarea) t.textarea.readOnly = _ro; } } catch (e) {}
   }
-  let _rolePromise = null;
+  let _rolePromise = null, _roleAnswered = false, _roleHeld = false;
+  const _roleAnswerFns = [];
+  const onRoleAnswer = (fn) => { _roleAnswerFns.push(fn); };
+  const holdRole = () => { _roleHeld = true; };
+  const roleHeld = () => _roleHeld;
+  const _roleWait = [];
+  function whenRole(fn) { loadRole().then((o) => { if (_roleAnswered) fn(o); else _roleWait.push(fn); }).catch(quiet); }
   function loadRole() {
     if (_rolePromise) return _rolePromise;
     telemetryInit();
@@ -884,14 +912,23 @@
           else if (d.ok === true) telemetrySet(false, false);
           const owner = roleIsOwner(d);
           _mayNotify = owner || d.notifications === true;
-          setRole(uiRole(d)); return _isOwner;
+          setRole(uiRole(d)); _roleAnswered = true;
+          _roleHeld = false;
+          _roleAnswerFns.forEach((fn) => { try { fn(_isOwner); } catch (e) {} });
+          _roleWait.splice(0).forEach((fn) => { try { fn(_isOwner); } catch (e) {} });
+          return _isOwner;
         }
         if (left > 0) return new Promise((r) => setTimeout(r, 3000)).then(() => tryOnce(left - 1));
-        setRole('read-only'); _mayNotify = false; return false;
+        if (_roleHeld) { _rolePromise = null; return _isOwner; }
+        setRole('read-only'); _mayNotify = false; _rolePromise = null; return false;
       });
-    _rolePromise = tryOnce(3);
-    return _rolePromise;
+    return (_rolePromise = tryOnce(3));
   }
+  const askRoleAgain = () => { _rolePromise = null; return loadRole(); };
+  try {
+    window.addEventListener('tt-ctrl-owned', () => { if (!_rolePromise) loadRole(); });
+    window.addEventListener('tt-term-open', () => setTimeout(roStdin, 0));
+  } catch (e) {}
   function telemetryKey() { try { return 'tt.telemetryOff.' + (ttHandle() || '-'); } catch (e) { return 'tt.telemetryOff.-'; } }
   function telemetrySet(off, save) {
     if (save) { try { localStorage.setItem(telemetryKey(), off ? '1' : '0'); } catch (e) {} }
@@ -977,7 +1014,7 @@
     }
     _reading = true; setReadBtn('busy'); toast('Summarizing…');
     try { const s = window.__ttSpeak; if (s && s.prime) s.prime(); } catch (e) {}
-    postJson('/__termtether/say').then((d) => {
+    postJson('/__termtether/say?' + cidP()).then((d) => {
       if (!_reading) return;
       if (d && d.text) { setReadBtn('speak'); speak(d.text, () => { _reading = false; setReadBtn('idle'); }); }
       else { _reading = false; stopSpeak(); setReadBtn('idle'); toast((d && d.error) || 'Nothing to read'); }
@@ -1069,6 +1106,14 @@ padding:2px 10px calc(6px + env(safe-area-inset-bottom)) 10px;background:#1b1b1b
 font:700 13px/1 system-ui,sans-serif}
 html.tt-load-compact #termtetherbar.collapsed #ttloadcompact{height:var(--c7griph);padding:0 8px;flex-direction:row;gap:8px}
 html.tt-load-compact #ttshell .ttstatus #ttloadcompact{height:100%;padding:0 8px;flex-direction:row;gap:8px}
+#termtetherbar .c7row{transition:opacity .2s}
+html.tt-load-compact.tt-full:not(.tt-desk) #termtetherbar.tt-load-host > :not(#ttloadcompact){visibility:visible}
+html.tt-load-compact.tt-full:not(.tt-desk) #termtetherbar.tt-load-host .c7row{opacity:.55}
+html.tt-load-compact.tt-full:not(.tt-desk) #termtetherbar #ttloadcompact{height:var(--c7griph);padding:0 8px;flex-direction:row;gap:8px;background:var(--ttbar)}
+html.tt-load-compact.tt-full:not(.tt-desk) #termtetherbar .ttlcstat{flex:1 1 auto;min-width:0;max-width:none;text-align:right}
+html.tt-load-compact #ttshell .ttstatus #ttloadcompact.ttlc-slim .ttlcstat{display:block;max-width:60%}
+#ttloadcompact .ttlcopen{position:absolute;inset:0;margin:0;padding:0;border:0;background:transparent;cursor:pointer;pointer-events:auto;-webkit-tap-highlight-color:transparent}
+#ttloadcompact .ttlcopen:focus-visible{outline:2px solid #a8c7fa;outline-offset:-2px}
 #ttloadcompact .ttlcwm{letter-spacing:.4px;white-space:nowrap;font:700 13px/1 system-ui,sans-serif}
 #ttloadcompact .ttlcwm b{color:#7fd76b;font-weight:700}
 #ttloadcompact .ttlcsegs{display:flex;gap:2px;width:88px;height:6px;border-radius:3px;background:#282a2c;overflow:hidden;flex:none}
@@ -1175,7 +1220,24 @@ padding:12px;margin-top:8px;font:600 14px system-ui}
 #termtethersheet .c7ag.c7agt{width:auto;height:auto;vertical-align:baseline}
 #termtethersheet[data-tmux].c7center .c7box{max-width:min(96vw,720px)}` +
   `
-#termtethertoast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:2147483647;background:var(--ttpri);color:var(--ttonpri);
+#termtethersheet .c7gh{color:var(--ttaccent);font:700 11px/1 system-ui,sans-serif;letter-spacing:.07em;text-transform:uppercase;padding:14px 6px 7px}
+#termtethersheet .c7grp{background:var(--ttkey);border-radius:12px;overflow:hidden}
+#termtethersheet .c7grp button.c7row{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;box-sizing:border-box;padding:0 14px;margin:0;
+background:transparent;border:0;border-top:1px solid var(--ttline);border-radius:0;color:var(--tttext);font:600 15px/1.2 system-ui,sans-serif;text-align:left;touch-action:manipulation}
+#termtethersheet .c7grp button.c7row:first-child{border-top:0}
+#termtethersheet .c7grp button.c7row:active{background:var(--ttkeyact)}
+#termtethersheet .c7grp button.c7row:disabled{opacity:.4}
+#termtethersheet .c7row .ttmic{flex:none;width:18px;height:18px;display:grid;place-items:center;color:var(--ttmute)}
+#termtethersheet .c7row .ttmic svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#termtethersheet .c7grp button.c7row.ttmdanger,#termtethersheet .c7grp button.c7row.ttmdanger .ttmic{color:var(--ttred)}
+#termtethersheet .c7grp button.c7row.c7armed{background:var(--ttkeyact)}
+#termtethersheet .c7grp.c7dz{margin-top:14px}
+#termtethersheet .c7foot{position:sticky;bottom:0;background:var(--ttside);padding:22px 0 calc(14px + env(safe-area-inset-bottom))}
+#termtethersheet .c7box.c7pin{padding-bottom:0}
+#termtethersheet .c7foot button.c7close{margin-top:0}
+#termtethersheet.c7center[data-pane] .c7box{max-height:92%}` +
+  `
+#termtethertoast{position:fixed;left:50%;bottom:96px;box-sizing:border-box;width:max-content;max-width:min(640px,100vw - 24px);transform:translateX(-50%);z-index:2147483647;background:var(--ttpri);color:var(--ttonpri);
 padding:8px 14px;border-radius:20px;font:600 13px system-ui;opacity:0;transition:opacity .2s;pointer-events:none}
 #termtethertoast.show{opacity:1;pointer-events:auto}
 #termtethercompose{position:fixed;left:0;right:0;bottom:0;z-index:2147483647;background:var(--ttbar);border-top:1px solid var(--ttline2);
@@ -1266,18 +1328,55 @@ html:not(.tt-desk) #termtethercompose .c7csws{display:none}
 html:not(.tt-desk) #termtethercompose .c7cstep{flex:0 0 auto;gap:2px}
 html:not(.tt-desk) #termtethercompose .c7cstep button.c7cico{min-width:0 !important;min-height:0 !important;width:28px;height:24px}
 html:not(.tt-desk) #termtethercompose button.c7ctalk{width:32px !important;height:32px !important;flex:0 0 auto}
-html:not(.tt-desk) #termtethercompose button.c7ctalk svg{width:22px;height:22px}` +
+html:not(.tt-desk) #termtethercompose button.c7ctalk svg{width:22px;height:22px}
+html #ttfull .ttcompose{position:static;z-index:auto;max-height:none!important;box-shadow:none;padding-bottom:0}
+html #ttfull .ttcompose[data-mode=talk] .c7cmic{display:none}
+html #ttfull .ttcompose.c7idle .c7ctop,html #ttfull .ttcompose.c7idle .c7cbar button:not(.c7csend){display:none}
+html #ttfull .ttcompose.c7idle .c7ctype{align-items:center;padding:4px 0}
+html #ttfull .ttcompose.c7idle .c7cfield{flex:1}
+html #ttfull .ttcompose.c7idle .c7cfield .c7cta{display:block}` +
   `
-#termtethermenu{position:absolute;z-index:2147483647;min-width:196px;max-width:280px;background:var(--ttmenu);
+html #ttfull .ttcompose .c7cseg button.c7cmore{flex:0 0 40px;min-width:0!important;position:relative;margin-left:-2px}
+html #ttfull .ttcompose[data-mode=type] .c7cseg button.c7cmore{background:var(--ttpri);color:var(--ttonpri);border-radius:0 10px 10px 0;box-shadow:inset 1px 0 0 var(--ttbg)}
+html #ttfull .ttcompose[data-mode=type] .c7cseg button[aria-pressed=true]:has(+.c7cmore){border-radius:10px 0 0 10px}
+html #ttfull .ttcompose[data-mode=talk] .c7cseg button.c7cmore{display:none}
+html #ttfull .ttcompose{overflow:visible}
+html #ttfull .ttcompose .c7cmore::before{content:'';position:absolute;left:0;right:0;top:-10px;bottom:-8px}
+html #ttfull .ttcompose .c7cmore[aria-expanded=true] svg{transform:rotate(180deg)}
+html #ttfull .ttcompose .c7ctype{flex-flow:row wrap;align-items:flex-end;gap:2px 4px}
+html #ttfull .ttcompose .c7crow{position:relative;flex:1 1 0;min-width:0}
+html #ttfull .ttcompose .c7ctype>.c7cstatus{order:1;flex:1 0 100%}
+html #ttfull .ttcompose.c7tray .c7crow{min-height:104px}
+html #ttfull .ttcompose .c7csendrow>button.c7csend{flex:0 0 auto;padding:0 12px}
+html #ttfull .ttcompose .c7ctray{position:absolute;left:0;right:0;top:0;min-height:100%;box-sizing:border-box;z-index:2;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:0;padding:4px;border:1px solid var(--ttline2);border-radius:10px;background:var(--ttraise);box-shadow:0 2px 10px rgba(0,0,0,.25)}
+html #ttfull .ttcompose .c7ctray[hidden]{display:none}
+html #ttfull .ttcompose .c7ctray>button.c7cbtn{min-width:0;width:auto;height:auto;min-height:44px;margin:0;padding:2px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font:600 12px/1.2 system-ui;white-space:nowrap;overflow:hidden}
+html #ttfull .ttcompose .c7ctray>button svg{width:18px;height:18px}
+html #ttfull .ttcompose .c7ctray>button.c7cfix,html #ttfull .ttcompose .c7ctray>button.c7crefresh{grid-column:span 2}
+html #ttfull .ttcompose .c7ctray>button.ttacatt{border-radius:10px 0 0 10px;border-right:1px dashed var(--ttline2)}
+html #ttfull .ttcompose .c7ctray>button.ttacatt+button.c7cfiles{border-radius:0 10px 10px 0;border-left:0;margin-left:-5px}
+html #ttfull .ttcompose .c7ctray>button:disabled,html #ttfull .ttcompose .c7ctray>button[aria-disabled=true]{opacity:.45}` +
+  `
+#termtethermenu{position:absolute;z-index:2147483647;min-width:var(--tt-mmin,196px);max-width:var(--tt-mmax,280px);background:var(--ttmenu);
 border:1px solid var(--ttmenuline);border-radius:10px;padding:4px;box-shadow:0 8px 28px rgba(0,0,0,.5);
 font:600 14px/1.2 system-ui,sans-serif;user-select:none;
-max-height:calc(100vh - 8px);overflow-y:auto;overscroll-behavior:contain}
-#termtethermenu button{display:block;width:100%;text-align:left;background:transparent;color:var(--ttmenutext);
-border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-action:manipulation}
+max-height:calc(100vh - 8px);max-height:calc(100dvh - 8px);overflow-y:auto;overscroll-behavior:contain}
+#termtethermenu button{display:flex;align-items:center;gap:10px;width:100%;min-height:32px;box-sizing:border-box;text-align:left;background:transparent;color:var(--ttmenutext);
+border:0;border-radius:8px;padding:6px 10px;font:inherit;cursor:pointer;touch-action:manipulation}
+#termtethermenu .ttmic{flex:none;width:16px;height:16px;display:grid;place-items:center;opacity:.72}
+#termtethermenu .ttmic svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#termtethermenu .ttmlb{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#termtethermenu .ttmsep{height:1px;margin:4px 8px;background:var(--ttmenuline)}
+#termtethermenu button.ttmdanger{color:#f1857c}
+#termtethermenu button.ttmdanger .ttmic{opacity:1}
+#termtethermenu button.ttmarmed{background:rgba(241,133,124,.16)}
+@media (pointer:coarse){#termtethermenu{--tt-mmin:224px;--tt-mmax:min(300px,calc(100vw - 16px));font-size:15px}#termtethermenu button{min-height:44px;padding:8px 12px}#termtethermenu .ttmsep{margin:3px 10px}}
 #termtethermenu button:hover,#termtethermenu button:focus{background:var(--ttmenuhov)}
+#termtethermenu:not(:has(.ttmic svg)) .ttmic{display:none}
+#termtethermenu.ttmptr button:focus:not(:hover){background:transparent;outline:0}
 #termtethermenu button:disabled{opacity:.4;cursor:default;background:transparent}
 #termtethermenu .ttmrow{display:flex;align-items:stretch;gap:2px}
-#termtethermenu .ttmrow>button.ttmmain{flex:1;min-width:0;width:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#termtethermenu .ttmrow>button.ttmmain{flex:1;min-width:0;width:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex}
 #termtethermenu .ttmrow>button.ttmside{flex:none;width:34px;padding:0;display:grid;place-items:center;text-align:center;color:var(--ttmenutext);opacity:.75}
 #termtethermenu .ttmrow>button.ttmside:hover,#termtethermenu .ttmrow>button.ttmside:focus{opacity:1}
 #termtethermenu .ttmrow>button.ttmside svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
@@ -1291,6 +1390,12 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     if (!t) { t = document.createElement('div'); t.id = 'termtethertoast'; document.body.appendChild(t); }
     const at = Date.now();
     t.textContent = msg; t.onclick = act ? () => { if (Date.now() - at >= 700) act(); } : null;
+    let over = 0;
+    try {
+      const c = document.querySelector('#ttfull .ttcompose'), r = c && !document.documentElement.classList.contains('tt-desk') ? c.getBoundingClientRect() : null;
+      if (r && r.height) over = Math.round(window.innerHeight - r.top + 8);
+    } catch (e) {}
+    if (t.style) t.style.bottom = over > 96 ? over + 'px' : '';
     t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => { t.classList.remove('show'); t.onclick = null; }, ms || 1400);
   }
   setTimeout(function shareNotice() {
@@ -1370,12 +1475,14 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     let bg = false;
     try { const m = window.__ttMultibox; bg = !!(m && typeof m.isBg === 'function' && m.isBg()); } catch (e) {}
     let owed = bg;
+    let href = '', bare;
+    try { href = location.href; const u = new URL(href); ['win', 'k', 'n', 'play'].forEach((q) => u.searchParams.delete(q)); bare = u.pathname + (u.search || '') + u.hash; } catch (e) { bare = undefined; }
     try {
       const was = at();
       if (was === 'sheet') { const d0 = depth(); history.replaceState(d0 ? { tt: 'term', d: d0 } : { tt: 'term' }, ''); }
       else if (was !== 'term') {
-        history.replaceState({ tt: 'term' }, '');
-        if (!bg) history.pushState({ tt: 'term', d: 1 }, '');
+        history.replaceState({ tt: 'term' }, '', bg ? undefined : bare);
+        if (!bg) history.pushState({ tt: 'term', d: 1 }, '', href || undefined);
       }
     } catch (e) {}
     let ours = 0;
@@ -1476,11 +1583,17 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
         return;
       }
       if (bg) return;
-      if (document.getElementById('termtethersheet')) {
+      let conn = null; try { conn = window.__termtetherConn; } catch (e) {}
+      if (conn && conn.peeking && conn.peeking()) {
+        try { conn.peek(false); } catch (e) {}
+        if (!depth() || canPush()) { try { history.pushState({ tt: 'term', d: depth() + 1 }, ''); } catch (e) {} }
+      } else if (document.getElementById('termtethersheet')) {
         if (typeof closeSheet === 'function') closeSheet();
         if (typeof refocus === 'function') refocus();
       } else if (at() === 'sheet') {
         reconcile();
+      } else if (window.__ttShell && window.__ttShell.full && window.__ttShell.full.back && window.__ttShell.full.back()) {
+        if (!depth() || canPush()) { try { history.pushState({ tt: 'term', d: depth() + 1 }, ''); } catch (e) {} }
       } else if (typeof deskOn === 'function' && deskOn()) {
         _shell.show('sessions');
         if (!depth() || canPush()) { try { history.pushState({ tt: 'term', d: depth() + 1 }, ''); } catch (e) {} }
@@ -1559,8 +1672,9 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   }
   function fsPost(path, type, body) {
     return fetch(path, { method: 'POST', cache: 'no-store', headers: { 'content-type': type }, body })
-      .then((r) => r.json().catch(() => ({})).then((d) => (r.ok && d && d.ok ? d : { ok: false, error: (d && d.error) || 'http ' + r.status })), () => ({ ok: false, error: 'box unreachable' }));
+      .then((r) => r.json().catch(() => ({})).then((d) => (r.ok && d && d.ok ? d : { ok: false, error: notReached(r, d) || (d && d.error) || 'http ' + r.status })), () => ({ ok: false, error: 'box unreachable' }));
   }
+  function notReached(r, d) { return r.status === 503 && d && d.error === 'unreachable' ? 'this TermTether was not reached' : ''; }
   function winsReq(q) {
     return fetch('/__termtether/windows' + (q || ''), { cache: 'no-store' }).then((r) => {
       if (!r.ok) { const e = new Error('http ' + r.status); e.status = r.status; throw e; }
@@ -1578,6 +1692,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
         reportedSessions: (d && Array.isArray(d.sessions) && d.sessions.length) ? d.sessions : null,
         now: (d && d.now) || 0,
         current: (d && d.current) || '',
+        sys: (d && typeof d.sys === 'string') ? d.sys : '',
       };
     }).catch((e) => ({ ok: false, status: (e && e.status) || 0, windows: [], sessions: [], reportedSessions: null, now: 0, current: '' }));
   }
@@ -1598,6 +1713,15 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     return winReq(qs).catch(() => retry
       ? new Promise((r) => setTimeout(r, 400)).then(() => winReq(qs)).catch(() => ({ ok: false }))
       : { ok: false });
+  }
+  const PANE_FAILED = { kill: 'Could not close the pane', 'split-v': 'Could not split the pane', 'split-h': 'Could not split the pane', zoom: 'Could not maximize the pane', next: 'Could not switch pane' };
+  function paneAct(a) {
+    const p = winAct('pane', '', '&a=' + a, true);
+    refocus();
+    return p.then((r) => {
+      if (!r || r.ok !== true) toast(PANE_FAILED[a] + (r && r.retry ? ' (still connecting: try again)' : ''));
+      return r;
+    }, (e) => { quiet(e); toast(PANE_FAILED[a]); });
   }
   function moveWindow(tgt, idx, name, fromWs, sessions) {
     const others = (sessions || []).filter((s) => s !== fromWs);
@@ -1623,7 +1747,8 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   function setWs(s) { try { if (s) localStorage.setItem('termtetherWs', s); } catch (e) {} }
   let _myWs = 'main';
   function getTabWs() { try { return sessionStorage.getItem('termtetherTabWs') || ''; } catch (e) { return ''; } }
-  function setTabWs(s) { try { if (s) sessionStorage.setItem('termtetherTabWs', s); } catch (e) {} }
+  const WS_NAME_OK = /^(?! )[A-Za-z0-9 ._-]{1,60}(?<! )$/;
+  function setTabWs(s) { try { if (s && WS_NAME_OK.test(s)) sessionStorage.setItem('termtetherTabWs', s); else if (s) sessionStorage.removeItem('termtetherTabWs'); } catch (e) {} }
   let _wsKnown = false;
   try {
     const _p = new URLSearchParams(location.search);
@@ -1638,13 +1763,50 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       const u = new URL(location.href);
       const cids = u.searchParams.getAll('arg').filter((a) => a.indexOf('cid:') === 0);
       u.searchParams.delete('arg');
-      u.searchParams.append('arg', s);
+      if (WS_NAME_OK.test(s)) u.searchParams.append('arg', s);
       cids.forEach((a) => u.searchParams.append('arg', a));
       if (!keepWin) u.searchParams.delete('win');
       history.replaceState(history.state, '', u.pathname + u.search + u.hash);
     } catch (e) {}
   }
-  function setMyWs(s) { if (s) { _myWs = s; _wsKnown = true; setWs(s); setTabWs(s); syncWsUrl(s, false); } }
+  let _wsGen = 0, _wsConn = 0, _wsUrlOwed = false, _wsClient = false;
+  function setMyWs(s) { if (s) { _myWs = s; _wsKnown = true; _wsGen++; setWs(s); setTabWs(s); syncWsUrl(s, false); } }
+  window.addEventListener('popstate', () => syncWsUrl(getTabWs(), false), true);
+  function adoptAttachWs(tries, conn = _wsConn, gen = _wsGen) {
+    const c = cidP();
+    if (!c || conn !== _wsConn) return;
+    getJson('/__termtether/lastws' + c.replace('&', '?')).then((d) => {
+      if (conn !== _wsConn || cidP() !== c) return;
+      if (d && d.from === 'client') _wsClient = true;
+      if (gen !== _wsGen) return;
+      if (!d || d.from !== 'client' || typeof d.ws !== 'string' || !d.ws) {
+        if (d && d.from && tries > 0 && _wsUp && window.__termtetherDown !== true) setTimeout(() => adoptAttachWs(tries - 1, conn, gen), tries > ADOPT_SLOW ? 600 : 3000);
+        return;
+      }
+      if (d.ws === _myWs && _wsKnown) return;
+      _myWs = d.ws; _wsKnown = true; setWs(d.ws); setTabWs(d.ws);
+      if (window.__TT_FG === false) _wsUrlOwed = true; else syncWsUrl(d.ws, false);
+    }).catch(() => {});
+  }
+  let _wsUp = false;
+  const ADOPT_SLOW = 200;
+  function onWsConnSnap(st) {
+    const up = !!(st && st.connected);
+    const was = _wsUp; _wsUp = up;
+    if (up && !was) { _wsConn++; _wsClient = false; adoptAttachWs(ADOPT_SLOW + 5); }
+  }
+  try { window.addEventListener('tt-term-open', () => { _wsConn++; _wsClient = false; _wsUp = true; adoptAttachWs(ADOPT_SLOW + 5); }); } catch (e) {}
+  try {
+    window.addEventListener('tt-fg', (e) => {
+      if (e && e.detail && e.detail.fg === true && _wsUrlOwed) { _wsUrlOwed = false; syncWsUrl(getTabWs(), false); }
+    });
+  } catch (e) {}
+  (function hookWsResync() {
+    let n = 0;
+    const bind = () => { const c = window.__termtetherConn; if (c && c.subscribe) { c.subscribe(onWsConnSnap); return true; } return false; };
+    if (bind()) return;
+    const id = setInterval(() => { if (bind() || ++n > 100) clearInterval(id); }, 50);
+  })();
   try {
     const _wp = new URLSearchParams(location.search).get('win');
     if (_wp && /^\d{1,4}$/.test(_wp)) {
@@ -1718,7 +1880,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     return fetch(u, { cache: 'no-store' }).then((r) => {
       if (!r.ok) return lazyErr('http', String(r.status));
       return r.arrayBuffer().then(sri256).then((h) => lazyErr(h === want ? 'run' : 'changed'));
-    }, () => lazyErr('offline'));
+    }, (x) => lazyErr('offline', x && x.message));
   }
   function loadPart(asset, keys) {
     const L = _lazy[asset] || (_lazy[asset] = { load: null, done: null });
@@ -1744,7 +1906,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       };
       const u = lazyPartUrl(_tbSrc, asset);
       if (u) return run(u, want, () => {}, () => lazyWhy(u, want).then(no));
-      imeBoxFetch('/__termtether/' + asset, true, window).then((r) => {
+      _awaitCtrlReady(8000).then(() => imeBoxFetch('/__termtether/' + asset, true, window)).then((r) => {
         if (!r.ok) throw lazyErr('http', String(r.status));
         if (!/javascript/.test(r.headers.get('content-type') || '')) throw lazyErr('http', 'not JavaScript');
         return r.arrayBuffer();
@@ -1752,57 +1914,94 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
         if (h !== want) throw lazyErr('changed');
         const b = URL.createObjectURL(new Blob([buf], { type: 'text/javascript' }));
         run(b, '', () => URL.revokeObjectURL(b), () => no(lazyErr('run')));
-      })).catch((e) => no(e && e.kind ? e : lazyErr('offline')));
-    });
+      })).catch((e) => no(e && e.kind ? e : lazyErr('offline', e && e.message)));
+    }).catch((e) => { throw Object.assign(e && e.kind ? e : lazyErr('offline'), { asset }); });
     L.load.catch(() => { L.load = null; });
     return L.load;
   }
   const LAZY_WHY = {
-    offline: 'Could not reach TermTether. Check the connection, then try again.',
+    offline: 'This page could not load it from your box',
     http: 'This TermTether did not send this page',
-    changed: 'TermTether changed after this page loaded. Reload to get the matching version.',
-    run: 'This page did not start. Reload to load it again.',
-    unpinned: 'This copy of TermTether cannot check the page, so it was not opened. Reload to get a current copy.',
+    changed: 'TermTether changed after this page loaded. Reload to get the matching version',
+    run: 'This page did not start. Reload to load it again',
+    unpinned: 'This copy of TermTether cannot check the page, so it was not opened. Reload to get a current copy',
   };
   const SETTINGS_PAGE = {
     'Sessions & sync': 'TermTether', 'Send feedback': 'Privacy & feedback', 'Notifications': 'Notifications',
-    'Share with': 'Security & sharing', 'Usage': 'Privacy & feedback', 'Agents': 'TermTether', 'Agent access': 'TermTether',
-    'Channels': 'TermTether', 'collaboration': 'Security & sharing', 'People': 'Security & sharing', 'Telemetry': 'Privacy & feedback',
+    'Share with': 'Collaboration', 'Agents': 'TermTether', 'Agent access': 'TermTether',
+    'Channels': 'TermTether', 'collaboration': 'Security', 'People': 'Collaboration', 'Telemetry': 'Privacy & feedback',
     'Export and import': 'TermTether', 'tmux': 'TermTether', 'HTTP Forwarding': 'TermTether', 'Updates': 'TermTether',
   };
+  function loadFail(label, e) {
+    const kind = (e && e.kind) || 'offline', clip = (v) => String(v || '').replace(/[^ -~]/g, '').slice(0, 120);
+    const d = clip(e && e.detail), part = e && e.asset ? ' (part ' + clip(e.asset) + ')' : '';
+    const text = kind === 'offline' ? LAZY_WHY.offline + (d ? ' (' + d + ')' : '') + part + '. Check this device\'s connection to the box, then try again.'
+      : kind === 'http' ? LAZY_WHY.http + ' (' + d + ')' + part + '. If TermTether was just updated, reload.'
+        : (LAZY_WHY[kind] || LAZY_WHY.offline) + part + '.';
+    if (!e || e.asset !== 'settings-ui.js') return { text, help: '', send: null };
+    let cli = '';
+    try { cli = localStorage.getItem('termtetherCli') || ''; } catch (x) {}
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(cli)) cli = '';
+    const help = 'Social is in this part. To turn Social on without this page, run `' + (cli || 'termtether') + ' social on` in a terminal on the box'
+      + (cli ? '' : ' (`termtether-dev social on` on a dev install)') + '.';
+    const msg = 'Could not open ' + label + ': ' + text + '\n\nDetails: kind: ' + kind + '; detail: ' + d + '; part: ' + clip(e.asset)
+      + '; page: ' + (window.__TT_SIGNAL_HOST ? 'hosted' : 'box') + '\n';
+    const send = () => fetch('/__termtether/feedback', {
+      method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: msg, page: location.hostname }),
+    }).then((r) => r.json().then((j) => r.ok && j && j.ok, () => false), () => false).then((ok) => {
+      if (ok) { toast('Thanks — feedback sent ✓'); return; }
+      writeClip(msg);
+      toast('Could not send it from here either. The details are copied: paste them into Send feedback later.', 6000);
+    });
+    return { text, help, send };
+  }
   function lazyFailed(label, e, retry) {
     const kind = (e && e.kind) || 'offline';
-    const why = LAZY_WHY[kind] ? LAZY_WHY[kind] + (kind === 'http' ? ' (' + e.detail + '). If TermTether was just updated, reload.' : '') : LAZY_WHY.offline;
     const cat = SETTINGS_PAGE[label];
     const F = settingsFrame();
+    const R = window.__ttShellRetry;
+    let p = null, drop = null;
+    const link = R && (kind === 'offline' || (kind === 'http' && /^50[234]$/.test(e.detail))) ? R.watch(null, (k, was, text) => {
+      if (!p) return;
+      if (p.isConnected === false) { link.stop(); return; }
+      if (k === was) { p.textContent = text; return; }
+      if (k !== 'wait' && was !== 'wait') return;
+      link.stop(); drop();
+      if (k === 'up') retry(); else lazyFailed(label, e, retry);
+    }) : null;
+    const wait = link ? link.text : '';
+    const f = loadFail(label, e);
+    const why = wait || f.text;
+    const title = (wait ? 'Opening ' : 'Could not open ') + label;
+    const fill = (box, back, shut) => {
+      const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = title; box.appendChild(hd);
+      p = document.createElement('div'); p.style.cssText = 'font-size:13px;margin:4px 2px 10px;line-height:1.4';
+      p.textContent = why; box.appendChild(p);
+      const btn = (t, fn, cls) => { const b = document.createElement('button'); b.className = cls || 'c7it'; b.textContent = t; onTap(b, fn); box.appendChild(b); return b; };
+      if (wait) p.setAttribute('role', 'status');
+      else {
+        if (f.help) { const h = document.createElement('div'); h.style.cssText = p.style.cssText; h.textContent = f.help; box.appendChild(h); btn('Send feedback', f.send).setAttribute('data-tt-part', 'load-feedback'); }
+        btn('↻ Try again', () => { drop(); retry(); });
+        if (kind !== 'offline') btn('⟳ Reload', () => { try { location.reload(); } catch (x) {} });
+      }
+      btn(back, shut, 'c7close');
+    };
     const framed = !!(cat && F && typeof F.open === 'function');
     const soloFn = cat && !deskOn() && window.__ttSettingsBox;
     if (framed || typeof soloFn === 'function') {
-      const spec = { title: 'Could not open ' + label, category: cat };
+      const spec = { title: title, category: cat };
       const box = framed ? F.open(spec) : soloFn(spec);
-      const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'Could not open ' + label; box.appendChild(hd);
-      const p = document.createElement('div'); p.style.cssText = 'font-size:13px;margin:4px 2px 10px;line-height:1.4';
-      p.textContent = why; box.appendChild(p);
-      const drop = () => { if (framed && F.back) F.back(); else if (box._page) box._page.remove(); };
-      const btn = (t, fn) => { const b = document.createElement('button'); b.className = 'c7it'; b.textContent = t; onTap(b, fn); box.appendChild(b); return b; };
-      btn('↻ Try again', () => { drop(); retry(); });
-      if (kind !== 'offline') btn('⟳ Reload', () => { try { location.reload(); } catch (x) {} });
-      const cl = document.createElement('button'); cl.className = 'c7close'; cl.textContent = 'Back'; onTap(cl, () => drop());
-      box.appendChild(cl);
+      drop = () => { if (framed && F.back) F.back(); else if (box._page) box._page.remove(); };
+      fill(box, 'Back', () => drop());
       return;
     }
     closeSheet();
+    drop = closeSheet;
     const ov = document.createElement('div'); ov.id = 'termtethersheet'; hookSheetKeyboard(ov); ov.className = 'c7center';
     const box = document.createElement('div'); box.className = 'c7box';
-    const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'Could not open ' + label; box.appendChild(hd);
-    const p = document.createElement('div'); p.style.cssText = 'font-size:13px;margin:4px 2px 10px;line-height:1.4';
-    p.textContent = why;
-    box.appendChild(p);
-    const btn = (t, fn) => { const b = document.createElement('button'); b.className = 'c7it'; b.textContent = t; onTap(b, fn); box.appendChild(b); return b; };
-    btn('↻ Try again', () => { closeSheet(); retry(); });
-    if (kind !== 'offline') btn('⟳ Reload', () => { try { location.reload(); } catch (x) {} });
-    const cl = document.createElement('button'); cl.className = 'c7close'; cl.textContent = 'Close'; onTap(cl, () => { closeSheet(); refocus(); });
-    box.appendChild(cl); ov.appendChild(box);
+    fill(box, 'Close', () => { closeSheet(); refocus(); });
+    ov.appendChild(box);
     ov.addEventListener('mousedown', (ev) => { if (ev.target === ov) closeSheet(); });
     document.body.appendChild(ov);
   }
@@ -1833,7 +2032,6 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   const showFeedback = sheetsEntry('settingsSheets', 'showFeedback', 'Send feedback');
   const showNotifications = sheetsEntry('settingsSheets', 'showNotifications', 'Notifications');
   const showShare = sheetsEntry('settingsSheets', 'showShare', 'Share with');
-  const showUsage = sheetsEntry('settingsSheets', 'showUsage', 'Usage');
   const withInfo = sheetsEntry('settingsSheets', 'withInfo', 'Settings');
   const showAgents = sheetsEntry('telemetrySheets', 'showAgents', 'Agents');
   const showBoxMcp = sheetsEntry('telemetrySheets', 'showBoxMcp', 'Agent access');
@@ -1844,9 +2042,161 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   const showBackup = sheetsEntry('backupSheet', 'showBackup', 'Export and import');
   const showTmux = sheetsEntry('tmuxSheet', 'showTmux', 'tmux');
   const setupWindow = sheetsEntry('telemetrySheets', 'setupWindow', 'collaboration');
-  const showQuickstart = sheetsEntry('quickstartSheet', 'showQuickstart', 'Quick start');
+  const showQuickstart = sheetsEntry('quickstartSheet', 'showQuickstart', 'Feature highlights');
   let _qs = null;
   onRoleChange((o) => { if (o) getJson('/__termtether/quickstart').then((d) => { _qs = d; if (d && d.show) setTimeout(() => loadPart(_SHEETS[0], _SHEETS[1]).then((x) => x.quickstartSheet.showQuickstart(1), quiet), 1500); }, quiet); });
+  let _parts = null;
+  const _partsRan = new Set();
+  let _partResume = {};
+  const readParts = () => getJson('/__termtether/parts').then((d) => {
+    _parts = d && Array.isArray(d.parts) ? d.parts : []; _partsKept = false;
+    if (d && Array.isArray(d.parts)) { dropPartStores(_parts.map((p) => String(p && p.name))); partsSeenSave(_parts); }
+    const now = [];
+    _parts.forEach((p) => { const n = String(p && p.name); if (!_partsRan.has(n)) { _partsRan.add(n); now.push(n); runBoxPart(p); } });
+    return now;
+  }, (e) => { quiet(e); return []; });
+  onRoleChange((o) => { if (o && !_parts) readParts(); });
+  let _partsKept = false;
+  const PARTS_SEEN = 'termtetherPartsSeen', OWNER_SEEN = 'termtetherOwnerSeen', PARTS_CACHE = 'tt-parts-v1';
+  const _whoNow = () => (_K().who ? _K().who() : '');
+  const partCacheUrl = (sri) => 'https://tt.parts/v1/' + encodeURIComponent(String(sri));
+  onRoleAnswer((owner) => {
+    const who = _whoNow();
+    if (!owner) dropPartStores(); else if (who) try { localStorage.setItem(OWNER_SEEN, who); } catch (e) {}
+    if (!_partsKept) return;
+    if (owner) { readParts(); return; }
+    const was = _parts; _parts = null; _partsKept = false;
+    was.forEach((p) => dropPart(String(p && p.name)));
+  });
+  function partsSeenSave(list) {
+    try {
+      const keep = list.map((p) => ({ name: String(p && p.name), pages: (p && Array.isArray(p.pages) ? p.pages : []).map((g) => ({ url: String(g && g.url), sri: String(g && g.sri) })) }));
+      localStorage.setItem(PARTS_SEEN, JSON.stringify(keep));
+      const sris = new Set(); keep.forEach((p) => p.pages.forEach((g) => sris.add(partCacheUrl(g.sri))));
+      if (typeof caches !== 'undefined') caches.open(PARTS_CACHE).then((c) => c.keys().then((ks) => Promise.all(ks.filter((k) => !sris.has(k.url)).map((k) => c.delete(k))))).catch(quiet);
+    } catch (e) { quiet(e); }
+  }
+  function partBytesKeep(sri, buf) {
+    try { if (typeof caches !== 'undefined') caches.open(PARTS_CACHE).then((c) => c.put(partCacheUrl(sri), new Response(buf.slice(0)))).catch(quiet); } catch (e) { quiet(e); }
+  }
+  function partBytesRead(sri) {
+    if (typeof caches === 'undefined') return Promise.reject(lazyErr('http'));
+    return caches.open(PARTS_CACHE).then((c) => c.match(partCacheUrl(sri))).then((r) => { if (!r) throw lazyErr('http'); return r.arrayBuffer(); });
+  }
+  (function partsOffline() {
+    let off = false, seen = null;
+    try { const o = window.__ttOffline; off = !!(o && o.hash && o.who) && localStorage.getItem(OWNER_SEEN) === o.who; seen = off ? JSON.parse(localStorage.getItem(PARTS_SEEN) || 'null') : null; } catch (e) { off = false; }
+    const list = Array.isArray(seen) ? seen : [];
+    try {
+      Object.defineProperty(window, '__ttOfflineParts', { value: Object.freeze(off ? list.flatMap((p) => p.pages.map((g) => Object.freeze({ name: p.name, sri: g.sri }))) : []), writable: false, configurable: false, enumerable: false });
+    } catch (e) { return; }
+    if (!off) return;
+    holdRole();
+    Promise.resolve().then(() => {
+      if (!roleHeld()) return;
+      _parts = list; _partsKept = true;
+      setRole('owner');
+      list.forEach((p) => { const n = String(p && p.name); if (!_partsRan.has(n)) { _partsRan.add(n); runBoxPart(p, true); } });
+    });
+  })();
+  let _partRerun = null;
+  function partSettingSaved(key, on) {
+    if (!Array.isArray(_parts)) return Promise.resolve();
+    const owns = (p) => p && Array.isArray(p.settings) && p.settings.some((s) => s && s.key === key);
+    return readParts().then((now) => {
+      const p = (_parts || []).find(owns);
+      if (!p) return null;
+      const name = String(p.name);
+      if (!on) { dropPart(name); return null; }
+      if (now.indexOf(name) >= 0 || _partViews.some((v) => v.name === name) || _partRerun === name) return null;
+      _partRerun = name;
+      return runBoxPart(p).then(() => { if (_partRerun === name) _partRerun = null; });
+    });
+  }
+  const _partGen = {};
+  function dropPartStores(keep) {
+    if (!Array.isArray(keep)) Object.keys(_partGen).forEach(dropPart);
+    return _K().dropKept ? _K().dropKept(keep) : Promise.resolve([]);
+  }
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key !== OWNER_SEEN || e.newValue !== null) return;
+    dropPartStores();
+    _parts = null; _partsRan.clear(); _partResume = {};
+    askRoleAgain().then((o) => { if (o && !_parts && _whoNow()) readParts(); }).catch(quiet);
+  });
+  function runBoxPart(p, fromDevice) {
+    const name = String(p && p.name), gen = _partGen[name] = (_partGen[name] || 0) + 1;
+    const skip = (!fromDevice && _partResume[name]) || [], done = [];
+    delete _partResume[name];
+    return (p && Array.isArray(p.pages) ? p.pages : []).reduce((prev, g) => prev.then(() => skip.indexOf(String(g && g.sri)) >= 0 || Promise.resolve().then(() => {
+      if (String(g && g.url).indexOf('/__termtether/p/' + name + '/')) throw lazyErr('http');
+      return (_imeOffOrigin && !fromDevice ? _awaitCtrlReady(8000) : 0);
+    }).then(() => (fromDevice ? partBytesRead(g.sri) : imeBoxFetch(g.url, _imeOffOrigin, window).then((r) => r.arrayBuffer()))).then((buf) => sri256(buf).then((h) => new Promise((ok, no) => {
+      if (h !== g.sri) return no(lazyErr('changed'));
+      if (!fromDevice) partBytesKeep(g.sri, buf);
+      const b = URL.createObjectURL(new Blob([buf], { type: 'text/javascript' })), s = document.createElement('script');
+      s.src = b;
+      s.onload = () => { URL.revokeObjectURL(b); s.remove(); ok(); };
+      s.onerror = () => { URL.revokeObjectURL(b); s.remove(); no(lazyErr('run')); };
+      document.head.appendChild(s);
+    }))).then(() => { done.push(String(g && g.sri)); })), Promise.resolve()).then(() => {
+      const f = (window.__ttTbParts || {})['part:' + name];
+      if (typeof f === 'function') f(partApi(name, gen));
+    }).catch((e) => { if (fromDevice) { _partsRan.delete(name); _partResume[name] = done; } quiet(e); });
+  }
+  const partApi = (name, gen) => {
+    const cur = () => _partGen[name] === gen;
+    return Object.create(_tbApi, {
+      partView: { value: (o) => cur() && partView(name, o) },
+      onPartEvent: { value: (f) => (cur() ? onPartEvent(name, f) : () => {}) },
+      onPartDrop: { value: (f) => { if (cur() && typeof f === 'function') (_partStop[name] = _partStop[name] || []).push(f); } },
+      isCurrent: { value: cur },
+      partSettingSaved: { value: undefined },
+    });
+  };
+  const _partViews = [], _partViewSubs = [], _partHear = {}, _partStop = {};
+  const partListed = (name) => Array.isArray(_parts) && _parts.some((p) => p && p.name === name);
+  const inertOk = () => { try { const H = window.HTMLElement; return !!(H && H.prototype && 'inert' in H.prototype); } catch (e) { return false; } };
+  const partIcon = (i) => { const n = (window.__ttShellIcons || {}).names; return Array.isArray(n) && n.indexOf(i) >= 0 ? i : 'more'; };
+  function partView(name, o) {
+    name = String(name); o = o || {};
+    if (!partListed(name) || !Object.prototype.hasOwnProperty.call(window.__ttShellViews || {}, name) || _partViews.some((v) => v.name === name)) return false;
+    _partViews.push({ name, title: String(o.title || name).slice(0, 40), icon: partIcon(o.icon), ...(o.full === true && inertOk() ? { full: true } : {}) });
+    _partViewSubs.slice().forEach((f) => { try { f(_partViews.slice()); } catch (e) {} });
+    return true;
+  }
+  function dropPart(name) {
+    const stop = _partStop[name] || [];
+    delete _partStop[name]; delete _partResume[name];
+    _partGen[name] = (_partGen[name] || 0) + 1;
+    stop.forEach((f) => { try { f(); } catch (e) {} });
+    delete _partHear[name];
+    try { if (window.__ttShellViews) delete window.__ttShellViews[name]; } catch (e) {}
+    const i = _partViews.findIndex((v) => v.name === name);
+    if (i < 0) return;
+    _partViews.splice(i, 1);
+    _partViewSubs.slice().forEach((f) => { try { f(_partViews.slice()); } catch (e) {} });
+  }
+  function onPartViews(f) {
+    if (typeof f !== 'function') return;
+    _partViewSubs.push(f);
+    if (_partViews.length) try { f(_partViews.slice()); } catch (e) {}
+  }
+  function onPartEvent(name, f) {
+    name = String(name);
+    if (!partListed(name) || typeof f !== 'function') return () => {};
+    const l = _partHear[name] = _partHear[name] || [];
+    l.push(f);
+    return () => { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); };
+  }
+  function partEvent(what, fields) {
+    const l = typeof what === 'string' && Object.prototype.hasOwnProperty.call(_partHear, what) ? _partHear[what] : null;
+    if (!l) return;
+    const ev = {};
+    for (const k of Object.keys(fields || {})) if (k !== 'type') ev[k] = fields[k];
+    ev.what = what;
+    l.slice().forEach((f) => { try { f(Object.assign({}, ev)); } catch (e) {} });
+  }
   function loadFwdSheet() {
     if (window.__ttFwdSheet) return Promise.resolve(window.__ttFwdSheet);
     return loadPart(_SHEETS[0], _SHEETS[1]).then(() => {
@@ -1905,7 +2255,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   const feedbackUi = viaSettingsUi('Send feedback', () => showFeedback());
 
   const {
-    hintRestorableDraft, pruneStaleDrafts, saveDraft, showCompose, showTalk,
+    dockCompose, hintRestorableDraft, pruneStaleDrafts, saveDraft, showCompose, showTalk,
   } = window.__ttTbParts.compose(_tbApi);
 
   function onTap(el, fn) {
@@ -1925,11 +2275,13 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   }
 
   function twoTap(btn, armedLabel, hint, doIt) {
-    const orig = btn.textContent; let armed = false, t = null;
+    const tgt = btn._ttLabel || btn;
+    const orig = tgt.textContent; let armed = false, t = null;
+    const arm = (on) => { armed = on; tgt.textContent = on ? armedLabel : orig; if (btn.classList) btn.classList.toggle('c7armed', on); };
     onTap(btn, () => {
-      if (armed) { armed = false; clearTimeout(t); btn.textContent = orig; doIt(); return; }
-      armed = true; btn.textContent = armedLabel; if (hint) toast(hint);
-      t = setTimeout(() => { armed = false; btn.textContent = orig; }, 3000);
+      if (armed) { clearTimeout(t); arm(false); doIt(); return; }
+      arm(true); if (hint) toast(hint);
+      t = setTimeout(() => arm(false), 3000);
     });
   }
 
@@ -2004,13 +2356,15 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     browseFiles(path);
   }
   function hookNotifEvents() {
-    if (!onBoxOrigin) try {
+    if (!window.__TT_SIGNAL_HOST) try {
       const es = new EventSource('/__termtether/events');
       es.onmessage = (e) => {
         let d; try { d = JSON.parse(e.data); } catch (x) { return; }
         if (d.type === 'snapshot') setNotifBadge(d.notifCount || (d.notifs ? d.notifs.length : 0));
         else if (d.type === 'notifs') setNotifBadge(d.count || 0);
         else if (d.type === 'openfiles') onOpenFiles(d.path, d.session);
+        else if ((d.type === 'chat' || d.type === 'social') && window.__ttChat) window.__ttChat.push(d);
+        else if (d.type === 'part-event') partEvent(d.what, d);
         if ((d.type === 'event' || d.type === 'notifs') && _store && _store.wanted()) _store.soon();
       };
     } catch (e) {}
@@ -2019,14 +2373,51 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       if (mb && mb.listenEvents) mb.listenEvents((ev) => {
         if (ev.what === 'openfiles') onOpenFiles(ev.path, ev.session);
         else if (ev.what === 'event' && _store && _store.wanted()) _store.soon();
+        else if (ev.part) partEvent(ev.what, ev.part);
       });
     } catch (e) {}
     try {
       const mb = window.__ttMultibox;
       if (mb && mb.listenAlerts) mb.listenAlerts((a) => { if (typeof a.total === 'number') setNotifBadge(a.total); if (_store && _store.wanted()) _store.soon(); });
     } catch (e) {}
-    loadRole().then((o) => { if (o) liveJson('/__termtether/notifs').then((d) => setNotifBadge(d.count || 0)).catch(() => {}); });
+    whenRole((o) => { if (o) liveJson('/__termtether/notifs').then((d) => setNotifBadge(d.count || 0)).catch(() => {}); });
+    whenRole((o) => { if (o && window.__ttChatPresence) window.__ttChatPresence.start(); });
+    loadRole().then(() => { applyLoadStrip(); onRoleChange(() => { applyLoadStrip(); }); }).catch(quiet);
   }
+
+  const LOAD_STRIP_KEY = 'termtetherLoadStrip';
+  function loadStripPref() {
+    const ok = (v) => v === 'mid' || v === 'side' || v === 'off';
+    try { const q = new URLSearchParams(location.search).get('loadstrip'); if (ok(q)) return q; } catch (e) {}
+    let v = null; try { v = localStorage.getItem(LOAD_STRIP_KEY); } catch (e) {}
+    if (v === 'off' || (!ok(v) && v !== 'on' && (window.innerWidth || 0) < 600)) return 'off';
+    return loadStripAt();
+  }
+  function loadStripState() { const s = window.__ttLoadStrip; return s ? s.state() : 'unloaded'; }
+  let _loadStripCb = null;
+  function applyLoadStrip(onState) {
+    if (onState) _loadStripCb = onState;
+    const at = loadStripPref(), s = window.__ttLoadStrip;
+    if (at === 'off' || !ownerUiShows('loadStrip', _isOwner)) { if (s) s.stop(); return Promise.resolve(false); }
+    return loadPart('load-strip.js', []).then(() => {
+      window.__ttLoadStrip.start({ at, settings: openLoadSettings, onState: (st) => { if (_loadStripCb) try { _loadStripCb(st); } catch (e) {} } });
+      return true;
+    }, (e) => { quiet(e); return false; });
+  }
+  function openLoadSettings(n) {
+    if (!n) showSettings();
+    const f = window.__ttOpenSettingsSection;
+    if (typeof f !== 'function') { if ((n | 0) < 30) setTimeout(() => openLoadSettings((n | 0) + 1), 100); return; }
+    f('box');
+    const r = document.querySelector('[data-ttid="loadStrip"]');
+    if (r && r.scrollIntoView) r.scrollIntoView({ block: 'center' });
+  }
+  function setLoadStrip(v, onState) {
+    if (v) try { localStorage.setItem(LOAD_STRIP_KEY, v); } catch (e) {}
+    return applyLoadStrip(onState);
+  }
+  function loadStripAt() { let v = null; try { v = localStorage.getItem(LOAD_STRIP_KEY + 'Placed'); } catch (e) {} return v === 'mid' ? 'mid' : 'side'; }
+  function saveLoadStripAt(v) { try { localStorage.setItem(LOAD_STRIP_KEY + 'Placed', v === 'mid' ? 'mid' : 'side'); } catch (e) {} }
 
   function rebuildRows(barEl) {
     const bar = barEl || document.getElementById('termtetherbar'); if (!bar) return;
@@ -2062,13 +2453,14 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   }
 
   const _shellApi = {
-    toast, refocus, closeSheet, editSheet, cmd, onTap,
+    toast, refocus, closeSheet, editSheet, paneAct, onTap,
     fit: () => { try { window.term && window.term.fit && window.term.fit(); } catch (e) {} },
-    menu: (x, y, items) => { if (_openMenu) _openMenu(x, y, items); },
+    menu: (x, y, items, opts) => { if (_openMenu) _openMenu(x, y, items, opts); },
     onConn: (fn) => { try { const c = window.__termtetherConn; if (c && c.subscribe) return c.subscribe(fn); } catch (e) {} return () => {}; },
     serverVersion: () => liveJson('/__termtether/server-version'),
     showUpdates: () => (ownerUiShows('updates', isOwnerUi()) ? updatesUi() : ownerOnlyToast()),
     showCompose: () => showCompose(),
+    dockCompose: (o) => dockCompose(o),
     loadFwd: () => loadFwdSheet(),
     showTalk: showTalk,
     onVoice: (fn) => {
@@ -2081,6 +2473,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     },
     showFeedback: () => (ownerUiShows('feedback', isOwnerUi()) ? feedbackUi() : ownerOnlyToast()),
     isOwner: () => isOwnerUi(),
+    onPartViews: (fn) => onPartViews(fn),
     toggleKeys: () => _toggleDeskKeys && _toggleDeskKeys(),
     keysOn: () => !!_deskKeys,
     confirmCloses: () => confirmCloses(),
@@ -2088,6 +2481,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     ackRestoreAlarm: (key) => postBody('/__termtether/restore-alarm', { key }),
     saveGapRetry: () => postBody('/__termtether/restore-alarm', { action: 'save-gap-retry' }),
     dismissSaveGap: (key) => postBody('/__termtether/restore-alarm', { action: 'save-gap-dismiss', key }),
+    reinstallHooks: () => postBody('/__termtether/server-update', {}),
     termNotice: () => getJson('/__termtether/term-notice'),
     loadWindows: () => winsLoad(),
     loadNames: () => winsReq('?names=1').then((d) => ({ ok: true, names: !!(d && d.names), windows: (d && d.windows) || [], sessions: (d && d.sessions) || [] }))
@@ -2099,8 +2493,10 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     clearNotif: (win) => { bootDrop('/__termtether/notifs'); return fetch('/__termtether/notifs?op=clear&win=' + encodeURIComponent(win), { method: 'POST', cache: 'no-store' }).catch(() => {}); },
     myWs: () => _myWs,
     setMyWs: (s) => setMyWs(s),
-    switchWin: (target, session, done) => switchWindowNow(target, () => { setMyWs(session); if (done) done(); }),
+    switchWin: (target, session, done, pane) => switchWindowNow(target, () => { setMyWs(session); if (done) done(); }, pane),
     winAct: (op, tgt, extra, retry) => winAct(op, tgt, extra, retry),
+    hookSheetKeyboard: (ov) => hookSheetKeyboard(ov),
+    newWindowChoices: () => winAct('choices', '', ''),
     moveWindow: (tgt, idx, name, fromWs, sessions) => moveWindow(tgt, idx, name, fromWs, sessions),
     openWinNewWindow: (s, i) => openWinNewWindow(s, i),
     openWsTab: (ws) => { const u = ttBoxUrl('?arg=' + encodeURIComponent(ws)); try { window.open(u, '_blank', 'noopener'); } catch (e) { location.href = u; } toast('Opening ' + ws + ' in a new tab'); },
@@ -2126,7 +2522,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     },
     copyText: (t) => { writeClip(t); toast('Copied'); },
     openPath: (fp, where) => fetch('/__termtether/open?path=' + encodeURIComponent(fp) + '&where=' + encodeURIComponent(where) + wsHint('ws') + cidP(), { method: 'POST', cache: 'no-store' })
-      .then((r) => r.json().catch(() => ({})).then((d) => (r.ok && d && d.ok) ? d : { ok: false, error: (d && d.error) || ('http ' + r.status) }))
+      .then((r) => r.json().catch(() => ({})).then((d) => (r.ok && d && d.ok) ? d : { ok: false, error: notReached(r, d) || (d && d.error) || ('http ' + r.status) }))
       .catch(() => ({ ok: false, error: 'box unreachable' }))
       .then((d) => { if (d.ok) refocus(); else toast('Could not open: ' + d.error); return d; }),
     fsop: (b) => fsPost('/__termtether/fsop', 'application/json', JSON.stringify(b)),
@@ -2142,9 +2538,10 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     editSnippet: (title, label, text, onSave) => editSnippet(title, label, text, onSave),
     settingsRows: (item, onlyId) => settingsRows(item, onlyId),
     loadSettingsUi: () => loadSettingsUi(),
+    loadFail: (label, e) => loadFail(label, e),
     onTheme: (fn) => onThemeChange(fn),
     onRole: (fn) => onRoleChange(fn),
-    paneKill: () => { cmd('x'); setTimeout(() => key('y\r'), 200); refocus(); },
+    paneKill: () => paneAct('kill'),
     paneBreak: () => breakPaneOut(),
     paneJoin: () => showPaneJoin(),
     panePull: () => showPanePull(),
@@ -2163,7 +2560,8 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
 
   function build() {
     if (document.getElementById('termtetherbar')) return;
-    if (!document.getElementById('termtetherbarcss')) { const style = document.createElement('style'); style.id = 'termtetherbarcss'; style.textContent = CSS; document.head.appendChild(style); }
+    if (!document.getElementById('termtetherbarcss')) { const style = document.createElement('style'); style.id = 'termtetherbarcss'; style.textContent = CSS.replace(/#termtethercompose/g, ':is(#termtethercompose,.ttcompose)');
+      document.head.appendChild(style); }
     const bar = document.createElement('div'); bar.id = 'termtetherbar';
     const grip = document.createElement('div'); grip.className = 'c7grip'; grip.innerHTML = '<span class="c7wm">termtether</span> <span class="c7wmst" style="color:var(--ttdim)">·</span>';
     const rowT = document.createElement('div'); rowT.className = 'c7row';
@@ -2175,10 +2573,14 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       const S = window.__ttShell;
       if (S && S.createStore) {
         _store = S.createStore(_shellApi);
+        const sw = _store.switched;
+        _store.switched = function (t, o) { if (!(o && o.link)) _linkSeq++; return sw.apply(this, arguments); };
+        try { if (S.mountFull) S.mountFull(_shellApi, _store); } catch (e) {}
         if (S.mountDesktop) _shell = S.mountDesktop(_shellApi, _store);
         if (S.mountPhone) _phone = S.mountPhone(_shellApi, _store);
       }
     } catch (e) { _shell = null; _phone = null; }
+    try { const mbx = window.__ttMultibox; if (_store && mbx && mbx.followTitle) mbx.followTitle(_store, Mo, () => _myWs); } catch (e) {}
     try { if (window.__ttShell && window.__ttShell.mountRestore) window.__ttShell.mountRestore(_shellApi); } catch (e) {}
     rebuildRows(bar);
     _gripBadge = document.createElement('div'); _gripBadge.className = 'c7gripnotif'; _gripBadge.style.display = 'none';
@@ -2204,11 +2606,12 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       if (document.getElementById('termtethercompose') || document.getElementById('termtethersheet')) return 0;
       return Math.round(kbInset());
     };
+    let _kbFold = null, _kbFoldH = 0;
     let _resKb = 0;
     function reserve(force) {
       const tc = document.getElementById('terminal-container'); if (!tc) return;
       if (desk) { measureKeys(); return; }
-      const h = bar.classList.contains('collapsed') ? gripStripHeight(bar) : bar.offsetHeight;
+      const h = _kbFold !== null ? _kbFoldH : bar.classList.contains('collapsed') ? gripStripHeight(bar) : bar.offsetHeight;
       const sheet = document.getElementById('termtethercompose');
       const onDesk = document.documentElement.classList.contains('tt-desk');
       let kb = kbOwnInset();
@@ -2221,7 +2624,19 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       if (force !== 'sheet') setTimeout(fitTerm, 60);
     }
     function saveBarPref() { try { localStorage.setItem('termtetherBarCollapsed', bar.classList.contains('collapsed') ? '1' : '0'); } catch (e) {} }
-    onTap(grip, () => { bar.classList.toggle('collapsed'); reserve(); updateGripBadge(); saveBarPref(); });
+    const kbFold = () => {
+      const up = !desk && document.documentElement.classList.contains('tt-dockkb');
+      if (up === (_kbFold !== null)) return;
+      if (up) {
+        _kbFoldH = bar.classList.contains('collapsed') ? gripStripHeight(bar) : bar.offsetHeight;
+        _kbFold = bar.classList.contains('collapsed'); bar.classList.add('collapsed');
+      } else { bar.classList.toggle('collapsed', _kbFold); _kbFold = null; }
+      reserve(); updateGripBadge();
+    };
+    const foldHeld = (v) => { if (_kbFold === null) return false; _kbFold = !!v; return true; };
+    bar._foldHeld = foldHeld;
+    try { new MutationObserver(kbFold).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] }); } catch (e) {}
+    onTap(grip, () => { bar.classList.toggle('collapsed'); foldHeld(bar.classList.contains('collapsed')); reserve(); updateGripBadge(); saveBarPref(); });
     _reserveBar = reserve;
     window.__ttSaveBarPref = saveBarPref;
 
@@ -2332,9 +2747,10 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
   let _oscGesture = null;
 
   const {
-    _paths, clipText, dropKeyboard, inUI, linkHitAt, navigateLink, openLinkHit, oscLinkTarget, oscRangeText,
+    _paths, cellAt, clipText, dropKeyboard, inUI, linkHitAt, navigateLink, openLinkHit, oscLinkTarget, oscRangeText,
     safeOpenUrl,
   } = window.__ttTbParts.links(_tbApi);
+  try { if (window.__ttWheel) window.__ttWheel.install({ send, cellAt, cid: () => _cid, quiet }); } catch (e) { quiet(e); }
 
   function paneGapNeedsFocus(target, coarse) {
     if (coarse) return false;
@@ -2558,6 +2974,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
         if (document.getElementById('termtethercompose')) return;
         if (t && t.closest && t.closest('#termtethercard')) return;
         if (t && t.__termtetherKbOn) return;
+        if (t && t.matches && t.matches('[data-tt-part=compose]')) return;
         if (t && t.setAttribute) { try { t.setAttribute('inputmode', 'none'); } catch (e) {} }
         if (t && t.blur) t.blur();
       } catch (e) {}
@@ -2643,7 +3060,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       if (!window.__ttIme) {
         window.__ttIme = S.createImeShim({ doc: document,
           send: (b) => { _imeOwn = true; try { return key(b); } finally { _imeOwn = false; } },
-          paste: (t) => { const x = window.term; if (x && x.paste) x.paste(t); else key(t); },
+          paste: (t) => termPaste(t),
           fetchState: () => imeBoxFetch('/__termtether/ime-state?cid=' + encodeURIComponent(_cid), _imeOffOrigin, window) });
       }
       imeApply();
@@ -2682,21 +3099,41 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
 
   function deepLinkSelect(win, stale, play, d) {
     let tries = 0;
-    const again = () => { if (tries++ < 15) d.setTimeout(attempt, 500); else d.toast('Could not open that window'); };
-    const attempt = () => d.switchWindow(win).then((r) => {
+    const over = () => !!d.live && !d.live();
+    const end = () => { if (d.done) d.done(); };
+    const again = () => { if (over()) end(); else if (tries++ < (d.tries || 15)) d.setTimeout(attempt, 500); else { end(); d.toast('Could not open that window'); } };
+    const attempt = () => (over() ? Promise.resolve(end()) : d.switchWindow(win).then((r) => {
       if (!r || !r.ok) return again();
+      end();
+      if (over()) return;
+      if (d.linked) d.linked(win);
       d.refocus();
       if (stale) d.toast('Opened the window; nothing was sent');
       else if (play) d.setTimeout(() => d.readClaude(), 700);
-    }, again).catch(() => {});
-    d.setTimeout(() => { attempt(); if (d.stripUrl) d.stripUrl(); }, 800);
+    }, again)).catch(() => {});
+    d.setTimeout(() => { attempt(); if (d.stripUrl) d.stripUrl(); }, d.wait == null ? 800 : d.wait);
   }
-  (function hookDeepLinkWindow() {
-    let win = '', stale = false, play = false;
-    try { const p = new URLSearchParams(location.search); win = p.get('win') || ''; stale = p.has('k') || p.has('n'); play = p.get('play') === '1'; } catch (e) {}
-    if (!win || !/^[A-Za-z0-9 ._-]{1,60}:\d{1,4}$/.test(win)) return;
+  function openLink(win, stale, play, o) {
+    if (!win || !/^[A-Za-z0-9 ._-]{1,60}:\d{1,4}$/.test(win)) return false;
+    const my = ++_linkSeq, U = window.__ttUiTerm;
     deepLinkSelect(win, stale, play, {
       switchWindow, setTimeout: (f, ms) => setTimeout(f, ms), refocus, readClaude, toast,
+      live: () => my === _linkSeq, done: U && U.pause ? U.pause() : null,
+      linked: (w) => { try { window.__ttDeepLink = { win: w, at: Date.now() }; window.dispatchEvent(new CustomEvent('tt-deep-link', { detail: { win: w } })); } catch (e) {} },
+      ...o,
+    });
+    return true;
+  }
+  (function hookDeepLinkWindow() {
+    try {
+      navigator.serviceWorker.addEventListener('message', (e) => {
+        const d = e && e.data;
+        if (d && d.type === 'tt-win' && openLink(String(d.win || ''), false, d.play === true, { wait: 0, tries: 60 }) && e.ports && e.ports[0]) e.ports[0].postMessage({ type: 'tt-win-ok' });
+      });
+    } catch (e) {}
+    let win = '', stale = false, play = false;
+    try { const p = new URLSearchParams(location.search); win = p.get('win') || ''; stale = p.has('k') || p.has('n'); play = p.get('play') === '1'; } catch (e) {}
+    openLink(win, stale, play, {
       stripUrl: () => { try { const u = new URL(location.href); ['win', 'k', 'n', 'play'].forEach((q) => u.searchParams.delete(q)); history.replaceState(history.state, '', u.pathname + (u.search || '') + u.hash); } catch (e) {} },
     });
   })();
@@ -2765,7 +3202,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     } catch (e) {}
     if (arg) { _myWs = arg; setTabWs(arg); syncWsUrl(arg, true); return; }
     const seed = _myWs;
-    getJson('/__termtether/lastws').then((d) => {
+    getJson('/__termtether/lastws' + cidP().replace('&', '?')).then((d) => {
       if (d && d.ws && _myWs === seed) { _myWs = d.ws; setWs(d.ws); setTabWs(d.ws); syncWsUrl(d.ws, true); }
     }).catch(() => {});
   })();
@@ -2881,7 +3318,10 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     const segs = doc.createElement('div'); segs.className = 'ttlcsegs'; segs.setAttribute('aria-hidden', 'true');
     for (let i = 0; i < 4; i++) { const s = doc.createElement('i'); if (i === 3) s.className = 'busy'; segs.appendChild(s); }
     const stat = doc.createElement('div'); stat.className = 'ttlcstat';
-    el.appendChild(wm); el.appendChild(segs); el.appendChild(stat);
+    const open = doc.createElement('button'); open.type = 'button'; open.className = 'ttlcopen';
+    open.setAttribute('aria-label', 'Show the loading screen'); open.setAttribute('data-tt-part', 'load-details');
+    open.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); try { const c = window.__termtetherConn; if (c && c.peek) c.peek(true); } catch (er) {} });
+    el.appendChild(wm); el.appendChild(segs); el.appendChild(stat); el.appendChild(open);
     return el;
   }
   function clearCompact(doc) {
@@ -2891,7 +3331,7 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
     if (prev) prev.classList.remove('tt-load-host');
   }
   function watchLoading() {
-    let st = { seen: false };
+    let st = { seen: !!window.__ttOffline };
     function paint(treatment, title) {
       const root = document.documentElement;
       const compact = treatment === 'compact';
@@ -2907,14 +3347,17 @@ border:0;border-radius:8px;padding:8px 10px;font:inherit;cursor:pointer;touch-ac
       const slim = host.classList.contains('collapsed') || host.classList.contains('ttstatus');
       el.classList.toggle('ttlc-slim', slim);
       const stat = el.querySelector('.ttlcstat');
-      const text = title || '';
+      const text = /^not reached/i.test(title || '') ? "Can't reach your computer" : title || '';
       if (stat && stat.textContent !== text) stat.textContent = text;
       if (el.parentNode !== host) host.appendChild(el);
     }
+    let relink = false, title = '';
+    const show = () => paint(relink && st.treatment === 'none' ? 'compact' : st.treatment, title);
     function onSnap(s) {
-      st = loadingView(st, s);
-      paint(st.treatment, (s && s.title) || '');
+      st = loadingView(st, s); title = (s && s.title) || '';
+      show();
     }
+    _relink = (on) => { if (on !== relink) { relink = on; show(); } };
     let tries = 0;
     const arm = () => {
       let c = null;

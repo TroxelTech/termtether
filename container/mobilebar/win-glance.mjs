@@ -8,9 +8,10 @@ export function cmdBase(cmd) {
   return String(cmd || '').trim().split(/\s+/)[0].split(/[/\\]/).pop().replace(/^-/, '').toLowerCase();
 }
 
-export function runKind(cmd, hook) {
+export function runKind(cmd, hook, agent) {
   const base = cmdBase(cmd);
   if (SHELLS.has(base)) return 'shell';
+  if (agent) return 'agent';
   if (AGENT_CMD.test(String(cmd || ''))) return 'agent';
   if (hook && hook.state && hook.state !== 'ended') return 'agent';
   if (REMOTE.has(base)) return 'remote';

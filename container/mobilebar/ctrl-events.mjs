@@ -3,6 +3,34 @@ import { eventForGuest } from './owner-guard.mjs';
 export const EVENTS_MIN_GAP_MS = 1000;
 const PATH_MAX = 4096;
 const SESSION_MAX = 200;
+const CHAT_ID_RE = /^[0-9A-Za-z]{1,64}$/;
+const CHAT_NUDGES = new Set(['presence', 'delivered', 'switch']);
+
+export const PART_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+export const PART_RESERVED = Object.freeze(['event', 'openfiles', 'chat', 'part-event']);
+const PART_FIELD_RE = /^[a-z][A-Za-z0-9_]{0,31}$/;
+const PART_FIELDS_MAX = 24;
+const PART_TEXT_MAX = 128;
+
+export function partEventName(what) {
+  return typeof what === 'string' && PART_NAME_RE.test(what) && !PART_RESERVED.includes(what) ? what : '';
+}
+
+export function partEventFields(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const out = {};
+  const keys = Object.keys(obj).filter((k) => k !== 'type' && k !== 'what');
+  if (keys.length > PART_FIELDS_MAX) return null;
+  for (const k of keys) {
+    const v = obj[k];
+    if (!PART_FIELD_RE.test(k)) return null;
+    const ok = v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
+      || (typeof v === 'string' && v.length <= PART_TEXT_MAX);
+    if (!ok) return null;
+    out[k] = v;
+  }
+  return out;
+}
 
 export function parseEventsSub(m) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) return false;
@@ -19,6 +47,19 @@ export function ctrlEventFrame(obj) {
     return { type: 'box-event', what: 'openfiles', path, session };
   }
   if (obj.type === 'event') return { type: 'box-event', what: 'event' };
+  if (obj.type === 'chat') {
+    if (obj.what === 'message') {
+      const from = obj.from;
+      if (!Number.isSafeInteger(from) || from <= 0 || typeof obj.id !== 'string' || !CHAT_ID_RE.test(obj.id)) return null;
+      return { type: 'box-event', what: 'chat', kind: 'message', from, id: obj.id };
+    }
+    return CHAT_NUDGES.has(obj.what) ? { type: 'box-event', what: 'chat', kind: obj.what } : null;
+  }
+  if (obj.type === 'part-event') {
+    const what = partEventName(obj.what);
+    const fields = what ? partEventFields(obj) : null;
+    return fields ? { ...fields, type: 'box-event', what } : null;
+  }
   return null;
 }
 
@@ -58,6 +99,8 @@ export function createCtrlEvents(o = {}) {
     if (!f) return;
     const ownerOnly = guestView(obj) === null;
     if (f.what === 'openfiles') { fan(f, ownerOnly); return; }
+    if (f.what === 'chat') { fan(f, true); return; }
+    if (obj.type === 'part-event') { fan(f, true); return; }
     if (nudgeT) { pendOwnerOnly = pendOwnerOnly && ownerOnly; return; }
     const wait = lastNudge + minGap - now();
     if (wait <= 0) { nudgeNow(ownerOnly); return; }

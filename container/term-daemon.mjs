@@ -150,13 +150,16 @@ export function lingerReport(value, { user = '', isMac = false, pid1 = '' } = {}
 
 const SAFE_USER = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 
-export function doctorFixes({ lingerValue = null, daemonState = '', helpersFixable = false, user = '', cliName = 'termtether', isMac = false, termUnit = 'termtether-term', selfArgv = null } = {}) {
+export function doctorFixes({ lingerValue = null, daemonState = '', helpersFixable = false, hooksFixable = false, hooksOk = null, user = '', cliName = 'termtether', isMac = false, termUnit = 'termtether-term', selfArgv = null } = {}) {
   const fixes = [];
   if (!isMac && String(lingerValue == null ? '' : lingerValue).trim() === 'no' && SAFE_USER.test(user)) {
     fixes.push({ id: 'linger', title: 'Enable linger now?', display: `sudo loginctl enable-linger ${user}`, argv: ['sudo', 'loginctl', 'enable-linger', user], sudo: true });
   }
   if (helpersFixable) {
     fixes.push({ id: 'helpers', title: 'Refresh the helper scripts now?', display: `${cliName} update`, argv: selfArgv ? [...selfArgv, 'update'] : [cliName, 'update'], sudo: false });
+  }
+  if (hooksFixable && !helpersFixable) {
+    fixes.push({ id: 'agent-hooks', title: 'Re-install TermTether\'s agent hooks now?', display: `${cliName} update`, argv: selfArgv ? [...selfArgv, 'update'] : [cliName, 'update'], sudo: false, ...(typeof hooksOk === 'function' ? { check: hooksOk } : {}) });
   }
   if (!isMac && daemonState === 'missing' && /^[A-Za-z0-9_.@-]+$/.test(termUnit)) {
     fixes.push({ id: 'terminal', title: 'Restart the terminal now?', display: `systemctl --user restart ${termUnit}`, argv: ['systemctl', '--user', 'restart', `${termUnit}.service`], sudo: false });
@@ -180,7 +183,9 @@ export async function offerDoctorFixes({ fixes = [], interactive = false, ask, r
     const a = await ask(`  ${f.title} (runs ${f.display}) [Y/n] `);
     const yes = a != null && /^(|y|yes)$/i.test(String(a).trim());
     if (!yes) { out.skipped.push(f.id); print(`  - skipped. To do it later: ${f.display}`); continue; }
-    if (run(f.argv)) { out.ran.push(f.id); print(`  ✓ ${f.display}: done`); }
+    const ran = run(f.argv);
+    if (ran && (!f.check || f.check())) { out.ran.push(f.id); print(`  ✓ ${f.display}: done`); }
+    else if (ran) { out.failed.push(f.id); print(`  ✗ ${f.display}: it ran, but the problem is still there.`); }
     else { out.failed.push(f.id); print(`  ✗ ${f.display}: failed (its error is above). Run it yourself to see why.`); }
   }
   if (out.ran.length) print('  Run doctor again to confirm.');
@@ -217,101 +222,15 @@ export function listenPorts(text) {
   return out;
 }
 
-export const TTYD_PKG_MARKER = ['.config', 'termtether', 'ttyd-pkg.state'];
-export function parseTtydPkgMarker(text) {
-  const lines = String(text == null ? '' : text).split('\n').map((l) => l.trim());
-  return {
-    installedByUs: lines.includes('package_installed_by=termtether') || lines.includes('package_pending_by=termtether'),
-    maskedByUs: lines.includes('unit_masked_by=termtether'),
-  };
+export function distroTtydState({ unit = null, listening = new Set(), ttyds = [] } = {}) {
+  const active = Boolean(unit && /^(active|activating|reloading|deactivating)$/.test(String(unit.ActiveState || '')));
+  const pids = listening.has(TTYD_PKG_PORT) ? ttyds.filter((t) => ttydTcpPort(t.argv) === TTYD_PKG_PORT).map((t) => t.pid) : [];
+  return { on: active || pids.length > 0, unitActive: active, pids };
 }
-
-export function ttydOwnerConfig({ dropIns = [], etcUnitLink = null, unitFiles = [], conffileMd5 = null, defaultMd5 = null, defaultUnreadable = false } = {}) {
-  const out = dropIns.map((p) => `drop-in ${p}`);
-  if (etcUnitLink !== null && etcUnitLink !== '/dev/null') out.push('unit file /etc/systemd/system/ttyd.service');
-  for (const p of unitFiles) if (p && p !== '/dev/null') out.push(`unit file ${p}`);
-  if (/^[0-9a-f]{32}$/.test(String(conffileMd5 || ''))) {
-    if (defaultUnreadable) { /* empty */ } else if (defaultMd5 === null) out.push('/etc/default/ttyd removed');
-    else if (defaultMd5 !== conffileMd5) out.push('/etc/default/ttyd changed from the package\'s copy');
-  }
-  return out;
-}
-
-export function distroTtydState({ unit = null, listening = new Set(), ttyds = [], marker = {}, ownerConfig = [] } = {}) {
-  const active = unit && /^(active|activating|reloading|deactivating)$/.test(String(unit.ActiveState || ''));
-  const masked = unit && unit.LoadState === 'masked';
-  const exists = unit && unit.LoadState && unit.LoadState !== 'not-found';
-  const enabled = Boolean(unit && exists && !masked && /^(enabled|enabled-runtime|linked|linked-runtime|alias)$/.test(String(unit.UnitFileState || '')));
-  const on7681 = listening.has(TTYD_PKG_PORT);
-  const pids = on7681 ? ttyds.filter((t) => ttydTcpPort(t.argv) === TTYD_PKG_PORT).map((t) => t.pid) : [];
-  const state = active || pids.length ? 'on' : on7681 ? 'unknown-listener' : enabled ? 'enabled' : 'off';
-  const installedByUs = Boolean(marker && marker.installedByUs);
-  const maskedByUs = Boolean(marker && marker.maskedByUs);
-  const mainRaw = unit && unit.MainPID != null && String(unit.MainPID) !== '' ? Number(unit.MainPID) : null;
-  const mainPidZero = mainRaw === 0;
-  const mainPid = mainRaw > 0 ? mainRaw : null;
-  const strays = active && mainPid === null && !mainPidZero ? [] : pids.filter((p) => p !== mainPid);
-  const unitOn7681 = mainPidZero ? false : (mainPid === null ? on7681 : pids.includes(mainPid));
-  const ownerManaged = (Boolean(active) || state === 'enabled') && (!installedByUs || ownerConfig.length > 0);
-  return { state, unitActive: Boolean(active), masked: Boolean(masked), exists: Boolean(exists), enabled, pids, strays, on7681: unitOn7681, installedByUs, maskedByUs, ownerConfig: [...ownerConfig], ownerManaged };
-}
-
-const TTYD_PKG_FIX = 'sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service';
 
 export function distroTtydReport(r, { isMac = false } = {}) {
-  const lines = [];
-  if (isMac) return { lines, degraded: false };
-  if (r.state === 'on' && r.ownerManaged) {
-    const why = r.ownerConfig && r.ownerConfig.length ? `owner-managed — your configuration: ${r.ownerConfig.join('; ')}` : 'termtether has no record of installing the ttyd package';
-    lines.push(`  ! distro ttyd: the system ttyd.service is active${r.on7681 ? ` on TCP :${TTYD_PKG_PORT}` : ''} (${why}; termtether leaves it alone).`);
-    lines.push('      It is a root-run ttyd listening on TCP, separate from termtether\'s terminal (a private socket).');
-    lines.push(`      If you do not use it: ${TTYD_PKG_FIX}`);
-    const strays = r.strays || [];
-    if (!strays.length) return { lines, degraded: false };
-    lines.push(`  ✗ distro ttyd: ttyd (pid ${strays.join(', ')}) is listening — a terminal login on TCP :${TTYD_PKG_PORT}.`);
-    lines.push(`      Fix: stop that ttyd (pid ${strays.join(', ')}), and whatever starts it.`);
-    return { lines, degraded: true };
-  }
-  if (r.state === 'on') {
-    const what = r.unitActive
-      ? (r.installedByUs ? 'the system ttyd.service, from the ttyd package termtether installed, is running' : 'the ttyd package\'s own ttyd.service is running')
-      : `ttyd (pid ${r.pids.join(', ')}) is listening`;
-    lines.push(`  ✗ distro ttyd: ${what} — a terminal login on TCP :${TTYD_PKG_PORT}.`);
-    lines.push('      termtether never uses it; its own terminal is on a private socket. It still answers any local');
-    lines.push('      process or account (and a DNS-rebinding web page) with a root-run login prompt.');
-    lines.push(r.exists
-      ? `      Fix: ${TTYD_PKG_FIX}`
-      : `      Fix: stop that ttyd (pid ${r.pids.join(', ')}), and whatever starts it.`);
-    return { lines, degraded: true };
-  }
-  if (r.state === 'unknown-listener') {
-    lines.push(`  ? distro ttyd: something listens on TCP :${TTYD_PKG_PORT}, and no ttyd this account can see owns it`);
-    lines.push(`      (check: sudo ss -ltnp 'sport = :${TTYD_PKG_PORT}')`);
-    return { lines, degraded: false };
-  }
-  if (r.state === 'enabled') {
-    if (r.ownerManaged) {
-      const why = r.ownerConfig && r.ownerConfig.length ? `owner-managed — your configuration: ${r.ownerConfig.join('; ')}` : 'termtether has no record of installing the ttyd package';
-      lines.push(`  ! distro ttyd: the system ttyd.service is enabled but not running (${why}; it starts at the next boot, and termtether leaves it alone).`);
-      lines.push('      It is a root-run ttyd listening on TCP, separate from termtether\'s terminal (a private socket).');
-      lines.push(`      If you do not use it: ${TTYD_PKG_FIX}`);
-      return { lines, degraded: false };
-    }
-    const what = r.installedByUs
-      ? 'the system ttyd.service, from the ttyd package termtether installed, is enabled but not running'
-      : 'the ttyd package\'s own ttyd.service is enabled but not running';
-    lines.push(`  ✗ distro ttyd: ${what} — it starts a terminal login on TCP :${TTYD_PKG_PORT} at the next boot.`);
-    lines.push('      termtether never uses it; its own terminal is on a private socket.');
-    lines.push(`      Fix: ${TTYD_PKG_FIX}`);
-    return { lines, degraded: true };
-  }
-  let note = '';
-  if (r.masked) {
-    note = r.maskedByUs ? ' (ttyd.service is masked by termtether, which installed the ttyd package)' : ' (the package\'s ttyd.service is masked)';
-    if (r.ownerConfig && r.ownerConfig.length) note = `${note.slice(0, -1)}; it has local configuration: ${r.ownerConfig.join('; ')})`;
-  }
-  lines.push(`  ✓ distro ttyd: nothing on TCP :${TTYD_PKG_PORT}${note}`);
-  return { lines, degraded: false };
+  if (isMac || !r || !r.on) return { lines: [], degraded: false };
+  return { lines: [`  · a distro ttyd service is running on 127.0.0.1:${TTYD_PKG_PORT} (not ours).`], degraded: false };
 }
 
 export const TTYD_FLOOR = '1.7.7';
@@ -365,6 +284,30 @@ export function ttydVersionReport({ bin, versionText, floor = TTYD_FLOOR, socket
   }
   lines.push(`  ✓ ttyd ${v} [${bin}] (floor ${floor})`);
   return { lines, degraded: false };
+}
+
+export function parseTermShow(text) {
+  const t = String(text ?? '');
+  const pid = /^MainPID=(\d+)$/m.exec(t);
+  const path = /^ExecStart=\{ path=([^ ;]+) /m.exec(t);
+  return { pid: pid ? Number(pid[1]) : null, path: path ? path[1] : null };
+}
+
+export function runningTtydReport({ pid = null, path = null, bin = null, same = null, previous = false, termUnit = 'termtether-term', cliName = 'termtether', isMac = false } = {}) {
+  const back = previous && !isMac ? [
+    '  ! running ttyd: an update put the terminal back on its previous ttyd, because the new one did not come up.',
+    `      The next release's update tries the new one again. To try now: TT_ALLOW_DOWNGRADE=1 ${cliName} update`,
+  ] : [];
+  const say = (...lines) => ({ lines: [...lines, ...back], degraded: false });
+  if (isMac || !bin || pid === 0) return say();
+  if (pid == null) return say(`  ? running ttyd: could not ask systemd which process ${termUnit} runs`);
+  if (path && path !== bin) return say(`  · running ttyd: a local override makes ${termUnit} run ${path}, not ${bin}`);
+  if (same == null) return say(`  ? running ttyd: could not compare the running terminal (pid ${pid}) with ${bin}`);
+  if (same) return say(`  ✓ running ttyd: the terminal (pid ${pid}) runs that file`);
+  return say(
+    `  ! running ttyd: the terminal (pid ${pid}) still runs a different ttyd than the one on disk [${bin}].`,
+    `      Fix: systemctl --user restart ${termUnit}   (tmux sessions keep running; open terminals reconnect)`,
+  );
 }
 
 export function prereqReport({ hasTerminal, tmux, ttydBin, ttydExists, cliName = 'termtether', base = 'termtether.io' } = {}) {

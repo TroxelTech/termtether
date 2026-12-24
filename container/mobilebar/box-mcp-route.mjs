@@ -127,6 +127,12 @@ export async function snapshotFs({ files = [], probes = [], maxBytes = MAX_CONFI
   };
 }
 
+export function hooksView(checks) {
+  const STATES = new Set(['ok', 'missing', 'replaced', 'unreadable']);
+  return (Array.isArray(checks) ? checks : []).filter((r) => r && STATES.has(r.state))
+    .map((r) => ({ harness: r.harness, state: r.state, changed: r.changed === true }));
+}
+
 function cliProbes(clis, { home, env }) {
   const dirs = [...String((env && env.PATH) || '').split(delimiter).filter(Boolean), join(home, '.local', 'bin')];
   return clis.flatMap((cli) => dirs.map((d) => join(d, cli)));
@@ -148,16 +154,20 @@ export function createBoxMcpRoute(deps = {}) {
     let siteText = null;
     if (configDir) { try { siteText = await nodeFs.promises.readFile(join(configDir, 'site.env'), 'utf8'); } catch { /* empty */ } }
     const off = install.offSwitch({ configDir, siteText });
+    const harnesses = typeof register.agentHooksCheck === 'function' ? register.HOOK_HARNESSES : [];
     const fs = await snapshotFs({
-      files: register.AGENT_CLIS.map((c) => register.configFile(c, { home, env })),
-      probes: cliProbes(register.AGENT_CLIS, { home, env }),
+      files: [...register.AGENT_CLIS.map((c) => register.configFile(c, { home, env })),
+        ...harnesses.flatMap((h) => [register.hookFile(h, home, env), register.hookRecordFile(h, home, env)])],
+      probes: [...cliProbes(register.AGENT_CLIS, { home, env }), ...harnesses.map((h) => register.hookRoot(h, home, env))],
       maxBytes: deps.maxConfigBytes || MAX_CONFIG_BYTES,
     });
     const registrations = register.registrationStatus({ home, product, env, fs });
     const status = shipped && !off
       ? (await replayRun((run) => install.boxMcpStatus({ platform, home, product, configDir, cliName: cli, uid: deps.uid, run, registrations, siteText }), runAsync)).state
       : null;
-    return boxMcpView({ cli, shipped, off, status, registrations, agentClis: register.AGENT_CLIS, hint: install.registerHint(cli) });
+    const view = boxMcpView({ cli, shipped, off, status, registrations, agentClis: register.AGENT_CLIS, hint: install.registerHint(cli) });
+    const hooks = hooksView(harnesses.map((h) => register.agentHooksCheck(h, { home, env, fs })));
+    return hooks.length ? { ...view, hooks } : view;
   }
 
   return async function serveBoxMcp(req, res) {

@@ -1,10 +1,12 @@
 import { requestIsOwner, eventFrames, callerIsOwner } from './owner-guard.mjs';
 import { alertSummary } from './alert-feed.mjs';
 
+export const METRICS_STREAMS_MAX = 8;
+
 export function createEventBus(d) {
   const {
     sseClients, serveWindowsData, pruneNotifsWith, notifList, autoModeOn, readAutoSums, liveSessions, ownerSubs,
-    alerts = null, events = null, JSON_HEADERS,
+    alerts = null, events = null, metrics = null, JSON_HEADERS,
   } = d;
   const logStr = d.logStr || String;
   const logNum = d.logNum || String;
@@ -18,6 +20,7 @@ export function createEventBus(d) {
   }
 
   if (events) events.owner((subject) => callerIsOwner({ relayed: true, subject, owners: ownerSubs() }));
+  if (metrics) metrics.owner((subject) => callerIsOwner({ relayed: true, subject, owners: ownerSubs() }));
 
   if (alerts) {
     alerts.source(async () => {
@@ -51,5 +54,25 @@ export function createEventBus(d) {
     req.on('close', () => { sseClients.remove(res); if (untrack) untrack(); });
   }
 
-  return { serveEvents, sseBroadcast };
+  let metricsStreams = 0;
+  function serveMetrics(req, res) {
+    if (req.method !== 'GET') { res.writeHead(405, { ...JSON_HEADERS, allow: 'GET' }); return res.end('{"ok":false,"error":"method"}'); }
+    if (!metrics) { res.writeHead(404, JSON_HEADERS); return res.end('{"ok":false,"error":"no metrics"}'); }
+    const owner = () => requestIsOwner(req, ownerSubs());
+    if (!owner()) { res.writeHead(403, JSON_HEADERS); return res.end('{"ok":false,"error":"owner-only"}'); }
+    if (metricsStreams >= METRICS_STREAMS_MAX) { res.writeHead(503, { ...JSON_HEADERS, 'retry-after': '5' }); return res.end('{"ok":false,"error":"too many metrics streams"}'); }
+    metricsStreams++;
+    const detail = /(?:^|[?&])detail=1(?:&|$)/.test(String(req.url || '').split('?')[1] || '');
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    res.write('retry: 5000\n\n');
+    const sub = metrics.subscribe((f) => { try { res.write('data: ' + JSON.stringify(f) + '\n\n'); } catch (e) {} }, '', { detail, ownerCheck: owner });
+    let done = false;
+    const end = () => { if (done) return; done = true; metricsStreams--; sub.close(); };
+    const untrack = (req.socket && req.socket._ttTls && req._ttSubject)
+      ? liveSessions.track({ kind: 'sse', sub: req._ttSubject, iat: req._ttIat, close: () => { end(); try { res.end(); } catch (e) {} } })
+      : null;
+    req.on('close', () => { end(); if (untrack) untrack(); });
+  }
+
+  return { serveEvents, sseBroadcast, serveMetrics };
 }

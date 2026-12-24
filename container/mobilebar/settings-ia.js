@@ -7,8 +7,8 @@
     { id: 'overview', title: 'Overview', kind: 'overview', icon: 'overview',
       blurb: 'How this TermTether is set up, and anything worth a second look.', summary: '', groups: [
       { id: 'start', title: 'Getting started', items: [
-        { id: 'quickStart', kind: 'slot', gate: 'boxSettings', slot: 'quick-start', label: 'Quick start',
-          desc: 'A two-minute tour of the basics.' },
+        { id: 'quickStart', kind: 'slot', gate: 'boxSettings', slot: 'quick-start', label: 'Feature highlights',
+          desc: 'What this TermTether can do, with a switch or a link for each.' },
       ] },
     ] },
     { id: 'box', title: 'TermTether', icon: 'tt',
@@ -29,14 +29,24 @@
       { id: 'agents', title: 'AI agents', desc: 'Let coding agents on this machine see and use TermTether.', items: [
         { id: 'boxMcp', kind: 'boxMcp', gate: 'boxMcp', label: 'Agent access',
           desc: 'Agents can read panes and send you notifications.' },
+        { id: 'agentHooks', kind: 'agentHooks', gate: 'boxMcp', label: 'Agent hooks',
+          desc: 'TermTether\'s hooks in each agent\'s settings tell it when the agent is working or waiting.' },
         { id: 'agents', kind: 'agents', gate: 'agents', label: 'Installed agents',
           desc: 'The audit log of what agents did on this machine.' },
         { id: 'channels', kind: 'channels', gate: 'channels', label: 'Agent channels',
           desc: 'Collaboration channels with other TermTethers, and their transcripts. Read only.' },
       ] },
+      { id: 'load', title: 'Machine load', desc: 'Tiny live graphs of CPU, memory, load and network in the toolbar, from a Netdata agent: this machine\'s, or the one at the address you set.', items: [
+        { id: 'loadStrip', kind: 'loadStrip', gate: 'loadStrip', label: 'Machine load strip',
+          desc: 'On this device. Off by default on a narrow phone. Reads a Netdata agent, on this machine unless you set another address.' },
+      ] },
       { id: 'forwards', title: 'HTTP Forwarding', desc: 'Open web apps running on this machine from anywhere, privately.', items: [
         { id: 'forwards', kind: 'forwards', gate: 'forwards', label: 'HTTP Forwarding',
           desc: 'Local ports this machine serves at a private link. For example localhost:3000.' },
+      ] },
+      { id: 'experimental', title: 'Experimental', desc: 'Features still being tried. Each is off until you turn it on.', items: [
+        { id: 'partSettings', kind: 'partSettings', gate: 'partSettings', label: 'Experimental features',
+          desc: 'Only on dev builds. Applies to everyone on this TermTether.' },
       ] },
       { id: 'backup', title: 'Backup & restore', desc: 'Move your settings, snippets and HTTP forwards to another TermTether.', items: [
         { id: 'backup', kind: 'backup', gate: 'boxSettings', wide: true, label: 'Export / import',
@@ -45,35 +55,42 @@
       { id: 'machine', title: 'Sessions & sync', desc: 'Stored on this TermTether, the same from every device.', items: [
         { id: 'boxSettings', kind: 'boxSettings', gate: 'boxSettings', label: 'Sessions & sync',
           desc: 'Restore sessions at boot and the shell hook that shows failed commands in Workspaces.' },
-        { id: 'boxSync', kind: 'boxKey', key: 'sync.enabled', gate: 'boxSettings', label: 'Sync trusted people across your boxes',
-          desc: 'Keep the GitHub accounts you trust or block the same on all your machines that have this on. Off by default. Add or remove a machine with termtether sync in its terminal.' },
+        { id: 'boxSync', kind: 'socialLink', gate: 'boxSettings', label: 'Sync trusted people',
+          desc: 'On and off are in Social.' },
       ] },
     ] },
-    { id: 'account', title: 'Security & sharing', icon: 'sec',
-      blurb: 'Who can reach this TermTether, and how you know it is really yours.',
-      summary: 'Who can reach this machine', groups: [
+    { id: 'account', title: 'Security', icon: 'sec',
+      blurb: 'How you know this TermTether is really yours, and how to stop trusting it.',
+      summary: 'Fingerprint and sign-out', groups: [
       { id: 'machine', title: 'Is this really my machine?', desc: 'Check you are connected to your own TermTether.', items: [
         { id: 'verify', kind: 'verify', label: 'Check the fingerprint',
           desc: 'Compare these words with the ones on the machine, or reload the pinned page to check.' },
         { id: 'github', kind: 'github', gate: 'collab', label: 'GitHub owner verification',
           desc: 'Lets browsers recognize this machine by a public GitHub gist, instead of asking you to trust its key.' },
       ] },
-      { id: 'sharing', title: 'Sharing', desc: 'Let other people watch or join your terminal.', items: [
-        { id: 'share', kind: 'share', gate: 'share', label: 'People with access',
-          desc: 'Guests you have invited, and what they can do.' },
-        { id: 'collab', kind: 'collab', gate: 'collab', label: 'Collaboration',
-          desc: 'Other TermTethers you trust can ask to open a channel here. You accept it once.',
-          secure: 'off', why: 'Other TermTethers you trust can join your sessions.' },
-        { id: 'readReceipts', kind: 'boxKey', key: 'collab.readReceipts', gate: 'collab', label: 'Read receipts',
-          desc: 'Collaborators see when you have read their messages. Applies to everyone on this TermTether.' },
-        { id: 'guestNote', kind: 'guestNote', gate: 'guest', label: 'Shared access',
-          desc: 'You are a guest on this TermTether. The owner manages its settings, sharing and updates.' },
-      ] },
       { id: 'danger', title: 'Danger zone', danger: true, desc: 'These cannot be undone from here.', items: [
         { id: 'signOutAll', kind: 'signOutAll', gate: 'signOutAll', warn: true, label: 'Sign out everywhere',
           desc: 'Every phone and browser has to sign in again, including this one.' },
         { id: 'forget', kind: 'forget', warn: true, label: 'Forget this TermTether',
           desc: 'Stops trusting the pinned key in this browser. Sign-in stays, and the machine keeps running.' },
+      ] },
+    ] },
+    { id: 'collaboration', title: 'Collaboration', icon: 'people',
+      blurb: 'Your shared identity, and the people who can watch or join your terminal.',
+      summary: 'Social, guests and read receipts', groups: [
+      { id: 'social', title: 'Social', desc: 'One identity shared by your boxes.', items: [
+        { id: 'social', kind: 'social', gate: 'collab', label: 'Social',
+          desc: 'Links your TermTethers so they share one identity.' },
+      ] },
+      { id: 'sharing', title: 'Sharing', desc: 'Let other people watch or join your terminal.', items: [
+        { id: 'share', kind: 'share', gate: 'share', label: 'People with access',
+          desc: 'Guests you have invited, and what they can do.' },
+        { id: 'collab', kind: 'socialLink', gate: 'collab', label: 'Collaboration',
+          desc: 'On, off and the people you trust are in Social.' },
+        { id: 'readReceipts', kind: 'boxKey', key: 'collab.readReceipts', gate: 'collab', label: 'Read receipts',
+          desc: 'Collaborators see when you have read their messages. Applies to everyone on this TermTether.' },
+        { id: 'guestNote', kind: 'guestNote', gate: 'guest', label: 'Shared access',
+          desc: 'You are a guest on this TermTether. The owner manages its settings, sharing and updates.' },
       ] },
     ] },
     { id: 'notify', title: 'Notifications', icon: 'notify',
@@ -85,12 +102,21 @@
       ] },
     ] },
     { id: 'appearance', title: 'Appearance', icon: 'look',
-      blurb: 'Colours and text size.', summary: 'Theme and text size', groups: [
+      blurb: 'Colours, text size and the file browser.', summary: 'Theme, text size and files', groups: [
       { id: 'theme', title: 'Theme', items: [
         { id: 'theme', kind: 'theme', label: 'Theme', desc: 'Default, AMOLED or Light. Applies on this device.' },
       ] },
       { id: 'text', title: 'Text', items: [
         { id: 'font', kind: 'font', label: 'Terminal text size', desc: 'Applies on this device only.' },
+      ] },
+      { id: 'browser', title: 'File browser', items: [
+        { id: 'showHidden', kind: 'showHidden', label: 'Show hidden files',
+          desc: 'Files whose names start with a dot. This device only.' },
+        { id: 'deleteWarn', kind: 'boxKey', key: 'files.deleteWarn', gate: 'boxSettings', label: 'Ask before deleting',
+          desc: 'Confirm every delete. Applies to everyone on this TermTether.',
+          secure: 'on', why: 'Files are deleted without asking.' },
+        { id: 'uploadDir', kind: 'folderKey', key: 'files.uploadDir', gate: 'boxSettings', label: 'Upload folder',
+          desc: 'Where files go when you drop, paste, attach or share them.' },
       ] },
     ] },
     { id: 'input', title: 'Typing & voice', icon: 'input',
@@ -113,15 +139,6 @@
           desc: 'The AI model that tidies dictated commands and Fix spelling.' },
       ] },
     ] },
-    { id: 'files', title: 'Files', icon: 'files', blurb: 'The file browser.', summary: 'File browser options', groups: [
-      { id: 'browser', title: 'File browser', items: [
-        { id: 'showHidden', kind: 'showHidden', label: 'Show hidden files',
-          desc: 'Files whose names start with a dot. This device only.' },
-        { id: 'deleteWarn', kind: 'boxKey', key: 'files.deleteWarn', gate: 'boxSettings', label: 'Ask before deleting',
-          desc: 'Confirm every delete. Applies to everyone on this TermTether.',
-          secure: 'on', why: 'Files are deleted without asking.' },
-      ] },
-    ] },
     { id: 'privacy', title: 'Privacy & feedback', icon: 'privacy',
       blurb: 'What TermTether shares, and how to tell us what is broken.',
       summary: 'What is shared, and feedback', groups: [
@@ -135,13 +152,28 @@
           desc: 'On a dev build, count hours of active use so a build can be watched before it ships. Hidden everywhere else.',
           secure: 'off', why: 'This machine installs untested dev builds.' },
       ] },
-      { id: 'feedback', title: 'Usage & feedback', items: [
-        { id: 'usage', kind: 'usage', gate: 'usage', label: 'Usage', desc: 'AI and relay usage this month.' },
+      { id: 'feedback', title: 'Feedback', items: [
         { id: 'feedback', kind: 'feedback', gate: 'feedback', label: 'Send feedback',
           desc: 'Report a bug or suggest something.' },
       ] },
     ] },
   ];
+
+  const SECTION_MOVED = { files: { sectionId: 'appearance', groupId: 'browser', rowId: 'showHidden' } };
+  const GROUP_MOVED = {
+    'account/social': { sectionId: 'collaboration', groupId: 'social', rowId: 'social' },
+    'account/sharing': { sectionId: 'collaboration', groupId: 'sharing', rowId: 'share' },
+  };
+
+  function resolveSection(id) {
+    const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const key = String(id == null ? '' : id);
+    const m = own(SECTION_MOVED, key) ? SECTION_MOVED[key] : own(GROUP_MOVED, key) ? GROUP_MOVED[key] : null;
+    if (m) return { sectionId: m.sectionId, groupId: m.groupId, rowId: m.rowId };
+    const at = key.indexOf('/');
+    if (at > 0) return { sectionId: key.slice(0, at), groupId: key.slice(at + 1) };
+    return { sectionId: id };
+  }
 
   for (let i = 0; i < CATEGORIES.length; i++) {
     const items = [];
@@ -168,11 +200,25 @@
     ctx = ctx || {};
     if (!item) return false;
     if (item.kind === 'slot' && (item.slot !== 'quick-start' || !(ctx.qs && ctx.qs.enabled))) return false;
+    if (item.kind === 'partSettings' && !partSettings(ctx.parts).length) return false;
     if (item.kind === 'notifications') {
       if (typeof ctx.own === 'function' && ctx.own('notifs')) return true;
       return !!ctx.mayNotify;
     }
     return allows(item, ctx);
+  }
+
+  function partSettings(parts) {
+    const out = [];
+    const list = Array.isArray(parts) ? parts : [];
+    for (let i = 0; i < list.length; i++) {
+      const rows = (list[i] && Array.isArray(list[i].settings)) ? list[i].settings : [];
+      for (let j = 0; j < rows.length; j++) {
+        const r = rows[j];
+        if (r && typeof r.key === 'string' && r.key && typeof r.label === 'string' && r.label) out.push({ key: r.key, label: r.label, help: typeof r.help === 'string' ? r.help : '' });
+      }
+    }
+    return out;
   }
 
   function reviewIssues(cats, values) {
@@ -260,8 +306,9 @@
   }
 
     G.__ttSettingsIa = {
-      CATEGORIES: CATEGORIES, allows: allows, shows: shows, catalog: catalog,
+      CATEGORIES: CATEGORIES, allows: allows, shows: shows, catalog: catalog, partSettings: partSettings,
       reviewIssues: reviewIssues, searchRows: searchRows,
+      SECTION_MOVED: SECTION_MOVED, GROUP_MOVED: GROUP_MOVED, resolveSection: resolveSection,
     };
   }
   const api = G && G.__ttSettingsIa;

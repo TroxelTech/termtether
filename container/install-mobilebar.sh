@@ -10,8 +10,12 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 . "$SRC/ui.sh"
 # shellcheck source=ttyd-socket.sh
 . "$SRC/ttyd-socket.sh"
+# shellcheck source=ttyd-pin.sh
+. "$SRC/ttyd-pin.sh"
 # shellcheck source=term-post-move.sh
 . "$SRC/term-post-move.sh"
+# shellcheck source=../notify/termtether-product-dirs.sh
+. "$SRC/../notify/termtether-product-dirs.sh"
 tt_ui_init "termtether phone/tablet interface"
 trap 'tt_ui_on_exit $?' EXIT
 BASE="${RELAY_BASE_DOMAIN:-termtether.io}"
@@ -30,6 +34,8 @@ UNIT_DIR="$HOME/.config/systemd/user"
 NODE_BIN="${NODE_BIN:-$(command -v node)}"
 tt_user_bus_env
 
+TT_INSTALL_ROOT="$INSTALL_ROOT" tt_vendor_require "$SRC_DIR" || exit 1
+tt_proxy_journal_begin "$INSTALL_ROOT" "$SRC"
 echo "==> Deploying mobilebar assets to $DEST  (product: $PRODUCT)"
 install -d "$DEST" "$UNIT_DIR" "$CONFIG_DIR"
 NODE_SHIM="$(tt_node_shim_install "$INSTALL_ROOT" "$NODE_BIN")"
@@ -43,10 +49,9 @@ done
   && install -m 0644 "$SRC_DIR/../../install/source-signing.pub" "$DEST/source-signing.pub" \
   || echo "WARN: install/source-signing.pub missing — this box will refuse every signed pin set"
 
-echo "==> Installing proxy deps in $DEST"
-( cd "$DEST" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund ) >/dev/null 2>&1 \
-  || tt_warn "npm ci failed — Web Push disabled until deps are present"
-tt_ndc_install "$DEST" "$NODE_BIN"
+echo "==> Installing proxy deps in $DEST (vendored in this release; no npm)"
+TT_INSTALL_ROOT="$INSTALL_ROOT" tt_vendor_install "$SRC_DIR" "$DEST" || exit 1
+tt_ndc_install "$DEST" "$NODE_BIN" || { tt_err "the proxy was not restarted. Run \`$CLI_NAME update\` to finish."; exit 1; }
 
 if [ ! -f "$CONFIG_DIR/webpush.env" ]; then
   echo "==> Generating VAPID + PUSH_TOKEN ($CONFIG_DIR/webpush.env)"
@@ -97,6 +102,12 @@ EnvironmentFile=-$CONFIG_DIR/site.env
 ExecStart=${NODE_SHIM}${tt_node_sigusr1:+ $tt_node_sigusr1} ${DEST}/proxy.mjs
 Restart=always
 RestartSec=2
+# The box's own processes answer the owner's keys and taps: twice the default CPU weight among the owner's own
+# user units (systemd does not delegate the io controller to the user manager, so IOWeight applies only where an
+# admin delegates it). A weight, never a priority: no Nice below 0, no real-time class, nothing that needs root.
+# tmux gets the same (tmux-env.mjs).
+CPUWeight=200
+IOWeight=200
 
 [Install]
 WantedBy=default.target
@@ -107,9 +118,19 @@ UNIT
 USER_MANAGER_UP=1
 tt_user_manager_ready || USER_MANAGER_UP=""
 TTYD_MIGRATE_RC=0
+# shellcheck disable=SC2034  # read by tt_linux_term_migrate and tt_ttyd_pin_adopt
+TT_TTYD_PIN_BIN=""
+TT_TTYD_PIN_RC=0
+tt_ttyd_pin_ensure "$HOME/.local/bin" "$SRC/ttyd" || TT_TTYD_PIN_RC=$?
+# shellcheck disable=SC2034  # TT_TTYD_PIN_BIN is read by tt_linux_term_migrate and tt_ttyd_pin_adopt
+case "$TT_TTYD_PIN_RC" in
+  0) TT_TTYD_PIN_BIN="$HOME/.local/bin/ttyd" ;;
+  1) tt_warn "this release has no usable pinned ttyd ${TTYD_PIN_VERSION} for $(uname -m); the terminal keeps the ttyd it has." ;;
+esac
 # shellcheck disable=SC2034  # read by tt_linux_term_migrate (ttyd-socket.sh)
 TT_TERM_PROXY_WRITE=write_proxy_unit TT_TERM_PROXY_UNIT="$PROXY_UNIT"
 tt_linux_term_migrate "$UNIT_DIR" "$HOME" "$INSTALL_ROOT" "$PRODUCT" || TTYD_MIGRATE_RC=$?
+if [ "$TTYD_MIGRATE_RC" = 0 ]; then tt_ttyd_pin_adopt "$UNIT_DIR" "$HOME" "$PRODUCT" "$INSTALL_ROOT" || TTYD_MIGRATE_RC=1; fi
 case "$TT_TTYD_UPSTREAM" in
   socket:*) UPSTREAM_DESC="ttyd ${TT_TTYD_UPSTREAM#socket:}" ;;
   *) tt_err "internal: the terminal upstream is not a socket ($TT_TTYD_UPSTREAM) — refusing to point the proxy at it"; exit 1 ;;
@@ -126,12 +147,11 @@ if [ -z "$USER_MANAGER_UP" ]; then
   exit 1
 fi
 systemctl --user daemon-reload
-systemctl --user enable "$PROXY_UNIT" >/dev/null 2>&1 || true
+tt_proxy_enable "$PROXY_UNIT" || exit 1
 systemctl --user restart "$PROXY_UNIT" || tt_warn "$PROXY_UNIT did not start — check: journalctl --user -u ${PROXY_UNIT%.service} -u ${REQUIRES%.service}"
 tt_term_orphan_socket "$UNIT_DIR" "$REQUIRES" "$HOME"
 
-sleep 2
-if curl -fsS -m5 -o /dev/null "http://127.0.0.1:$LISTEN_PORT/__termtether/health"; then
+if tt_http_ready "http://127.0.0.1:$LISTEN_PORT/__termtether/health"; then
   tt_ok "phone/tablet interface is up (proxy :$LISTEN_PORT → $UPSTREAM_DESC)"
 else
   tt_notice action "the proxy is not answering on :$LISTEN_PORT yet." \
@@ -165,23 +185,26 @@ case "$tt_box_mcp_rc" in
   *) tt_notice note "box MCP not enabled on this run (see the install log); everything else is unaffected." \
        "$CLI_NAME box-mcp status" ;;
 esac
+tt_proxy_journal_end "$INSTALL_ROOT"
 
 cli="$CLI_PATH"; h="${TT_HANDLE:-}"
 if [ -z "$h" ] && [ -f "$CONFIG_DIR/relay.env" ]; then
-  h="$(sed -n 's/^TT_HANDLE=//p' "$CONFIG_DIR/relay.env" | head -1 || true)"
+  h="$(tt_env_get "$CONFIG_DIR/relay.env" TT_HANDLE)"
 fi
-if grep -q '^TT_CONNECTOR_CRED=' "$CONFIG_DIR/relay.env" 2>/dev/null; then
+tt_reenroll=""
+if [ -n "${TT_STALE_CRED:-}" ] || { [ -n "${TT_MOVE_FROM:-}" ] && [ "${TT_ENROLL_MODE:-}" = session ]; }; then tt_reenroll=1; fi
+if [ -z "$tt_reenroll" ] && grep -q '^TT_CONNECTOR_CRED=' "$CONFIG_DIR/relay.env" 2>/dev/null; then
   tt_ok "$CLI_NAME is already enrolled — skipping login"
 elif [ "${TT_ENROLL_MODE:-}" = session ]; then
   if ! { exec 3<>/dev/tty; } 2>/dev/null; then
     tt_say "  Enroll it:  $CLI_NAME enroll --session"
   else
-    _ohint=""; if tt_owner_hint_show "$h"; then IFS= read -r _ohint <&3 || _ohint=""; fi
-    if tt_owner_hint_take "$_ohint"; then
-      "$cli" enroll --session ${TT_OWNER_ARG:+--owner "$TT_OWNER_ARG"} <&3 >&4 2>&4
-      base="${RELAY_BASE_DOMAIN:-$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$CONFIG_DIR/relay.env" 2>/dev/null | head -1)}"
+    "$cli" enroll --session <&3 >&4 2>&4
+    base="${RELAY_BASE_DOMAIN:-$(tt_env_get "$CONFIG_DIR/relay.env" RELAY_BASE_DOMAIN)}"
+    if [ "$(tt_env_get "$CONFIG_DIR/relay.env" TT_HANDLE)" = "$h" ] \
+       && grep -q '^TT_CONNECTOR_CRED=' "$CONFIG_DIR/relay.env" 2>/dev/null; then
       tt_ok "open:  https://sh.${base:-termtether.io}/$h"
-    else tt_say "  Skipped. Enroll later:  $CLI_NAME enroll --session"; fi
+    fi
     exec 3<&- 3>&-
   fi
 elif [ -z "$h" ]; then
@@ -193,7 +216,7 @@ else
   if tt_owner_hint_take "$_ohint"; then
     tt_github_leadin
     "$cli" login "$h" ${TT_OWNER_ARG:+--owner "$TT_OWNER_ARG"} <&3 >&4 2>&4
-    base="${RELAY_BASE_DOMAIN:-$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$CONFIG_DIR/relay.env" 2>/dev/null | head -1)}"
+    base="${RELAY_BASE_DOMAIN:-$(tt_env_get "$CONFIG_DIR/relay.env" RELAY_BASE_DOMAIN)}"
     tt_ok "open:  https://sh.${base:-termtether.io}/$h"
   else tt_say "  Skipped. Enroll later:  $CLI_NAME login $h$(tt_owner_hint_suffix)"; fi
   exec 3<&- 3>&-

@@ -17,7 +17,7 @@ export function staleSpinnerPids(procs) {
   for (const p of list) {
     if (!p || !runsScript('tmux_spinner.sh', p.args)) continue;
     const parent = byPid.get(Number(p.ppid));
-    if (parent && (runsScript('restore.sh', parent.args) || runsScript('save.sh', parent.args))) continue;
+    if (parent && ['restore.sh', 'save.sh', 'tmux_spinner.sh'].some((s) => runsScript(s, parent.args))) continue;
     out.push(Number(p.pid));
   }
   return out;
@@ -52,7 +52,13 @@ export function parseOutcome(raw) {
     skippedMissingTranscript: num('skippedMissingTranscript'),
     failed: num('failed'),
     notReady: num('notReady'),
+    notLaunched: num('notLaunched'),
     unverified: num('unverified'),
+    unconfirmed: num('unconfirmed'),
+    alreadyOpen: num('alreadyOpen'),
+    openIn: (Array.isArray(j.openIn) ? j.openIn : [])
+      .filter((p) => p && typeof p.target === 'string' && p.target && typeof p.with === 'string' && p.with)
+      .slice(0, MAX_LOST_NAMES).map((p) => ({ target: p.target, with: p.with })),
     stale: num('stale'),
     stuck: num('stuck'),
     restoreAgeS: ageOrUnknown(j.restoreAgeS),
@@ -73,16 +79,18 @@ function lostSummary(o) {
   const parts = [];
   if (o.skippedMissingPane > 0) parts.push(`${o.skippedMissingPane} pane(s) did not come back`);
   const notReady = o.notReady || 0;
+  const notLaunched = o.notLaunched || 0;
   const unverified = o.unverified || 0;
   const stale = o.stale || 0;
   const stuck = o.stuck || 0;
-  const refused = Math.max(0, o.failed - notReady - unverified - stale - stuck);
+  const refused = Math.max(0, o.failed - notReady - notLaunched - unverified - stale - stuck);
   const mins = Math.floor(Math.max(0, o.restoreAgeS ?? 0) / 60);
   if (stuck > 0) parts.push(`the restore hung for ${mins} min and was stopped before it resumed anything (${stuck} pane(s))`);
-  if (stale > 0) parts.push(`${stale} pane(s) were not resumed: the restore finished ${mins} min after it started (it was stuck), too late to type into panes that may be in use`);
-  if (refused > 0) parts.push(`${refused} pane(s) refused claude --resume`);
+  if (stale > 0) parts.push(`${stale} pane(s) were not resumed: the restore finished ${mins} min after it started (it was stuck), too late to restart panes that may be in use`);
+  if (refused > 0) parts.push(`${refused} pane(s) could not be restarted with their agent`);
   if (notReady > 0) parts.push(`${notReady} pane(s) never showed an idle shell, so nothing was typed (a pager or prompt in front?)`);
-  if (unverified > 0) parts.push(`${unverified} pane(s) got claude --resume but claude never came up`);
+  if (notLaunched > 0) parts.push(`${notLaunched} pane(s) were not restarted (busy, already running an agent, or an unsupported shell)`);
+  if (unverified > 0) parts.push(`${unverified} pane(s) were restarted with their agent, but it never reported running the saved session`);
   const names = o.lostSessions && o.lostSessions.length ? `; sessions: ${o.lostSessions.join(', ')}` : '';
   return parts.join(', ') + names;
 }
@@ -121,24 +129,32 @@ export function restoreOutcomeReport({ outcome = null, platform = 'linux', outco
 
   const when = outcome.at || 'unknown time';
   if (outcome.note === 'no-map' || outcome.mapEntries === 0) {
-    lines.push(`  restore outcome: ran at ${when} — nothing to resume (no claude map entries).`);
+    lines.push(`  restore outcome: ran at ${when} — nothing to resume (no agent map entries).`);
     return { lines, degraded: false };
   }
 
-  const how = outcome.verified ? 'claude verified in the foreground' : 'send-keys delivered; not verified';
+  const how = outcome.verified ? 'agent verified running' : 'send-keys delivered; not verified';
   const counts = `    map entries: ${outcome.mapEntries}  resumed: ${outcome.resumed} (${how})  missing pane: ${outcome.skippedMissingPane}  missing transcript: ${outcome.skippedMissingTranscript}  failed: ${outcome.failed}`;
+  const unsure = outcome.unconfirmed > 0
+    ? [`  ${outcome.unconfirmed} agent(s) restarted and running, conversation not confirmed: Codex reports its session only once a prompt is sent (or it is at a login, trust or update prompt).`]
+    : [];
+  const named = outcome.openIn || [];
+  const rest = (outcome.alreadyOpen || 0) - named.length;
+  const open = named.map((p) => `  ${p.target}: its conversation was already open in ${p.with}, so it was not started again (not a lost pane).`);
+  if (rest > 0) open.push(`  ${rest} ${named.length ? 'more ' : ''}conversation(s) were already open in another pane, so they were not started again (not a lost pane).`);
   if (outcomeLostPanes(outcome)) {
     lines.push(`  ⚠ restore outcome: ran at ${when} — ${lostSummary(outcome)}.`);
-    lines.push(counts);
+    lines.push(counts, ...unsure, ...open);
     return { lines, degraded: true };
   }
   lines.push(`  restore outcome: ran at ${when}`);
-  lines.push(counts);
+  lines.push(counts, ...unsure, ...open);
+  if (outcome.resumed === 0 && (unsure.length || open.length)) return { lines, degraded: false };
   if (outcome.resumed === 0) {
     lines.push(`  nothing resumed: ${outcome.skippedMissingTranscript} pane(s) came back without a transcript to resume (not a lost pane).`);
   } else {
     lines.push(outcome.verified
-      ? `  ✓ ${outcome.resumed} conversation(s) resumed (claude seen running in each pane).`
+      ? `  ✓ ${outcome.resumed} conversation(s) resumed (the agent seen running in each pane).`
       : `  ✓ ${outcome.resumed} resume command(s) delivered (send-keys; conversation resume not verified).`);
   }
   return { lines, degraded: false };

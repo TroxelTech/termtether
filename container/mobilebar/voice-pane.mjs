@@ -203,55 +203,6 @@ export function parkMoves(streams, names, sources, sinks, self = 0) {
 
 export const streamEvent = (line) => /Event 'new' on (?:source-output|sink-input) #\d+/.test(String(line || ''));
 
-export function triggerPlan(agent) {
-  if (agent === 'claude') return [{ keys: ['Space'], waitMs: 0 }];
-  if (agent === 'codex') return [{ keys: ['-l', '/voice'], waitMs: 0 }, { keys: ['Enter'], waitMs: CODEX_ENTER_GAP_MS }];
-  return [];
-}
-
-export const CODEX_ENTER_GAP_MS = 300;
-export const CODEX_PROMPT_LINES = 20;
-export function codexPrompt(screen) {
-  const rows = screenTail(screen, CODEX_PROMPT_LINES).split('\n');
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const m = /^\s*›(.*)$/.exec(rows[i]);
-    if (m) return m[1].trim();
-  }
-  return null;
-}
-export const codexVoiceTyped = (screen) => codexPrompt(screen) === '/voice';
-
-export const VOICE_UI_LINES = Object.freeze({ claude: 5, codex: 8 });
-export function screenTail(screen, n) {
-  const rows = String(screen || '').replace(/\r/g, '').split('\n');
-  while (rows.length && !rows[rows.length - 1].trim()) rows.pop();
-  return rows.slice(-n).join('\n');
-}
-export function voiceShowing(agent, screen) {
-  if (!Object.hasOwn(VOICE_UI_LINES, agent)) return false;
-  const t = screenTail(screen, VOICE_UI_LINES[agent]);
-  if (agent === 'claude') return /● REC\b/.test(t);
-  return /^\s*voice ●/m.test(t) || /\/voice stop/.test(t);
-}
-export function codexVoiceFailed(screen) {
-  const t = screenTail(screen, VOICE_UI_LINES.codex);
-  if (/voice conversation ended/i.test(t)) return false;
-  return /voice conversation failed/i.test(t) || /stopped unexpectedly/i.test(t);
-}
-
-export function endPlan(agent, mode) {
-  if (agent === 'claude' && mode === 'cancel') return [{ keys: ['Escape'], waitMs: 0 }];
-  return triggerPlan(agent);
-}
-
-export function claudeVoiceHint(settingsText) {
-  let s = null;
-  try { s = JSON.parse(String(settingsText || '')); } catch { s = null; }
-  const v = s && typeof s === 'object' ? s.voice : null;
-  if (v && v.enabled === true && v.mode === 'tap') return '';
-  return 'Claude voice must be on in tap mode: run /voice in Claude, and set "voice": {"enabled": true, "mode": "tap"} in ~/.claude/settings.json';
-}
-
 export function pulseEnv(env = {}, uid = null) {
   const out = { ...env, LANG: 'C', LC_ALL: 'C' };
   if (!out.XDG_RUNTIME_DIR && uid != null) out.XDG_RUNTIME_DIR = `/run/user/${uid}`;

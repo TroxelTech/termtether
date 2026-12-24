@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import './scratch-home.mjs';
+import { startProxy, listeningSockets, proxySkipReason } from './proxy-box-kit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SETUP = readFileSync(join(HERE, 'setup.sh'), 'utf8');
@@ -74,17 +76,38 @@ const execStartArgv = (unit) => {
   return systemdArgv(v[0]);
 };
 
-test('claim: no inbound ports — every listener the proxy opens is bound to 127.0.0.1', () => {
-  const proxy = readFileSync(join(HERE, 'mobilebar', 'proxy.mjs'), 'utf8');
-  const calls = [...proxy.matchAll(/\.listen\(([^)]*)/g)].map((m) => m[1]);
-  assert.ok(calls.length >= 1, 'found no listen() call in proxy.mjs — update this check');
-  for (const args of calls) assert.match(args, /^\s*[A-Za-z_$][\w$]*\s*,\s*'127\.0\.0\.1'/, `listen(${args}) must name 127.0.0.1 as its host`);
-});
+const proxyBase = 'RELAY_BASE_DOMAIN=proxy-box.invalid\n';
+async function runningProxy(t, opts = {}) {
+  if (process.platform !== 'linux') { t.skip('reads the proxy\'s listening sockets from /proc'); return null; }
+  const why = proxySkipReason();
+  if (why) { t.skip(why); return null; }
+  const p = startProxy({ relayEnv: proxyBase, ...opts });
+  t.after(() => p.stop());
+  await p.waitFor(/\[termtether\/control-socket\] listening on /);
+  const sockets = listeningSockets(p.pid);
+  assert.ok(sockets, 'could not read the proxy\'s sockets from /proc');
+  return { p, sockets };
+}
 
-test('claim: no inbound ports — the proxy\'s control socket listens on a filesystem path, not a port', () => {
-  const src = readFileSync(join(HERE, 'mobilebar', 'control-socket.mjs'), 'utf8');
-  const calls = [...src.matchAll(/\.listen\(([^,)]*)/g)].map((m) => m[1].trim());
-  assert.deepEqual(calls, ['opt.paths.socket'], 'one listen(), on the socket path');
+for (const [mode, tlsDir] of [['plaintext', false], ['passthrough', true]]) {
+  test(`claim: no inbound ports — every listener the proxy opens is bound to 127.0.0.1 (${mode} listener)`, async (t) => {
+    const run = await runningProxy(t, { tlsDir });
+    if (!run) return;
+    assert.match(run.p.output(), new RegExp(`termtether mobilebar proxy :0 -> ttyd .* \\(${mode}`), `the ${mode} listener is the one that started`);
+    assert.equal(run.sockets.tcp.length, 1, `exactly one TCP listener: ${JSON.stringify(run.sockets.tcp)}`);
+    for (const l of run.sockets.tcp) assert.equal(l.address, '127.0.0.1', `TCP listener ${l.address}:${l.port} is not loopback`);
+    assert.ok(run.sockets.tcp[0].port > 0);
+  });
+}
+
+test('claim: no inbound ports — the proxy\'s control socket listens on a filesystem path, not a port', async (t) => {
+  const run = await runningProxy(t);
+  if (!run) return;
+  const sock = join(run.p.cfg, 'proxy-run', 'proxy.sock');
+  assert.deepEqual(run.sockets.unix, [sock], 'one Unix listener: the control socket');
+  assert.equal(statSync(dirname(sock)).mode & 0o777, 0o700, 'in a 0700 directory');
+  assert.ok(statSync(sock).isSocket());
+  assert.equal(run.sockets.tcp.length, 1, 'and it adds no TCP listener of its own');
 });
 
 test('Linux ttyd unit refuses cross-origin/unauthenticated WebSocket clients', () => {
@@ -131,7 +154,7 @@ test('linux: setup.sh writes THAT unit, for the user\'s socket, and has no port 
   assert.ok(SETUP.indexOf('tt_ttyd_socket_reason "$TTYD_SOCK"') < SETUP.indexOf('confirm_pkgs "apt-get"'));
   assert.match(SETUP, /^\. "\$SRC\/ttyd-acquire\.sh"$/m);
   assert.match(readFileSync(join(HERE, 'ttyd-acquire.sh'), 'utf8'), /tt_ttyd_socket_probe "\$b"/);
-  assert.ok(SETUP.indexOf('tt_ttyd_acquire') < SETUP.indexOf('tt_linux_term_unit "$TTYD_BIN"'));
+  assert.ok(SETUP.indexOf('tt_ttyd_grade "$BIN_DIR/ttyd"') < SETUP.indexOf('tt_linux_term_unit "$TTYD_BIN"'));
 });
 
 test('linux: setup.sh FAILS without linger — a socket in /run/user/<uid> would vanish at every logout', () => {

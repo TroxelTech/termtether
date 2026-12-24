@@ -7,12 +7,16 @@
   const ttBoxKey = (...a) => _K().boxKey(...a);
   const ttOwnerKey = (...a) => _K().ownerKey(...a);
   const rememberOwner = (...a) => _K().rememberOwner(...a);
-  const _ghTest = () => {
+  const _PUB = { ghApi: 'https://api.github.com', ghRaw: 'https://gist.githubusercontent.com', stun: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] };
+  const _tierEp = (e) => !!e && [e.ghApi, e.ghRaw].every((u) => /^https:\/\/[a-z0-9.-]+\.termtether\.test$/.test(u))
+    && Array.isArray(e.stun) && e.stun.length > 0 && e.stun.every((u) => /^stun:[a-z0-9.-]+\.termtether\.test(:\d{1,5})?$/.test(u));
+  const _endpoints = () => {
     const sig = String(window.__TT_SIGNAL_HOST || '').trim().toLowerCase();
-    return sig ? sig.replace(/^signal\./, '') === 'termtether.test' : window.__TT_TEST_TIER === 1;
+    if (!sig) { const e = window.__TT_ENDPOINTS; return _tierEp(e) ? e : _PUB; }
+    return sig.replace(/^signal\./, '') === 'termtether.test' ? { ghApi: 'https://api.github.termtether.test', ghRaw: 'https://gist.github.termtether.test', stun: ['stun:turn.termtether.test:3478'] } : _PUB;
   };
-  const _ghApi = () => (_ghTest() ? 'https://api.github.termtether.test' : 'https://api.github.com');
-  const _ghRaw = () => (_ghTest() ? 'https://gist.github.termtether.test' : 'https://gist.githubusercontent.com');
+  const _ghApi = () => _endpoints().ghApi;
+  const _ghRaw = () => _endpoints().ghRaw;
 
   const _relayNote = (state, text) => { try { const R = window.__ttRelayRemint; if (R) R.note(state, text); } catch (e) {} };
 
@@ -97,7 +101,7 @@
         if (String(url).indexOf('/ws') >= 0) {
           window.__termtetherSock = sock;
           window.__termtetherDown = false;
-          sock.addEventListener('open', () => { window.__termtetherDown = false; });
+          sock.addEventListener('open', () => { window.__termtetherDown = false; try { window.dispatchEvent(new Event('tt-term-open')); } catch (e) {} });
           sock.addEventListener('close', () => { window.__termtetherDown = true; });
         }
       } catch (e) {}
@@ -126,12 +130,16 @@
       _ctrlSlot = _ctrl;
       const _ownCtrl = (ctrl, opts, pc) => {
         if (opts && opts.install === false) return false;
+        if (_ctrl.offHold) return false;
         _ctrl.dc = ctrl;
         _ctrl.pc = pc || null;
         try { ctrl.send('{"type":"caps"}'); } catch (e) {}
+        try { if (_ctrl.beatProbe) _ctrl.beatProbe(); } catch (e) {}
         try { _voiceSignalReady(); } catch (e) {}
+        try { window.dispatchEvent(new Event('tt-ctrl-owned')); } catch (e) {}
         _ctrlReadyFire();
         try { const x = globalThis.__ttMultibox; if (x && x.ctrlReady) x.ctrlReady(ctrl); } catch (e) {}
+        try { const s = globalThis.__ttLoadStrip; if (s && s.ctrlUp) s.ctrlUp(); } catch (e) {}
         return true;
       };
       const _ctrlFailAll = (why) => {
@@ -152,6 +160,12 @@
           try { _ctrl.dc.send(JSON.stringify(o)); return true; } catch (e) { return false; }
         },
         iceServers: () => { try { return (_ctrl.pc && _ctrl.pc.getConfiguration().iceServers) || []; } catch (e) { return []; } },
+      };
+      window.__ttMetricsLink = {
+        send: (o) => {
+          if (!_ctrl.dc || !_ctrlSendable()) return false;
+          try { _ctrl.dc.send(JSON.stringify(o)); return true; } catch (e) { return false; }
+        },
       };
       window.__ttBoxLink = {
         fetch: (path, init) => {
@@ -203,9 +217,11 @@
           return true;
         }
         if (m && m.type === 'lease' && m.app === true) { try { if (typeof _linkHold !== 'undefined' && _linkHold.cb) _linkHold.cb(!!m.ok, m.ms); } catch (e) {} return true; }
+        if (m && m.type === 'lease' && m.ui === true) { try { if (typeof _uiHold !== 'undefined' && _uiHold.cb) _uiHold.cb(!!m.ok, m.ms); } catch (e) {} return true; }
         if (m && m.type === 'lease') { try { const x = globalThis.__ttMultibox; if (x && x.lease) x.lease(!!m.ok, m.ms); } catch (e) {} return true; }
         if (m && m.type === 'alerts') { try { const x = globalThis.__ttMultibox; if (x && x.alerts) x.alerts(m); } catch (e) {} return true; }
         if (m && m.type === 'box-event') { try { const x = globalThis.__ttMultibox; if (x && x.boxEvent) x.boxEvent(m); } catch (e) {} return true; }
+        if (m && m.type === 'metrics') { try { const s = globalThis.__ttLoadStrip; if (s && s.onFrame) s.onFrame(m); } catch (e) {} return true; }
         if (m && m.type === 'voice') { try { const v = globalThis.__ttVoiceCall; if (v && v.onFrame) v.onFrame(m); } catch (e) {} return true; }
         if (m && m.type === 'cid-conflict') {
           _hostCidConflict(String(m.cid || ''));
@@ -215,11 +231,51 @@
         if (!m || !m.id) return false;
         const p = _ctrl.pend.get(m.id);
         if (!p) return true;
+        if (m.room > 0) { p.grant(m.room); return true; }
         if (m.chunked) { p.status = m.status || 502; p.headers = m.headers || {}; p.touch(); return true; }
         if (m.c != null) { try { p.chunks.push(_unb64(m.c)); } catch (e) {} p.touch(); return true; }
         if (m.fin) { p.settle({ status: p.status, headers: p.headers, chunks: p.chunks }); return true; }
         p.settle({ status: m.status, headers: m.headers, body: m.body });
         return true;
+      };
+      const _off = { hash: '' };
+      try { const o = window.__ttOffline; if (o && /^[a-f0-9]{64}$/.test(o.hash)) { _off.hash = o.hash; _ctrl.offHold = true; } } catch (e) {}
+      const _offCheck = (hash, bundle, parts, running) => {
+        if (!bundle || String(bundle.hash || '').toLowerCase() !== hash) return 'reload';
+        const listed = new Set();
+        ((parts && Array.isArray(parts.parts)) ? parts.parts : []).forEach((p) => (p && Array.isArray(p.pages) ? p.pages : []).forEach((g) => listed.add(String(p.name) + ' ' + String(g && g.sri))));
+        return (running || []).every((r) => r && listed.has(String(r.name) + ' ' + String(r.sri))) ? 'ok' : 'reload';
+      };
+      const _offGet = (ctrl, path) => new Promise((resolve, reject) => {
+        const id = 'o' + (++_ctrl.seq) + Date.now().toString(36);
+        const rec = { chunks: [], status: 0, headers: null, done: false, wake: null, touch() {},
+          fail(e) { if (rec.done) return; rec.done = true; clearTimeout(to); _ctrl.pend.delete(id); reject(e); },
+          settle(r) {
+            if (rec.done) return; rec.done = true; clearTimeout(to); _ctrl.pend.delete(id);
+            try {
+              let u8;
+              if (r.chunks) { let n = 0; for (const c of r.chunks) n += c.length; u8 = new Uint8Array(n); let o = 0; for (const c of r.chunks) { u8.set(c, o); o += c.length; } }
+              else u8 = r.body ? _unb64(r.body) : new Uint8Array();
+              if (r.status !== 200) { resolve({ status: r.status }); return; }
+              resolve(JSON.parse(new TextDecoder().decode(u8)));
+            } catch (e) { resolve({ status: r.status }); }
+          } };
+        const to = setTimeout(() => rec.fail(new Error('timeout')), 15000);
+        _ctrl.pend.set(id, rec);
+        try { ctrl.send(JSON.stringify({ id, method: 'GET', path, headers: {}, body: null })); } catch (e) { rec.fail(e); }
+      });
+      const _offAttest = (ctrl, go, fail) => {
+        if (!_ctrl.offHold) return go();
+        let running = [];
+        try { running = (window.__ttOfflineParts || []).slice(); } catch (e) {}
+        Promise.all([_offGet(ctrl, '/__termtether/bundle-hash'), _offGet(ctrl, '/__termtether/parts')]).then(([b, p]) => {
+          if (_offCheck(_off.hash, b, p, running) === 'ok') { _ctrl.offHold = false; go(); return; }
+          try { localStorage.removeItem('tt_bundle_ok:' + (ttHandle() || '?')); } catch (e) {}
+          let keep = false;
+          try { keep = !window.dispatchEvent(new CustomEvent('tt-code-changed', { cancelable: true })); } catch (e) {}
+          if (keep) { fail('code-changed'); return; }
+          try { location.reload(); } catch (e) {}
+        }, (e) => fail(String((e && e.message) || e)));
       };
       const _CT_SLOW_MS = 5000;
       const _tun = { reqs: 0, ok: 0, slow: 0, timeout: 0, aborted: 0, maxMs: 0 };
@@ -258,23 +314,25 @@
         return TT_NO_TUNNEL.indexOf(p) < 0;
       }
       const _origFetch = window.fetch.bind(window);
+      const _hosted = !!window.__TT_SIGNAL_HOST;
       window.fetch = function (input, init) {
-        try {
-          if (typeof input === 'string') {
-            const u = new URL(input, location.href);
-            if (u.origin === location.origin && _tunnelable(u.pathname)) {
-              if (_ctrl.dc && _ctrlSendable()) {
-                return _ctrlFetch(u.pathname + u.search, init || {});
-              }
-              if (_ctrl.dc) {
-                return Promise.resolve(new Response(
-                  JSON.stringify({ ok: false, error: 'unreachable' }),
-                  { status: 503, headers: { 'content-type': 'application/json' } },
-                ));
-              }
-            }
+        let u = null;
+        const q = input && typeof input === 'object' && typeof input.url === 'string' ? input : null;
+        if (_hosted || typeof input === 'string') { try { u = new URL(q ? q.url : String(input), location.href); } catch (e) {} }
+        if (u && u.origin === location.origin && u.pathname.indexOf('/__termtether/') === 0) {
+          const t = _tunnelable(u.pathname);
+          if (t && _ctrl.dc && _ctrlSendable()) {
+            if (!q) return _ctrlFetch(u.pathname + u.search, init || {});
+            return Promise.resolve().then(() => new Request(q, init)).then((r) => r.arrayBuffer()
+              .then((body) => window.fetch(r.url, { method: r.method, headers: r.headers, body })));
           }
-        } catch (e) {}
+          if (_hosted || (t && _ctrl.dc)) {
+            return Promise.resolve(new Response(
+              JSON.stringify({ ok: false, error: 'unreachable' }),
+              { status: 503, headers: { 'content-type': 'application/json' } },
+            ));
+          }
+        }
         return _origFetch(input, init);
       };
       let _voiceReadyResolve = null;
@@ -356,7 +414,7 @@
         return sent;
       };
       const { _iceCfg, _icePol, _iceRelayOnly, _linkKey, _pcRelay } = window.__ttCtParts.ice(_ctApi);
-      const _STUN_ONLY = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+      const _STUN_ONLY = [{ urls: _endpoints().stun }];
       const CHALLENGER_MS = 12000;
       const RETRY_MS = [500, 1000, 2000, 4000, 8000, 15000];
       const NET_BLOCK_RETRY_MS = [30000, 60000];
@@ -417,19 +475,13 @@
       };
       let _parked = null;
       const _linkHold = { on: false, resume: null, cb: null, ended: false };
+      const _uiHold = { on: false, resume: null, cb: null, relink: false, bg: false, wait: 0, again: false };
       const _mb = () => globalThis.__ttMultibox || null;
       const _q = (v) => { try { window.__ttParkQuiet = v; } catch (e) {} };
       const _back = () => { const m = _mb(); return m && m.isBg && m.isBg(); };
       const _beg = () => { try { const c = window.__termtetherConn; if (c && c.begin) c.begin(); } catch (e) {} };
       const _frontBeg = () => { if (_back()) return; _q(0); _beg(); };
-      const _parkTerm = (sock, askBg) => {
-        if (!sock || !sock._isTerm || sock.readyState !== 1 || _parked) return false;
-        const pc = sock._pc, ctrl = sock._ctrlDc, term = sock._dc;
-        if (!pc || !ctrl || ctrl.readyState !== 'open' || !_transportUp(pc)) return false;
-        if (askBg !== false) { try { ctrl.send(JSON.stringify({ type: 'bg' })); } catch (e) { return false; } }
-        if (sock._disarmLiveness) { try { sock._disarmLiveness(); } catch (e) {} }
-        if (sock._challenger) sock._challenger.abandoned = true;
-        try { clearTimeout(sock._iceGrace); } catch (e) {}
+      const _keepPeer = (pc, ctrl) => {
         const p = { pc, ctrl, at: Date.now() };
         _parked = p;
         try {
@@ -438,9 +490,21 @@
             if ((cs === 'failed' || cs === 'closed') && _parked === p) {
               _parked = null; const m = _mb(); if (m && m.parkedLost) m.parkedLost();
               if (_linkHold.on && !_linkHold.ended) _linkUnpark();
+              if (_uiHold.on) _uiRelink();
             }
           });
         } catch (e) {}
+        return p;
+      };
+      const _parkTerm = (sock, askBg) => {
+        if (!sock || !sock._isTerm || sock.readyState !== 1 || _parked) return false;
+        const pc = sock._pc, ctrl = sock._ctrlDc, term = sock._dc;
+        if (!pc || !ctrl || ctrl.readyState !== 'open' || !_transportUp(pc)) return false;
+        if (askBg !== false) { try { ctrl.send(JSON.stringify({ type: 'bg' })); } catch (e) { return false; } }
+        if (sock._disarmLiveness) { try { sock._disarmLiveness(); } catch (e) {} }
+        if (sock._challenger) sock._challenger.abandoned = true;
+        try { clearTimeout(sock._iceGrace); } catch (e) {}
+        _keepPeer(pc, ctrl);
         sock._pc = null; sock._dc = null; sock._ctrlDc = null; sock._bootRtcClaimed = false;
         if (term) { try { term.onclose = null; term.onmessage = null; term.close(); } catch (e) {} }
         try { window.__termtetherRetryNow = () => true; } catch (e) {}
@@ -464,7 +528,7 @@
         pc.__ttReopens = 0;
         let term;
         try { term = pc.createDataChannel(sock._termLabel()); term.binaryType = 'arraybuffer'; } catch (e) { cold(); return false; }
-        const b = { pc, term, ctrl, pending: [] };
+        const b = { pc, term, ctrl, pending: [], reopened: true };
         term.onmessage = (e) => { b.pending.push(e.data); };
         let settled = false;
         const giveUp = () => {
@@ -491,9 +555,116 @@
         };
         return true;
       };
+      const _APP_HOLD_MAX = 30 * 60 * 1000;
+      const _appHold = { on: false, ms: 0, resume: null };
+      const _appPark = (ms) => {
+        _appHold.on = true; _appHold.ms = ms;
+        if (!_parked) _parkTerm(window.__termtetherSock);
+        return !!_parked;
+      };
+      const _appRelease = () => {
+        _appHold.on = true; _appHold.ms = 0;
+        try { window.__termtetherRetryNow = () => true; } catch (e) {}
+        const s = window.__termtetherSock;
+        if (!_parked) { try { _parkTerm(s, false); } catch (e) {} }
+        if (!_parked && s && s._pc) { try { if (s._dc) s._dc.close(); } catch (e) {} try { s._pc.close(); } catch (e) {} }
+        const p = _parked; _parked = null;
+        if (p) {
+          try { p.ctrl.close(); } catch (e) {} try { p.pc.close(); } catch (e) {}
+          const m = _mb(); if (m && m.parkedLost) m.parkedLost();
+        }
+      };
+      const _appUnhold = () => {
+        if (!_appHold.on) return false;
+        _appHold.on = false; _appHold.ms = 0;
+        const r = _appHold.resume; _appHold.resume = null;
+        if (r) { try { r(); } catch (e) {} }
+        if (_uiHold.on && !_parked && !_uiHold.relink) _uiRelink();
+        return true;
+      };
+      const _appHoldMsg = (raw, hidden) => {
+        let j = null;
+        try { if (typeof raw === 'string' && raw.length <= 256) j = JSON.parse(raw); } catch (e) { return null; }
+        if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+        const keys = Object.keys(j).sort().join(',');
+        if (j.op === 'hold' && keys === 'ms,op' && Number.isInteger(j.ms) && j.ms > 0 && j.ms <= _APP_HOLD_MAX) {
+          return { ev: 'parked', ok: !!hidden && _appPark(j.ms) };
+        }
+        if (j.op === 'release' && keys === 'op') {
+          if (!hidden) return null;
+          _appRelease();
+          return { ev: 'released' };
+        }
+        return null;
+      };
+      function _uiUnpark() {
+        _uiHold.on = false; _uiHold.relink = false; _uiHold.bg = false;
+        const r = _uiHold.resume; _uiHold.resume = null;
+        if (r) { try { r(); } catch (e) {} }
+      }
+      let _uiShowWait = false;
+      function _uiRelink() {
+        _uiHold.relink = true; _uiHold.bg = false;
+        if (typeof document !== 'undefined' && document.hidden) {
+          if (!_uiShowWait) {
+            _uiShowWait = true;
+            const shown = () => {
+              document.removeEventListener('visibilitychange', shown); _uiShowWait = false;
+              if (_uiHold.on && _uiHold.relink) _uiRelink();
+            };
+            try { document.addEventListener('visibilitychange', shown); } catch (e) { _uiShowWait = false; }
+          }
+          return;
+        }
+        const r = _uiHold.resume; _uiHold.resume = null;
+        if (r) { try { r(); } catch (e) {} }
+      }
+      if (!_linkMode) {
+        const ask = () => {
+          if (_uiHold.wait) { _uiHold.again = true; return false; }
+          const L = window.__ttVoiceLink;
+          if (!L || typeof L.send !== 'function') return false;
+          if (_uiHold.bg) { _uiHold.bg = false; try { L.send({ type: 'fg' }); } catch (e) {} }
+          return L.send({ type: 'bg', app: true, ui: true }) === true;
+        };
+        try {
+          Object.defineProperty(window, '__ttUiTerm', { configurable: false, enumerable: false, writable: false, value: Object.freeze({
+            onLease: (fn) => { _uiHold.cb = typeof fn === 'function' ? fn : null; },
+            ask,
+            park: () => {
+              if (_uiHold.wait) { _uiHold.again = true; return false; }
+              if (_uiHold.on) return true;
+              _uiHold.on = true;
+              if (!_parkTerm(window.__termtetherSock, false)) { _uiHold.on = false; return false; }
+              return true;
+            },
+            unpark: () => { _uiHold.again = false; _uiUnpark(); },
+            parked: () => _uiHold.on || _uiHold.again,
+            linkUp: () => (_uiHold.on ? !!_parked && _parked.ctrl.readyState === 'open' && _transportUp(_parked.pc) : _ctrlSendable()),
+            pause: () => {
+              _uiHold.wait++;
+              if (_uiHold.on) { _uiHold.again = true; _uiUnpark(); }
+              let held = true;
+              return () => {
+                if (!held) return;
+                held = false;
+                if (--_uiHold.wait || !_uiHold.again) return;
+                _uiHold.again = false;
+                if (!document.hidden && !_back()) ask();
+              };
+            },
+          }) });
+        } catch (e) {}
+      }
       _bgApi = {
         park: () => {
           const s = window.__termtetherSock;
+          if (_uiHold.on && _parked && !_uiHold.bg) {
+            const c = _parked.ctrl;
+            if (c && c.readyState === 'open') {
+              try { c.send(JSON.stringify({ type: 'fg' })); c.send(JSON.stringify({ type: 'bg' })); _uiHold.bg = true; return 'parked'; } catch (e) {}
+            }
+          }
           if (_parkTerm(s)) return 'parked';
           if (s && s._isTerm && s.readyState === 1) { try { s.close(1006, 'background'); } catch (e) {} return 'closed'; }
           return 'idle';
@@ -529,6 +700,25 @@
               if (p) { try { p.ctrl.close(); } catch (e) {} try { p.pc.close(); } catch (e) {} }
             },
           }) });
+        } catch (e) {}
+      }
+      const _appHoldPage = (() => {
+        try { const H = window.ttHold; return !_linkMode && window.parent !== window && !!H && typeof H.postMessage === 'function'; } catch (e) { return false; }
+      })();
+      if (_appHoldPage) {
+        try {
+          const H = window.ttHold;
+          const say = (o) => { try { H.postMessage(JSON.stringify(o)); } catch (e) {} };
+          Object.defineProperty(window, '__ttAppHold', { configurable: false, enumerable: false, writable: false,
+            value: Object.freeze({ ms: () => (_appHold.on ? _appHold.ms : 0) }) });
+          H.onmessage = (e) => {
+            const a = _appHoldMsg(e && e.data, typeof document !== 'undefined' && !!document.hidden);
+            if (a) say(a);
+          };
+          document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && _appUnhold()) say({ ev: 'unparked' });
+          });
+          say({ ev: 'hi' });
         } catch (e) {}
       }
       const _ctrlSendable = () => {
@@ -612,23 +802,29 @@
         ttSendable() {
           if (this.readyState !== 1 || !this._t) return false;
           if (this._t === this._ws) return !!(this._ws && this._ws.readyState === 1);
-          if (this._t === this._dc) return !!(this._dc && this._dc.readyState === 'open');
+          if (this._t === this._dc) return !!(this._dc && this._dc.readyState === 'open') && !this._keyGate;
           return false;
         }
         send(data) {
+          const no = () => { if (this._isTerm) { try { window.__ttRetry.drop(data); } catch (e) {} } return false; };
           if (this._isTerm && !this._initFrame) { const s = _ttInitText(data); if (s) this._initFrame = s; }
+          if (this._isTerm && (this._wakeHold || this._wakeDoubt) && _ttInputFrame(data)) {
+            if (this._wakeHold && typeof this._wakeHold.drop === 'function') { try { this._wakeHold.drop(); } catch (e) {} }
+            return no();
+          }
+          const g = this._keyGate;
+          if (g && _ttInputFrame(data)) {
+            if (!g.shown) { g.shown = 1; conn('stall', 'terminal starting · typing is not sent'); }
+            return no();
+          }
           if (this._t && this._t === this._ws) {
-            if (!this._ws || this._ws.readyState !== 1) return false;
-            try { this._ws.send(data); } catch (e) { return false; }
-            try { if (this._isTerm) _stampInputEcho(data); } catch (e) {}
-            return true;
-          }
-          if (this._t && this._t === this._dc && this._dc.readyState === 'open') {
-            try { this._dc.send((data instanceof ArrayBuffer || ArrayBuffer.isView(data)) ? data : String(data)); } catch (e) { return false; }
-            try { if (this._isTerm) _stampInputEcho(data); } catch (e) {}
-            return true;
-          }
-          return false;
+            if (!this._ws || this._ws.readyState !== 1) return no();
+            try { this._ws.send(data); } catch (e) { return no(); }
+          } else if (this._t && this._t === this._dc && this._dc.readyState === 'open') {
+            try { this._dc.send((data instanceof ArrayBuffer || ArrayBuffer.isView(data)) ? data : String(data)); } catch (e) { return no(); }
+          } else return no();
+          if (this._isTerm) { try { _stampInputEcho(data); } catch (e) {} try { window.__ttRetry.sent(data); } catch (e) {} }
+          return true;
         }
         close(code, reason) {
           try { this._qsAbort(); } catch (e) {}
@@ -666,7 +862,8 @@
           if (f || (this._zq && !inflated)) {
             if ((this._zqN | 0) >= 256) return;
             this._zqN = (this._zqN | 0) + 1;
-            const q = this._zq = Promise.resolve(this._zq).then(f || (() => extra)).then((e) => this._emit(type, e, 1)).catch(() => {}).then(() => {
+            const t = this._t;
+            const q = this._zq = Promise.resolve(this._zq).then(f || (() => extra)).then((e) => { if (type !== 'message' || this._t === t) this._emit(type, e, 1); }).catch(() => {}).then(() => {
               this._zqN = (this._zqN | 0) > 0 ? (this._zqN | 0) - 1 : 0;
               if (this._zq === q) this._zq = null;
             });
@@ -675,6 +872,10 @@
           if (type === 'message') { this._rx = (this._rx | 0) + 1; window.__ttDoaN = 0; }
           if (type === 'message' && this._isTerm) { try { const Q = window.__ttLinkQ; if (Q && Q.closeEcho) Q.closeEcho(_perfNow()); } catch (e) {} }
           if (type === 'message' && this._replayQuiet) this._replayQuiet = false;
+          if (type === 'message' && this._keyGate) {
+            if (this._keyGate.shown && !this._wakeDoubt) { conn('unstall'); if (this._wakeHold) this._wakeHold.shown = false; }
+            this._keyGate = null;
+          }
           if (type === 'message' && this._resetDue) {
             this._resetDue = false;
             try { const xt = window.term; if (xt && xt.reset) xt.reset(); } catch (e) {}
@@ -685,6 +886,21 @@
           const ev = type === 'message' ? new MessageEvent('message', { data: extra.data }) : Object.assign(new Event(type), extra || {});
           if (typeof this['on' + type] === 'function') { try { this['on' + type](ev); } catch (e) {} }
           this.dispatchEvent(ev);
+          if (type === 'message' && this._isTerm) { try { window.__ttRetry.output(); } catch (e) {} }
+        }
+        _keepCtrl(pc) {
+          const ctrl = this._ctrlDc;
+          if (this._pc !== pc || !ctrl) return;
+          clearTimeout(this._timer); clearTimeout(this._retry);
+          this._gen = (this._gen || 0) + 1;
+          this._tries = 0;
+          this._pc = null; this._dc = null; this._ctrlDc = null;
+          if (_parked) this._abandonPeer(pc, null, ctrl, true);
+          else _keepPeer(pc, ctrl);
+          _uiHold.relink = false;
+          _q(1);
+          conn('up', { cls: (typeof _pcRelay === 'function' && _pcRelay(pc)) ? 'turn' : 'direct' });
+          this._attempt();
         }
         _win() {
           if (this._settled) return; this._settled = true; clearTimeout(this._timer);
@@ -883,6 +1099,7 @@
           ws.onerror = () => {};
         }
         _attachBootRtc() {
+          if (typeof _ctrl !== 'undefined' && _ctrl.offHold) return false;
           const b = window.__ttBootRtc;
           if (!b || !b.term || b.term.readyState !== 'open') return false;
           try { const st = b.pc && b.pc.iceConnectionState; if (st === 'failed' || st === 'closed') return false; } catch (e) { return false; }
@@ -895,6 +1112,7 @@
           try { const at = window.__ttCtrlAuthAt; window.__ttCtrlAuthAt = null; if (typeof at === 'number') _load.authAt = at; } catch (e) {}
           this._pc = b.pc;
           this._dc = b.term;
+          this._keyGate = b.reopened ? {} : null;
           const pending = (b.pending || []).splice(0);
           if (b.ctrl) {
             const ctrl = b.ctrl;
@@ -944,6 +1162,18 @@
             _linkHold.resume = () => { if (this.readyState !== 0) return; this._tries = 0; this._attempt(); };
             return;
           }
+          if (typeof _uiHold !== 'undefined' && _uiHold.on && !_uiHold.relink) {
+            const held = () => true;
+            window.__termtetherRetryNow = held;
+            _uiHold.resume = () => { if (this.readyState !== 0) return; this._tries = 0; this._attempt(); };
+            return;
+          }
+          if (typeof _appHold !== 'undefined' && _appHold.on) {
+            const held = () => true;
+            window.__termtetherRetryNow = held;
+            _appHold.resume = () => { if (this.readyState !== 0) return; this._tries = 0; this._attempt(); };
+            return;
+          }
           const mbx = globalThis.__ttMultibox;
           if (mbx && (mbx.held ? mbx.held() : (mbx.isBg && mbx.isBg()))) {
             const held = () => true;
@@ -957,7 +1187,7 @@
           clearTimeout(this._timer);
           this._timer = setTimeout(() => {
             if (gen !== this._gen || this._settled || this.readyState === 3) return;
-            if (this._needsTrust || this._gistDown || this._secBlocked) return;
+            if (this._needsTrust || this._gistDown || this._secBlocked || this._signingIn === gen) return;
             const snap = this._iceSnap(this._pc);
             this._abandonPeer(this._pc, this._dc, this._ctrlDc);
             this._fail(gen, snap);
@@ -1013,6 +1243,21 @@
           if (r && r.next === 'retry') throw new Error('relay re-mint: offline');
           return '';
         }
+        async _signInAgain(gen) {
+          const S = window.__ttSignInAgain;
+          if (!S || typeof S.run !== 'function') return false;
+          this._signingIn = gen;
+          let ok = false;
+          let cap = null;
+          try { ok = (await Promise.race([S.run(), new Promise((r) => { cap = setTimeout(() => r(false), 30e3); })])) === true; } catch (e) {}
+          clearTimeout(cap);
+          if (this._signingIn === gen) this._signingIn = 0;
+          if (gen !== this._gen || this._settled || this.readyState === 3) return true;
+          if (!ok || !this._accessToken()) return false;
+          this._tries = 0;
+          this._attempt();
+          return true;
+        }
         _signInUrl() {
           const host = this._idHost();
           if (host) {
@@ -1044,7 +1289,7 @@
           try { term = pc.createDataChannel(this._termLabel()); term.binaryType = 'arraybuffer'; } catch (e) { return false; }
           try { console.log('[termtether/rtc] terminal channel closed, transport up — re-opening on the same peer (' + n + '/' + REOPEN_MAX + ')'); } catch (e) {}
           conn('stall', 'terminal channel closed');
-          const b = { pc, term, ctrl, pending: [] };
+          const b = { pc, term, ctrl, pending: [], reopened: true };
           term.onmessage = (e) => { b.pending.push(e.data); };
           let settled = false;
           const giveUp = (why) => {
@@ -1136,6 +1381,7 @@
           if (oidc) {
             accessToken = this._accessToken();
             relayCap = this._relayCap();
+            if (!accessToken && typeof this._signInAgain === 'function' && await this._signInAgain(rtcGen)) throw new Error('sign-in: handed on');
             if (!accessToken) { this._secBlocked = true; clearTimeout(this._timer); conn('signIn', this._signInUrl()); throw new Error('sign-in required'); }
             if (!relayCap) relayCap = await this._remintRelay('missing');
             else _relayNote('stored', 'stored');
@@ -1188,21 +1434,25 @@
           }
           this._pc = pc;
           const termLabel = this._termLabel();
-          const dc = pc.createDataChannel(termLabel); dc.binaryType = 'arraybuffer'; this._dc = dc;
-          this._armLiveness(pc, dc);
+          const ctrlOnly = typeof _uiHold !== 'undefined' && _uiHold.on && _uiHold.relink;
+          const dc = ctrlOnly ? null : pc.createDataChannel(termLabel); this._dc = dc;
+          if (dc) { dc.binaryType = 'arraybuffer'; this._armLiveness(pc, dc); }
           let authOk = !oidc;
-          const winIfReady = () => { if (authOk && this._termReady && !this._settled) this._win(); };
+          const winIfReady = () => {
+            if (!authOk || _ctrl.offHold || this._settled) return;
+            if (ctrlOnly) this._keepCtrl(pc); else if (this._termReady) this._win();
+          };
           try {
             const ctrl = pc.createDataChannel('ctrl'); ctrl.binaryType = 'arraybuffer';
             ctrl.onopen = () => {
               if (oidc) { _load.authAt = _perfNow(); try { ctrl.send(JSON.stringify({ type: 'auth', token: accessToken })); } catch (e) {} }
-              else _ownCtrl(ctrl, null, pc);
+              else _offAttest(ctrl, () => { _ownCtrl(ctrl, null, pc); if (ctrlOnly) winIfReady(); }, () => this._abandonPeer(pc, dc, ctrl));
             };
             ctrl.onclose = () => _releaseCtrl(ctrl);
             ctrl.onmessage = (e) => {
               const m = _ctrlParse(e.data);
               if (m && m.type === 'auth') {
-                if (m.ok) { authOk = true; try { localStorage.removeItem(ttAtKey() + ':reissue'); } catch (er) {} this._k |= 2; _ownCtrl(ctrl, null, pc); winIfReady(); _voiceSignalReady(); }
+                if (m.ok) { authOk = true; try { const S = window.__ttSignInAgain; if (S && S.rearm) S.rearm(); } catch (er) {} try { localStorage.removeItem(ttAtKey() + ':reissue'); } catch (er) {} this._k |= 2; _offAttest(ctrl, () => { _ownCtrl(ctrl, null, pc); winIfReady(); _voiceSignalReady(); }, () => this._abandonPeer(pc, dc, ctrl)); }
                 else {
                   this._secBlocked = true;
                   try { localStorage.removeItem(ttAtKey()); if (m.why === 'revoked-before' || typeof m.why !== 'string') localStorage.setItem(ttAtKey() + ':reissue', String(Date.now())); } catch (er) {}
@@ -1214,9 +1464,11 @@
             };
             this._ctrlDc = ctrl;
           } catch (e) {}
-          dc.onopen = () => { this._termReady = true; winIfReady(); };
-          dc.onmessage = (e) => { if (this._t === dc) this._emit('message', { data: e.data }); };
-          dc.onclose = () => this._termClosed(dc);
+          if (dc) dc.onopen = () => { this._termReady = true; winIfReady(); };
+          if (dc) {
+            dc.onmessage = (e) => { if (this._t === dc) this._emit('message', { data: e.data }); };
+            dc.onclose = () => this._termClosed(dc);
+          }
           const cands = [];
           pc.onicecandidate = (e) => {
             if (!e.candidate) return;
@@ -1278,7 +1530,7 @@
           if (!quietRace) conn('step', 'resume', 'verified');
           return { pc, ctrl };
         }
-        _raceChallenger(incumbent) {
+        _raceChallenger(incumbent, opts) {
           if (this._challenger) return;
           if ((globalThis.__ttContention && globalThis.__ttContention.isHeld())) return;
           if (this._qsBusy || this._qsWon) return;
@@ -1296,7 +1548,8 @@
             try { if (window.__termtetherRetryNow === standDown) window.__termtetherRetryNow = prevRetry; } catch (e) {}
           };
           this._startChallenger().then((won) => {
-            const back = incumbent && (incumbent.iceConnectionState === 'connected' || incumbent.iceConnectionState === 'completed');
+            const heard = opts && typeof opts.heard === 'function';
+            const back = heard ? !!opts.heard() : incumbent && (incumbent.iceConnectionState === 'connected' || incumbent.iceConnectionState === 'completed');
             if (c.abandoned || back || this.readyState !== 1) {
               conn('step', 'resume', back ? 'recovered' : 'failed');
               this._abandonPeer(won.pc, null, won.ctrl, true);
@@ -1325,6 +1578,7 @@
               return;
             }
             this._t = dc; this._termReady = true;
+            this._keyGate = {};
             _ownCtrl(won.ctrl, null, pc);
             won.ctrl.onclose = () => _releaseCtrl(won.ctrl);
             conn('unstall');
@@ -1378,7 +1632,7 @@
           if (typeof _load === 'object') _load.gatherMs = Math.round(_perfNow() - g0);
           say('step', 'direct', 'negotiating');
           const offerT = this._sig('offer');
-          // SAFETY: per-connection nonce the box signs with dtls (audit F3). A CSPRNG or a throw, never Math.random.
+          // SAFETY: per-connection nonce the box signs with dtls. A CSPRNG or a throw, never Math.random.
           const _nonce = crypto.randomUUID();
           const offerBody = JSON.stringify({ sdp: pc.localDescription.sdp, candidates: cands, nonce: _nonce });
           const offerOpts = { method: 'POST', headers: { 'content-type': 'application/json' }, cache: 'no-store', body: offerBody };

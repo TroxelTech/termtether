@@ -16,7 +16,7 @@ export function makeRestoreAlarmHandler({ dir, callerOwner, readJsonBody, log = 
     if (req.method !== 'POST') return j(405, { ok: false, error: 'GET or POST' });
     const who = callerOwner(req);
     if (!who) return j(403, { ok: false, error: 'login required' });
-    readJsonBody(req, (m) => {
+    readJsonBody(req, res, (m) => {
       const action = m && typeof m.action === 'string' ? m.action : '';
       if (action === 'save-gap-retry') {
         if (typeof saveNow !== 'function') return j(501, { ok: false, error: 'save not available on this box' });

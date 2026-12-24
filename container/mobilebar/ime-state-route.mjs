@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { JSON_HEADERS } from './http-util.mjs';
-import { clientTty, tmuxRun } from './tmux.mjs';
+import { clientTty, clientFormatArgs, clientFormatValue, tmuxRun } from './tmux.mjs';
 import { callerOwner } from './client-owner.mjs';
 import { registerRoutes } from './route-registry.mjs';
 
@@ -43,8 +43,10 @@ export function createImeStateRoute({ clientTty: tty0 = clientTty, tmuxRun: tmux
     try { cid = new URL(req.url, 'http://x').searchParams.get('cid') || ''; } catch (e) {}
     const ctty = tty0(cid, owner(req));
     if (!ctty) return send({ ok: true, known: false });
-    tmux(['display-message', '-c', ctty, '-p', PANE_FMT], (e, out) => {
-      const p = e ? null : parsePaneLine(out);
+    const args = clientFormatArgs(ctty, PANE_FMT);
+    if (!args) return send({ ok: true, known: false });
+    tmux(args, (e, out) => {
+      const p = e ? null : parsePaneLine(clientFormatValue(out, ctty));
       if (!p) return send({ ok: true, known: false });
       const relay = () => send({ ok: true, known: true, alt: p.alt, mode: p.mode, secret: true, relay: true });
       if (isRemoteRelay(p.cmd)) return relay();

@@ -131,8 +131,16 @@ export const APP_JS = `(() => {
   // The type is split so this browser Response is not a hand-built box reply header. json-headers
   // scans this file as a server module, and a literal application/json content-type fails that scan.
   var jsonType = 'application/' + 'json';
+  // Box routes this listener does not serve. The toolbar sends them over the ctrl channel once it is up;
+  // before that, and for an EventSource, they would reach this listener and 404. They are answered here,
+  // with no request: a fetch gets a 503 naming local mode, which the callers' own failure paths take, and
+  // a stream is closed at once, as a refused one is.
+  var unserved = /^(?:[a-z][a-z0-9+.-]*:[/][/][^/?#]*)?[/]__termtether[/](?:server-version|notifs|restore-alarm|term-notice|events|metrics)(?:[?#]|$)/i;
   window.fetch = function (input, init) {
     var url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (unserved.test(url)) {
+      return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'local-mode' }), { status: 503, headers: { 'content-type': jsonType } }));
+    }
     if (url.indexOf('/__termtether/rtc/ice') !== -1) {
       return Promise.resolve(new Response(JSON.stringify({ iceServers: [] }), { status: 200, headers: { 'content-type': jsonType } }));
     }
@@ -147,6 +155,25 @@ export const APP_JS = `(() => {
     }
     return origFetch(input, init);
   };
+  var OrigES = window.EventSource;
+  if (typeof OrigES === 'function') {
+    var ES = function (url, opts) {
+      if (!unserved.test(String(url || ''))) return new OrigES(url, opts);
+      var es = { url: String(url), readyState: 2, withCredentials: false, onopen: null, onmessage: null, onerror: null,
+        close: function () {}, addEventListener: function (t, fn) { if (t === 'error' && typeof fn === 'function') held.push(fn); },
+        removeEventListener: function () {}, dispatchEvent: function () { return true; } };
+      var held = [];
+      window.setTimeout(function () {
+        var ev = { type: 'error', target: es };
+        if (typeof es.onerror === 'function') { try { es.onerror(ev); } catch (e) {} }
+        for (var i = 0; i < held.length; i++) { try { held[i](ev); } catch (e) {} }
+      }, 0);
+      return es;
+    };
+    ES.prototype = OrigES.prototype;
+    ES.CONNECTING = 0; ES.OPEN = 1; ES.CLOSED = 2;
+    window.EventSource = ES;
+  }
   var Orig = window.RTCPeerConnection;
   if (typeof Orig === 'function') {
     var Wrapped = function () {

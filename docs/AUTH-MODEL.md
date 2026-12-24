@@ -18,6 +18,9 @@ The box does **not** trust a token *we* signed.
   or signed by another key is refused. ([claim test](../container/mobilebar/oidc.claim.test.mjs)) A token
   with no expiry, a non-numeric expiry, `email_verified:false`, or control characters in its identity
   claim is refused too. ([claim test](../container/mobilebar/oidc.claim.test.mjs))
+  `exp`, `iat` and `nbf` must be JSON numbers (a quoted number is refused), and a token dated more than 5
+  minutes ahead of the box's clock (60 seconds for `nbf`) is refused. Keep the box's clock synced: the box's
+  log says when this is why a sign-in failed. ([claim test](../container/mobilebar/oidc.claim.test.mjs))
 - A JWKS the box cannot refresh is trusted for at most 24h from the fetch that produced it; past that no
   identity verifies until a refresh succeeds, so a key the issuer rotated out stops working.
   ([claim test](../container/mobilebar/oidc-jwks.claim.test.mjs))
@@ -142,7 +145,10 @@ Who can forge / grant:
   establish or change the trust root; only an owner-authenticated `login` may.
   ([claim test](../container/oidc-pin.claim.test.mjs)) `TT_PIN_FROM_AUTHZ=1` (headless first enrolment)
   is read from the process environment only, never from `relay.env`, and for the owner and the
-  issuer/aud only ever establishes a first pin. ([claim test](../container/oidc-pin.claim.test.mjs)) For
+  issuer/aud only ever establishes a first pin. ([claim test](../container/oidc-pin.claim.test.mjs)) If
+  another command pins an owner after that run saw none but before it takes the config lock, that owner
+  stays and the `/__authz` answer is not written.
+  ([claim test](../container/ensure-config-owner.claim.test.mjs)) For
   the handle-bind key it also lets that run replace or clear a pinned key, so it is ignored under the
   unattended auto-update (`TT_AUTO_UPDATE`) for every pin, which also drops it from its environment.
   ([claim test](../container/login-oidc-tofu.claim.test.mjs)) After a refused change the box is **not
@@ -540,8 +546,9 @@ test.
   non-hidden path under `$HOME` (or `TT_COLLAB_SAVE_ROOTS`), never overwrites, never sets an exec bit,
   and refuses TermTether's config and state. *Trust assumption.* These path rules guard against an
   agent's mistake; a process running as the box user can read and write those files anyway.
-- **Enabling collaboration or GitHub verification keeps no GitHub token.** `termtether collab setup`,
-  `termtether verify on`, and Settings request the `gist` scope only. An owner link, when present, must
+- **Turning collaboration on asks nothing of GitHub; GitHub verification keeps no GitHub token.**
+  Collaboration is a setting (`collab.enabled`). `termtether verify on` and Settings request the `gist`
+  scope only. An owner link, when present, must
   be the approving account. Otherwise the approving account is the one recorded. The token is dropped
   once the gist is written. It is used only to read the approving account and write the gist. A later
   read of that gist is unauthenticated. Deleting the gist, when neither feature is on, takes one fresh

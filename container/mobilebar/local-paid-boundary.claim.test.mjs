@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import '../scratch-home.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'tt-local-paid-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });

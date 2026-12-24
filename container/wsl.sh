@@ -153,19 +153,34 @@ _tt_systemd_refuse() {
   _tt_wsl_say "termtether: systemd is not running${who}. Nothing was installed."
   _tt_wsl_say "  TermTether needs systemd as PID 1. Install on a machine that boots systemd."
 }
-
-TT_INSTALL_PS1_SERVED=false
+tt_arch_preflight() {
+  local s m bits
+  s="${TT_UNAME_S:-$(uname -s 2>/dev/null || true)}"
+  m="${TT_UNAME_M:-$(uname -m 2>/dev/null || true)}"
+  bits="${TT_LONG_BIT:-$(getconf LONG_BIT 2>/dev/null || true)}"
+  [ "$s" = Linux ] || return 0
+  case "$m" in
+    x86_64|amd64|aarch64|arm64)
+      [ "${bits:-64}" = 64 ] && return 0
+      m="$m with a 32-bit userland" ;;
+  esac
+  _tt_wsl_say "termtether: this machine is Linux on ${m:-an unknown CPU}. Nothing was installed."
+  _tt_wsl_say "  Browsers reach a TermTether box only over WebRTC, and its WebRTC library has no build for this platform."
+  _tt_wsl_say "  Supported: Linux on x86_64 or 64-bit ARM (glibc or musl), and macOS. On a Raspberry Pi, use a 64-bit OS."
+  if [ -n "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then
+    _tt_wsl_say "  The update stopped. The box stays on the version it has and keeps working."
+  fi
+  return 1
+}
 
 tt_wsl_keepalive_notice() {
   local base="${1:-termtether.io}" dname fix
   [ "$(tt_wsl_detect)" = wsl2 ] || return 0
   [ "${TT_WSL_BOOTSTRAP:-}" != 1 ] || return 0
   dname="${WSL_DISTRO_NAME:-this WSL distro}"
-  if [ "${TT_INSTALL_PS1_SERVED:-false}" = true ]; then
-    fix="in Windows PowerShell run   & ([scriptblock]::Create((irm https://$base/install.ps1))) -Repair"
-  else
-    fix="keep a Windows terminal open on this distro for now"
-  fi
+  fix="in Windows PowerShell run   & ([scriptblock]::Create((irm https://$base/install.ps1))) -Repair"
+  if (LC_ALL=C; [[ "${WSL_DISTRO_NAME:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]); then fix="$fix -Distro $WSL_DISTRO_NAME"
+  elif [ -n "${WSL_DISTRO_NAME:-}" ]; then fix="keep a Windows terminal open on this distro"; fi
   tt_notice action "No keep-alive task for $dname: WSL stops this box when no Windows terminal is open." "$fix"
 }
 
