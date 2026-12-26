@@ -1,13 +1,17 @@
 import { parseRtp, createRtpSender, audioSection, createOggOpusWriter, createPcmuFramer, parseVoiceFrame } from './voice-rtp.mjs';
 import {
   deviceNames, loadPlan, idlePlan, parseShortModules, paneModules, hasDevices, hasIdle, IDLE_SINK,
-  parseStat, findAgent, parseStreams, routeMoves, streamEvent, triggerPlan, claudeVoiceHint, pulseEnv,
-  parseShortDevices, parkMoves, voiceShowing, endPlan, idleModules, boxOwnedServer, idleInUse,
+  parseStat, findAgent, parseStreams, routeMoves, streamEvent, pulseEnv,
+  parseShortDevices, parkMoves, idleModules, boxOwnedServer, idleInUse,
   SUSPEND_MODULE, suspendModuleIndexes, suspendStillArms, keepAwakePlan, keepAwakeChunk, KEEP_AWAKE_MS,
-  unsuspendPlan, codexVoiceFailed, CODEX_WATCH_MS, CODEX_RESTART_MS, CODEX_DEVICE_HINT, CODEX_DEVICE_AGAIN,
-  codexVoiceTyped, CODEX_ENTER_GAP_MS,
+  unsuspendPlan, CODEX_WATCH_MS, CODEX_RESTART_MS, CODEX_DEVICE_HINT, CODEX_DEVICE_AGAIN,
 } from './voice-pane.mjs';
+import {
+  triggerPlan, endPlan, claudeVoiceHint, voiceShowing, codexVoiceFailed, codexVoiceTyped, CODEX_ENTER_GAP_MS,
+  loadKnownGood, versionCheck, agentName, createVersionReader,
+} from './agent-voice-adapter.mjs';
 import { paneIdOk } from './pane-target.mjs';
+import { clientOutWith } from './client-format.mjs';
 import { createVad, clampPauseMs, VAD_RATE } from './voice-vad.mjs';
 import { parseSessionFile, claudeDir, createTurnTracker, createLineSplitter, speakable } from './voice-reply.mjs';
 import * as fs from 'node:fs';
@@ -50,16 +54,25 @@ export function voiceEnabled(env = {}, platform = process.platform) {
 }
 
 const errFrame = (why, hint) => ({ type: 'voice', op: 'error', why, ...(hint ? { hint } : {}) });
+const paneGone = (e) => Boolean(e && e.code === 'pane-gone');
+const PANE_GONE_HINT = 'The pane this call was in has closed';
+const notStarted = () => Object.assign(new Error('voice-not-started'), { code: 'voice-not-started' });
+const NOT_STARTED_WHAT = {
+  claude: 'Space went in but no \u25cf REC came up. Is voice on, in tap mode?',
+  codex: '/voice went in but its voice strip never came up.',
+};
 
 export function createVoiceHub(deps) {
   const {
-    ndc, iceStrings, tmuxP, clientTty, ownerTag, spawn, execFile,
+    ndc, iceStrings, tmuxOut, clientTty, ownerTag, spawn, execFile,
     readFileSync, readdirSync, env = process.env, uid = (process.getuid ? process.getuid() : null),
     home = env.HOME || '', selfPid = process.pid, log = console,
     setTimer = setTimeout, clearTimer = clearTimeout, maxSessions = VOICE_MAX_SESSIONS, connectMs = VOICE_CONNECT_MS,
     rand = Math.random,
     statSize = (p) => fs.statSync(p).size, readTail = defaultReadTail, now = Date.now, replyPollMs = REPLY_POLL_MS,
     readlinkSync = fs.readlinkSync, idleListenMs = VOICE_IDLE_LISTEN_MS,
+    agentVersion = createVersionReader({ execFile, statSync: fs.statSync, readlinkSync, env }),
+    knownGood = loadKnownGood(),
   } = deps;
   const penv = pulseEnv(env, uid);
   const say = (...a) => { try { log.log('[termtether/voice]', ...a); } catch {} };
@@ -216,37 +229,41 @@ export function createVoiceHub(deps) {
   const busyPanes = new Set();
 
   async function pressPlan(paneId, plan, inMode) {
-    if (inMode) await tmuxP(['send-keys', '-t', paneId, '-X', 'cancel']);
+    if (inMode) await tmuxOut(['send-keys', '-t', paneId, '-X', 'cancel']);
     for (const step of plan) {
       if (step.waitMs) await sleep(step.waitMs);
-      await tmuxP(['send-keys', '-t', paneId, ...step.keys]);
+      await tmuxOut(['send-keys', '-t', paneId, ...step.keys]);
     }
   }
-  const capture = (paneId) => tmuxP(['capture-pane', '-p', '-t', paneId]);
+  const capture = (paneId) => tmuxOut(['capture-pane', '-p', '-t', paneId]);
   async function waitScreen(paneId, ms, ok) {
     let screen = '';
     for (let t = 0; ; t += 100) {
-      try { screen = await capture(paneId); } catch { screen = ''; }
+      try { screen = await capture(paneId); } catch (e) {
+        if (paneGone(e)) throw e;
+        screen = '';
+      }
       if (ok(screen)) return { screen, ok: true };
       if (t >= ms) return { screen, ok: false };
       await sleep(100);
     }
   }
   async function pressCodex(paneId, want, inMode) {
-    if (inMode) await tmuxP(['send-keys', '-t', paneId, '-X', 'cancel']);
+    if (inMode) await tmuxOut(['send-keys', '-t', paneId, '-X', 'cancel']);
     let typed = 'typed';
     if (codexVoiceTyped(await capture(paneId))) typed = 'already typed';
     else {
-      await tmuxP(['send-keys', '-t', paneId, '-l', '/voice']);
+      await tmuxOut(['send-keys', '-t', paneId, '-l', '/voice']);
       await waitScreen(paneId, CODEX_ECHO_MS, codexVoiceTyped);
     }
     const done = (screen) => voiceShowing('codex', screen) !== want || !codexVoiceTyped(screen);
     for (const outcome of ['submitted', 'submitted on a second Enter']) {
       await sleep(CODEX_ENTER_GAP_MS);
-      await tmuxP(['send-keys', '-t', paneId, 'Enter']);
+      await tmuxOut(['send-keys', '-t', paneId, 'Enter']);
       if ((await waitScreen(paneId, CODEX_SUBMIT_MS, done)).ok) return `${typed}, ${outcome}`;
     }
-    return `${typed}, NOT submitted`;
+    say('keys codex', want ? 'stop' : 'start', 'in', paneId + ':', `${typed}, NOT submitted`);
+    throw notStarted();
   }
   const paneKeys = new Map();
   function onPane(paneId, fn) {
@@ -317,15 +334,24 @@ export function createVoiceHub(deps) {
       try {
         const tty = clientTty(f.cid, ownerTag(currentSub()));
         if (!tty) return fail('no-pane', 'Could not find the pane this window is showing');
-        const [paneId, panePidS, inModeS] = String(await tmuxP(['display-message', '-c', tty, '-p', '#{pane_id}\t#{pane_pid}\t#{pane_in_mode}'])).trim().split('\t');
+        let head;
+        try { head = await clientOutWith(tmuxOut, tty, '#{pane_id}\t#{pane_pid}\t#{pane_in_mode}'); }
+        catch (e) { say('no pane for', tty + ':', e.message); return fail('no-pane', 'Could not find the pane this window is showing'); }
+        const [paneId, panePidS, inModeS] = String(head).trim().split('\t');
         if (me.ended) return;
         const panePid = Number(panePidS);
         if (!paneIdOk(paneId) || !Number.isInteger(panePid) || panePid <= 1) return fail('no-pane', 'Could not find the pane this window is showing');
         if (busyPanes.has(paneId)) return fail('pane-busy', 'Voice is already on in this pane from another window');
         me.paneId = paneId; busyPanes.add(paneId);
-        const found = findAgent(panePid, readProcs());
+        const procs = readProcs();
+        const found = findAgent(panePid, procs);
         if (!found) return fail('no-agent', 'Start claude or codex in this pane first');
         me.agent = found.agent; me.agentPid = found.pid;
+        me.version = await agentVersion(found.pid, (procs.get(found.pid) || {}).argv || []).catch(() => '');
+        if (me.ended) return;
+        const vc = versionCheck(me.agent, me.version, knownGood.table);
+        me.versionWarn = vc.warn;
+        if (vc.warn) say(vc.warn, knownGood.problem ? `(known-good table: ${knownGood.problem})` : '');
         const sec = audioSection(f.sdp);
         if (!sec || sec.pcmuPt < 0) return fail('bad-offer', 'The phone offered no usable audio');
         const srv = await ensureServer();
@@ -429,24 +455,36 @@ export function createVoiceHub(deps) {
       if (me.opened || me.ended) return;
       me.opened = true; me.state = 'live';
       live.set(me.paneId, { panePid: 0, names: me.names });
-      tmuxP(['display-message', '-t', me.paneId, '-p', '#{pane_pid}']).then((o) => {
+      tmuxOut(['display-message', '-t', me.paneId, '-p', '#{pane_pid}']).then((o) => {
         const pid = Number(String(o).trim());
         if (live.has(me.paneId) && Number.isInteger(pid) && pid > 1) live.get(me.paneId).panePid = pid;
         startRouter();
         return sweep();
       }).catch(() => {}).then(() => {
         if (me.ended) return null;
-        if (me.menu && me.agent === 'claude') return inMode ? tmuxP(['send-keys', '-t', me.paneId, '-X', 'cancel']) : null;
-        return toggleIfShowing(me.paneId, me.agent, false, triggerPlan(me.agent), inMode);
+        if (me.menu && me.agent === 'claude') return inMode ? tmuxOut(['send-keys', '-t', me.paneId, '-X', 'cancel']) : null;
+        return toggleIfShowing(me.paneId, me.agent, false, triggerPlan(me.agent), inMode).then(async () => {
+          if (me.agent === 'claude' && !(await waitShowing(me, true, REC_CONFIRM_MS)) && !me.ended) throw notStarted();
+        });
       }).then(() => {
         if (me.ended) return;
         let hint = '';
         if (me.agent === 'claude') { try { hint = claudeVoiceHint(readFileSync(`${home}/.claude/settings.json`, 'utf8')); } catch { hint = claudeVoiceHint(''); } }
-        me.send({ type: 'voice', op: 'live', agent: me.agent, ...(me.menu ? { menu: true } : {}), ...(hint ? { hint } : {}) });
+        hint = [hint, me.versionWarn].filter(Boolean).join(' ');
+        me.send({ type: 'voice', op: 'live', agent: me.agent, ...(me.version ? { version: me.version } : {}), ...(me.menu ? { menu: true } : {}), ...(hint ? { hint } : {}) });
         say('live', me.agent, me.paneId);
         if (me.agent === 'codex') { me.codexUp = true; watchCodex(me); }
         if (me.menu && me.agent === 'claude' && me.rec) queueRec(me, { on: true });
-      }).catch(() => {});
+      }).catch((e) => {
+        say('start keys failed in', me.paneId + ':', e && e.message);
+        if (e && e.code === 'voice-not-started') {
+          const hint = `${agentName(me.agent, me.version)}: voice did not start. ${NOT_STARTED_WHAT[me.agent] || ''}`.trim();
+          say(hint);
+          abnormal(me, 'voice-not-started', hint);
+          return;
+        }
+        abnormal(me, paneGone(e) ? 'pane-gone' : 'tmux', paneGone(e) ? PANE_GONE_HINT : 'Voice could not press the agent\'s voice key');
+      });
     }
 
     async function stop(send) {
@@ -457,7 +495,7 @@ export function createVoiceHub(deps) {
       me.state = 'stopping';
       stopVad(me); stopReply(me);
       const how = me.menu && me.agent === 'claude' ? 'cancel' : 'stop';
-      if (wasLive) { try { await me.q; await toggleIfShowing(me.paneId, me.agent, true, endPlan(me.agent, how)); } catch {} }
+      if (wasLive) { try { await me.q; await toggleIfShowing(me.paneId, me.agent, true, endPlan(me.agent, how)); } catch (e) { say('stop keys failed in', me.paneId + ':', e && e.message); } }
       me.timers.push(setTimer(() => teardown(me, 'stopped'), wasLive ? (STOP_GRACE_MS[me.agent] || 800) : 0));
     }
 
@@ -467,8 +505,8 @@ export function createVoiceHub(deps) {
       const wasLive = me.opened, paneId = me.paneId, agent = me.agent, arming = me.arming;
       teardown(me, why, { quiet: true });
       if (!wasLive) return;
-      if (arming) cancelWhenShowing(paneId, agent).catch(() => {});
-      else toggleIfShowing(paneId, agent, true, endPlan(agent, 'cancel')).catch(() => {});
+      if (arming) cancelWhenShowing(paneId, agent).catch((e) => say('cancel failed in', paneId + ':', e && e.message));
+      else toggleIfShowing(paneId, agent, true, endPlan(agent, 'cancel')).catch((e) => say('cancel failed in', paneId + ':', e && e.message));
     }
     async function cancelWhenShowing(paneId, agent) {
       for (let t = 0; t <= REC_CONFIRM_MS; t += 100) {
@@ -485,12 +523,17 @@ export function createVoiceHub(deps) {
       queueRec(me, { on: f.on });
     }
     function queueRec(me, job) {
-      me.q = me.q.then(() => doRec(me, job)).catch((e) => say('rec failed:', e && e.message));
+      me.q = me.q.then(() => doRec(me, job)).catch((e) => {
+        say('rec failed:', e && e.message);
+        me.arming = false;
+        if (paneGone(e)) abnormal(me, 'pane-gone', PANE_GONE_HINT);
+        else if (!me.ended) me.send({ type: 'voice', op: 'rec', on: false, why: 'tmux' });
+      });
     }
     async function waitShowing(me, want, ms) {
       for (let t = 0; t <= ms; t += 100) {
         if (me.ended) return false;
-        if (voiceShowing(me.agent, await tmuxP(['capture-pane', '-p', '-t', me.paneId])) === want) return true;
+        if (voiceShowing(me.agent, await capture(me.paneId)) === want) return true;
         await sleep(100);
       }
       return false;
@@ -625,7 +668,10 @@ export function createVoiceHub(deps) {
       const tick = async () => {
         if (!me || me.ended || me.state !== 'live') return;
         let screen = '';
-        try { screen = await tmuxP(['capture-pane', '-p', '-t', me.paneId]); } catch { screen = ''; }
+        try { screen = await capture(me.paneId); } catch (e) {
+          if (paneGone(e)) { abnormal(me, 'pane-gone', PANE_GONE_HINT); return; }
+          screen = '';
+        }
         if (!me || me.ended || me.state !== 'live') return;
         if (voiceShowing('codex', screen)) {
           me.codexUp = true; me.codexRearm = false;

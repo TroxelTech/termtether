@@ -3,12 +3,12 @@
   if (typeof window === 'undefined') return;
   const P = window.__ttTbParts = window.__ttTbParts || {};
   if (P.themePane) return;
-  let _tb, TH, allVoices, bootDrop, cidP, closeSheet, closeTap, cmd, fillGlyphLabel, hookSheetKeyboard, key, onTap,
+  let _tb, TH, allVoices, bootDrop, cidP, closeSheet, closeTap, paneAct, fillGlyphLabel, hookSheetKeyboard, onTap,
     pickVoice, quiet, refocus, setMyWs, sheetKeep, toast, voiceScore, winAct, winsErrPanel, winsLoad;
   P.themePane = (api) => {
     _tb = api;
     ({
-      TH, allVoices, bootDrop, cidP, closeSheet, closeTap, cmd, fillGlyphLabel, hookSheetKeyboard, key, onTap,
+      TH, allVoices, bootDrop, cidP, closeSheet, closeTap, paneAct, fillGlyphLabel, hookSheetKeyboard, onTap,
       pickVoice, quiet, refocus, setMyWs, sheetKeep, toast, voiceScore, winAct, winsErrPanel, winsLoad,
     } = api);
     try { window.__ttSettingsBox = settingsBox; } catch (e) { quiet(e); }
@@ -171,7 +171,7 @@
       dests.forEach((w) => {
         const tgt = w.session + ':' + w.index;
         const b = document.createElement('button'); b.className = 'c7it c7win' + (w.active ? ' c7on' : '');
-        fillGlyphLabel(b, w.cmd, ' ' + w.session + ' ' + w.index + ' ' + (w.name || '(unnamed)') + (w.panes > 1 ? '  · ' + w.panes + 'p' : ''));
+        fillGlyphLabel(b, w.agent || w.cmd, ' ' + w.session + ' ' + w.index + ' ' + (w.name || '(unnamed)') + (w.panes > 1 ? '  · ' + w.panes + 'p' : ''));
         const go = () => pickJoinDir('Split in ' + w.index + ' ' + (w.name || ''), (dir) => {
           firePaneOp('join', tgt, '&dir=' + encodeURIComponent(dir));
         });
@@ -186,9 +186,10 @@
   function showPanePull() {
     const { ov, body } = paneSheetBox('Pull pane from…');
     const loading = document.createElement('div'); loading.style.cssText = 'padding:10px 4px;opacity:.8'; loading.textContent = 'Loading panes…'; body.appendChild(loading);
-    fetch('/__termtether/panes' + (cidP() ? '?' + cidP().slice(1) : ''), { cache: 'no-store' }).then((r) => r.json()).catch(() => ({})).then((d) => {
+    panesLoad().catch(() => null).then((d) => {
       if (!document.body.contains(ov)) return;
       body.textContent = '';
+      if (!d) { panesFailed(body); return; }
       const panes = (d && d.panes) || [];
       const mine = panes.find((p) => p.mine);
       const myWin = mine ? (mine.session + ':' + mine.index) : '';
@@ -200,7 +201,7 @@
         const last = p.panes === 1;
         const winLabel = (p.window || p.session) + ' ' + p.index;
         const b = document.createElement('button'); b.className = 'c7it c7win' + (p.active ? ' c7on' : '');
-        fillGlyphLabel(b, p.cmd, ' ' + p.session + ':' + p.index + '.' + p.pane + ' ' + (p.window || '') + (p.preview ? '  · ' + p.preview : '') + (last ? '  · last pane' : ''));
+        fillGlyphLabel(b, p.agent || p.cmd, ' ' + p.session + ':' + p.index + '.' + p.pane + ' ' + (p.window || '') + (p.preview ? '  · ' + p.preview : '') + (last ? '  · last pane' : ''));
         const go = () => pickJoinDir('Pull into this window', (dir) => {
           firePaneOp('pull', p.id, '&dir=' + encodeURIComponent(dir));
         });
@@ -215,22 +216,32 @@
   function showPaneSwap() {
     const { ov, body } = paneSheetBox('Swap with…');
     const loading = document.createElement('div'); loading.style.cssText = 'padding:10px 4px;opacity:.8'; loading.textContent = 'Loading panes…'; body.appendChild(loading);
-    fetch('/__termtether/panes' + (cidP() ? '?' + cidP().slice(1) : ''), { cache: 'no-store' }).then((r) => r.json()).catch(() => ({})).then((d) => {
+    panesLoad().catch(() => null).then((d) => {
       if (!document.body.contains(ov)) return;
       body.textContent = '';
+      if (!d) { panesFailed(body); return; }
       const others = ((d && d.panes) || []).filter((p) => !p.mine);
       if (!others.length) {
         const e = document.createElement('div'); e.style.cssText = 'padding:10px 4px;opacity:.8'; e.textContent = 'No other pane to swap with.'; body.appendChild(e);
       }
       others.forEach((p) => {
         const b = document.createElement('button'); b.className = 'c7it c7win' + (p.active ? ' c7on' : '');
-        fillGlyphLabel(b, p.cmd, ' ' + p.session + ':' + p.index + '.' + p.pane + ' ' + (p.window || ''));
+        fillGlyphLabel(b, p.agent || p.cmd, ' ' + p.session + ':' + p.index + '.' + p.pane + ' ' + (p.window || ''));
         onTap(b, () => firePaneOp('swap', p.id, ''));
         body.appendChild(b);
       });
       const back = document.createElement('button'); back.className = 'c7it'; back.textContent = '← Back'; onTap(back, () => showPane());
       body.appendChild(back);
     });
+  }
+  function panesLoad() {
+    return fetch('/__termtether/panes' + (cidP() ? '?' + cidP().slice(1) : ''), { cache: 'no-store' })
+      .then((r) => { if (!r.ok) throw new Error('http ' + r.status); return r.json(); });
+  }
+  function panesFailed(body) {
+    const e = document.createElement('div'); e.style.cssText = 'padding:10px 4px;opacity:.8'; e.textContent = 'Could not load panes from this TermTether.'; body.appendChild(e);
+    const back = document.createElement('button'); back.className = 'c7it'; back.textContent = '← Back'; onTap(back, () => showPane());
+    body.appendChild(back);
   }
   const PANE_LAYOUT_ITEMS = [['Even horizontal', 'even-horizontal'], ['Even vertical', 'even-vertical'],
     ['Main horizontal', 'main-horizontal'], ['Main vertical', 'main-vertical'], ['Tiled', 'tiled'], ['Next layout', 'next']];
@@ -262,33 +273,31 @@
     const back = document.createElement('button'); back.className = 'c7it'; back.textContent = '← Back'; onTap(back, () => showPane());
     body.appendChild(back);
   }
+  function sheetRow(grp, label, fn) {
+    const b = grp.appendChild(window.__ttShellDom.menuBtn(label, null, 'c7row'));
+    if (fn) onTap(b, fn);
+    return b;
+  }
   function showPane() {
     closeSheet();
     const ov = document.createElement('div'); ov.id = 'termtethersheet'; hookSheetKeyboard(ov); ov.className = 'c7center'; ov.dataset.pane = '1';
-    const box = document.createElement('div'); box.className = 'c7box';
-    const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'Pane'; box.appendChild(hd);
-    const act = (label, fn) => { const b = document.createElement('button'); b.className = 'c7it c7win'; b.textContent = label; onTap(b, () => { closeSheet(); fn(); refocus(); }); box.appendChild(b); return b; };
-    act('⇄ Switch pane', () => cmd('o'));
-    act('⛶ Maximize pane', () => cmd('z'));
-    act('▤ Split horizontal', () => cmd('"'));
-    act('▥ Split vertical', () => cmd('%'));
-    const kill = document.createElement('button'); kill.className = 'c7it c7win'; kill.textContent = '✕ Close pane';
-    kill.style.color = 'var(--ttred)';
-    closeTap(kill, '✕ Close pane — Confirm? Yes', 'Tap “Confirm? Yes” to close the pane', () => { cmd('x'); setTimeout(() => key('y\r'), 200); closeSheet(); refocus(); });
-    box.appendChild(kill);
-    const ar = document.createElement('div'); ar.className = 'c7hd'; ar.textContent = 'Arrange'; box.appendChild(ar);
+    const box = document.createElement('div'); box.className = 'c7box c7pin'; box.setAttribute('role', 'dialog'); box.setAttribute('aria-label', 'Pane');
+    const now = (fn) => () => { closeSheet(); fn(); refocus(); };
+    const { sheetGroup } = window.__ttShellDom;
+    const pg = sheetGroup(box, 'Pane');
+    sheetRow(pg, 'Split right', now(() => paneAct('split-h')));
+    sheetRow(pg, 'Split down', now(() => paneAct('split-v')));
+    sheetRow(pg, 'Maximize pane', now(() => paneAct('zoom')));
+    sheetRow(pg, 'Switch pane', now(() => paneAct('next')));
+    const ag = sheetGroup(box, 'Arrange');
     const gated = [];
-    const arrange = (label, fn) => {
-      const b = document.createElement('button'); b.className = 'c7it c7win'; b.textContent = label; b.disabled = !(storedPanes() > 1);
-      onTap(b, () => { if (!b.disabled) fn(); }); box.appendChild(b); gated.push(b);
-    };
-    arrange('▦ Layout…', () => showPaneLayouts());
-    arrange('↻ Rotate panes forward', () => { closeSheet(); paneLayout('rotate'); });
-    arrange('↺ Rotate panes back', () => { closeSheet(); paneLayout('rotate-back'); });
+    const arrange = (label, fn) => { const b = sheetRow(ag, label, null); b.disabled = !(storedPanes() > 1); onTap(b, () => { if (!b.disabled) fn(); }); gated.push(b); };
+    arrange('Layout ›', () => showPaneLayouts());
+    arrange('Rotate panes forward', () => { closeSheet(); paneLayout('rotate'); });
+    arrange('Rotate panes back', () => { closeSheet(); paneLayout('rotate-back'); });
     multiPane().then((yes) => { if (document.body.contains(ov)) gated.forEach((b) => { b.disabled = !yes; }); });
-    const mv = document.createElement('div'); mv.className = 'c7hd'; mv.textContent = 'Move across windows'; box.appendChild(mv);
-    const br = document.createElement('button'); br.className = 'c7it c7win'; br.textContent = '⧉ Break out to new window';
-    onTap(br, () => {
+    const mg = sheetGroup(box, 'Move across windows');
+    sheetRow(mg, 'Break out to new window', () => {
       const p = winAct('break', '', '', true);
       closeSheet(); refocus();
       p.then((r) => {
@@ -296,15 +305,14 @@
         else if (r && r.target) { const s = String(r.target).split(':')[0]; if (s) setMyWs(s); }
       }, quiet);
     });
-    box.appendChild(br);
-    const into = document.createElement('button'); into.className = 'c7it c7win'; into.textContent = '↗ Move pane into…';
-    onTap(into, () => showPaneJoin()); box.appendChild(into);
-    const pull = document.createElement('button'); pull.className = 'c7it c7win'; pull.textContent = '↙ Pull pane from…';
-    onTap(pull, () => showPanePull()); box.appendChild(pull);
-    const swp = document.createElement('button'); swp.className = 'c7it c7win'; swp.textContent = '⇄ Swap with…';
-    onTap(swp, () => showPaneSwap()); box.appendChild(swp);
-    const cl = document.createElement('button'); cl.className = 'c7close'; cl.textContent = 'Close'; onTap(cl, () => { closeSheet(); refocus(); });
-    box.appendChild(cl); ov.appendChild(box);
+    sheetRow(mg, 'Move pane into…', () => showPaneJoin());
+    sheetRow(mg, 'Pull pane from…', () => showPanePull());
+    sheetRow(mg, 'Swap with…', () => showPaneSwap());
+    const kill = sheetRow(sheetGroup(box, '', 'c7dz'), 'Close pane', null);
+    closeTap(kill, 'Close pane — confirm?', 'Tap again to close the pane', () => { closeSheet(); paneAct('kill'); });
+    const cl = document.createElement('button'); cl.className = 'c7close'; cl.textContent = 'Cancel'; onTap(cl, () => { closeSheet(); refocus(); });
+    const ft = document.createElement('div'); ft.className = 'c7foot'; ft.appendChild(cl);
+    box.appendChild(ft); ov.appendChild(box);
     ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeSheet(); });
     document.body.appendChild(ov);
   }

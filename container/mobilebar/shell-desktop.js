@@ -10,7 +10,7 @@
   const KEY_COMPOSE = 'termtetherComposeMode';
   const composeMode = () => (lsGet(KEY_COMPOSE) === 'talk' ? 'talk' : 'type');
   const KEY_FIT_MS = 250;
-  const TOP_VIEWS = ['sessions', 'settings'];
+  const BOOT_VIEWS = ['sessions', 'settings'];
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
@@ -86,6 +86,7 @@ html.tt-desk.tt-keys #terminal-container{bottom:calc(24px + var(--tt-keys-h,56px
 .ttui .ttrow:hover .ttmeta,.ttui .ttrow:focus-within .ttmeta{display:none}
 .ttui .ttrow:hover .tttw,.ttui .ttrow:hover .ttidx,.ttui .ttrow.ttsel .tttw,.ttui .ttrow.ttsel .ttmeta,.ttui .ttrow.ttsel .ttidx{color:var(--ttdimon)}
 .ttui .ttsess{font-weight:600;color:var(--tttext);height:26px}
+.ttui .ttsess.ttsys{font-weight:400;color:var(--ttsoft);opacity:.75}
 .ttui .ttcount{font:600 10.5px system-ui,sans-serif;color:var(--ttred);display:flex;align-items:center;gap:2px}
 .ttui .ttcount svg{width:11px;height:11px}
 .ttui .ttwin{padding-left:20px}
@@ -100,9 +101,11 @@ html.tt-desk.tt-keys #terminal-container{bottom:calc(24px + var(--tt-keys-h,56px
 .ttui .ttsym svg{width:12px;height:12px}
 .ttui .ttbell{color:var(--ttred)}
 .ttui .ttdone{color:var(--ttgreen)}
+.ttui .ttunk{color:var(--ttwarn)}
 .ttui .ttexit{font:10.5px ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
 .ttui .ttnote{padding:8px 14px;color:var(--ttdim);font-size:12px;white-space:normal}
 .ttui .ttnote.ttwarn{color:var(--ttwarn)}
+.ttui .ttnote.ttreconn{color:var(--ttretry)}
 .ttui .ttlink{display:block;padding:6px 14px;color:var(--ttmark);font-size:12px;text-align:left}
 .ttui .ttlink:hover{text-decoration:underline}
 .ttui .ttico{color:var(--ttdim);display:grid;place-items:center}
@@ -137,6 +140,8 @@ html.tt-desk.tt-keys #terminal-container{bottom:calc(24px + var(--tt-keys-h,56px
 #ttshell .ttsb{height:24px;display:flex;align-items:center;gap:5px;padding:0 8px;overflow:hidden;text-overflow:ellipsis}
 .ttui button.ttsb:hover{background:var(--tthover);color:var(--tttext)}
 #ttshell .ttsb.tton{color:var(--ttmark)}
+#ttshell .ttfullsw{display:flex}
+#ttshell .ttfullsw .ttsb{width:84px}
 #ttshell .ttsb[data-voice=connecting]{color:var(--ttwarn)}
 #ttshell .ttsb[data-voice=connected]{color:var(--ttgreen)}
 #ttshell .ttsb[data-voice=listening]{color:var(--ttred)}
@@ -174,9 +179,11 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
     }
     const Sk = ST();
     let active = false, open = lsGet(KEY_OPEN) !== '0';
-    let view = TOP_VIEWS.indexOf(lsGet(KEY_VIEW)) >= 0 ? lsGet(KEY_VIEW) : 'sessions';
-    let stack = Sk.parse(lsGet(KEY_STACK));
-    const saveStack = () => lsSet(KEY_STACK, Sk.serialize(stack));
+    let view = BOOT_VIEWS.indexOf(lsGet(KEY_VIEW)) >= 0 ? lsGet(KEY_VIEW) : 'sessions';
+    const stored = lsGet(KEY_STACK);
+    let stack = Sk.parse(stored, { off: ['chat'] });
+    let heldChat = Sk.isDocked(Sk.parse(stored), 'chat') ? Sk.parse(stored) : null;
+    const saveStack = () => lsSet(KEY_STACK, Sk.serialize(heldChat ? Sk.keep(stack, heldChat, 'chat') : stack));
     let width = Mo.clampSide(lsGet(KEY_W));
     let lastLeft = null, mounted = null, mountedView = '', badgeN = 0, conn = null, version = '';
 
@@ -192,13 +199,17 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       const b = h('button', { class: 'ttab', type: 'button', title: tip || label, attrs: { 'aria-label': label }, data: { view: name }, on: { click: () => iconClick(name) } }, icon(name));
       abBtns[name] = b; return b;
     };
+    const spacer = h('div', { class: 'ttspacer' });
     const hideAb = h('button', { class: 'ttab', type: 'button', data: { side: 'hide' }, on: { click: () => setOpen(!open) } }, icon('hide'));
     let hideIcon = 'hide';
     const act = h('nav', { class: 'ttact', attrs: { 'aria-label': 'Views' } },
       h('div', { class: 'ttbrand', title: 'termtether', text: 'tt%' }),
       ab('sessions', 'Workspaces', 'Workspaces (tmux sessions)'), ab('files', 'Files'), ab('snippets', 'Snippets'), ab('ports', 'HTTP Forwarding'),
-      h('div', { class: 'ttspacer' }), hideAb, ab('settings', 'Settings'));
+      ab('chat', 'Chat'), spacer, hideAb, ab('settings', 'Settings'));
     abBtns.sessions.appendChild(abBadge);
+    const chatBadge = h('span', { class: 'ttbadge', attrs: { hidden: '' } });
+    abBtns.chat.appendChild(chatBadge);
+    abBtns.chat.style.display = 'none';
 
     const sideTitle = h('span', { class: 'ttt' });
     const sideActs = h('span', { class: 'ttsideacts' });
@@ -242,18 +253,22 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       const r = moreBtn.getBoundingClientRect ? moreBtn.getBoundingClientRect() : { left: 0, bottom: 0 };
       const x = r.left - 150, y = r.bottom + 4;
       api.menu(x, y, [
+        ['Switch pane', () => api.paneAct('next')],
+        null,
+      ].concat(api.layoutItems(x, y), [
+        null,
         ['Break out to new window', () => api.paneBreak()],
         ['Move pane into…', () => api.paneJoin()],
         ['Pull pane from…', () => api.panePull()],
         ['Swap with…', () => api.paneSwap()],
-        ['Switch pane', () => { api.cmd('o'); api.refocus(); }],
-      ].concat(api.layoutItems(x, y)));
+      ]), { boxRows: true });
     });
+    moreBtn.setAttribute('data-ttro', '');
     const head = h('div', { class: 'tthead' }, crSess, h('span', { class: 'ttsep', text: '›' }), crWin, crState, h('span', { class: 'ttgrow' }),
       h('div', { class: 'ttgrp' },
-        iconBtn('splitv', 'Split right', () => { api.cmd('%'); api.refocus(); }),
-        iconBtn('splith', 'Split down', () => { api.cmd('"'); api.refocus(); }),
-        iconBtn('max', 'Maximize pane', () => { api.cmd('z'); api.refocus(); }),
+        iconBtn('splitv', 'Split right', () => api.paneAct('split-h')),
+        iconBtn('splith', 'Split down', () => api.paneAct('split-v')),
+        iconBtn('max', 'Maximize pane', () => api.paneAct('zoom')),
         moreBtn, closeBtn));
 
     const cdot = h('span', { class: 'ttcdot' });
@@ -271,8 +286,8 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       lastVoice = v || lastVoice;
       const word = voiceWord(lastVoice), mode = composeMode(), name = mode === 'talk' ? 'Talk' : 'Type';
       const min = word !== 'idle' && !document.getElementById('termtethercompose');
-      const label = (min ? 'Talk minimized, voice ' + word + ', click to restore' : 'Compose, ' + name + ' mode' + (word === 'idle' ? '' : ', voice ' + word));
-      sbMicWord.textContent = word === 'idle' ? name : (min ? 'Talk · ' : '') + word[0].toUpperCase() + word.slice(1);
+      const label = (min ? 'Talk minimized, voice ' + word + ', click to restore' : 'Type/Talk, ' + name + ' mode' + (word === 'idle' ? '' : ', voice ' + word));
+      sbMicWord.textContent = word === 'idle' ? 'Type/Talk' : (min ? 'Talk · ' : '') + word[0].toUpperCase() + word.slice(1);
       if (min) sbMic.setAttribute('data-min', ''); else sbMic.removeAttribute('data-min');
       sbIco.textContent = ''; sbIco.appendChild(icon(mode === 'talk' ? 'mic' : 'type'));
       sbMic.setAttribute('data-voice', word); sbMic.setAttribute('data-mode', mode);
@@ -290,6 +305,7 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       sbKeys.classList.toggle('tton', on);
       sbKeys.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
+    const sbFull = h('span', { class: 'ttfullsw' });
     const sbFb = h('button', {
       class: 'ttsb', type: 'button', title: 'Send feedback', attrs: { 'aria-label': 'Send feedback', 'data-ttowner': 'feedback' },
       on: { click: () => api.showFeedback() },
@@ -306,7 +322,7 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       if (FP()) FP().key().then((k) => { sbFp.title = k ? 'Box key: ' + k.words.join(' ') + '\n' + k.fp : 'Box key fingerprint: no key pinned in this browser'; }, () => {});
     }
     paintFp();
-    const status = h('footer', { class: 'ttstatus', attrs: { 'aria-label': 'Status bar' } }, sbBox, sbTr, sbVer, h('span', { class: 'ttgrow' }), sbAlerts, sbKeys, sbMic,
+    const status = h('footer', { class: 'ttstatus', attrs: { 'aria-label': 'Status bar' } }, sbBox, sbTr, sbVer, h('span', { class: 'ttgrow' }), sbAlerts, sbFull, sbKeys, sbMic,
       sbFb, sbFp,
       h('button', { class: 'ttsb', type: 'button', title: 'Settings', attrs: { 'aria-label': 'Settings' }, on: { click: () => show('settings') } }, icon('settings')));
     [act, side, head, status].forEach((el) => root.appendChild(el));
@@ -355,7 +371,8 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
       return c;
     }
     function mountView(name, opts) {
-      if (!(mounted && mountedView === name && !(opts && opts.remount))) {
+      const stale = !!(mounted && mounted.failed && mounted.failed());
+      if (!(mounted && mountedView === name && !(opts && opts.remount) && !stale)) {
         if (mounted && mounted.unmount) { try { mounted.unmount(); } catch (e) {} }
         clear(sideTop); clear(sideActs); clear(sideBody); mounted = null; mountedView = '';
         const V = VIEWS()[name];
@@ -447,6 +464,7 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
     }
     function showLower(name, opts) {
       const L = lower[name];
+      if (name === 'chat') heldChat = null;
       const had = !!L.m;
       const listUp = open && mountedView === Sk.TOP;
       view = Sk.TOP; lsSet(KEY_VIEW, view);
@@ -647,6 +665,56 @@ html.tt-pill.tt-desk #termtethercompose{border-color:var(--ttline2)}
     window.addEventListener('resize', () => { if (active) layout(); });
     layout();
     paintKeys();
+    const C = window.__ttChat;
+    if (C) {
+      C.attach(api, 'desk', { open: () => show('chat', { refresh: true }), settings: () => show('settings') });
+      const paintChat = (s) => {
+        const owner = !!(api.isOwner && api.isOwner()), on = s.on && owner;
+        abBtns.chat.style.display = on ? '' : 'none';
+        if (on && heldChat) { const was = heldChat; heldChat = null; setStack(Sk.keep(stack, was, 'chat')); }
+        else if (!owner && Sk.isDocked(stack, 'chat')) { heldChat = stack; setStack(Sk.close(stack, 'chat')); }
+        chatBadge.textContent = s.unread > 9 ? '9+' : String(s.unread);
+        if (on && s.unread) chatBadge.removeAttribute('hidden'); else chatBadge.setAttribute('hidden', '');
+        const label = 'Chat' + (s.unread ? ', ' + s.unread + ' unread' : '');
+        abBtns.chat.title = label; abBtns.chat.setAttribute('aria-label', label);
+      };
+      C.subscribe(paintChat);
+      if (typeof api.onRole === 'function') api.onRole(() => paintChat(C.state()));
+    }
+
+    const partBtns = [], F = () => window.__ttShell.full;
+    const paintParts = () => {
+      const own = !!(api.isOwner && api.isOwner()), up = F() ? F().on() : '';
+      partBtns.forEach((b) => { b.style.display = own ? '' : 'none'; });
+      clear(sbFull);
+      if (own && F()) F().offered().filter((v) => VIEWS()[v.name]).forEach((v) => {
+        const at = up === v.name, name = at ? 'Terminal' : v.title;
+        sbFull.appendChild(h('button', { class: 'ttsb', type: 'button', title: 'Switch to ' + (at ? 'the terminal' : v.title), attrs: { 'aria-label': name }, data: { full: v.name }, on: { click: () => F().toggle(v.name) } }, icon(at ? 'terminal' : v.icon), name));
+      });
+    };
+    if (F()) F().subscribe(paintParts);
+    const dropPartBtn = (b) => {
+      const name = b.dataset.part;
+      partBtns.splice(partBtns.indexOf(b), 1); delete abBtns[name]; b.remove();
+      if (mountedView === name) {
+        if (mounted && mounted.unmount) { try { mounted.unmount(); } catch (e) {} }
+        clear(sideTop); clear(sideActs); clear(sideBody); mounted = null; mountedView = '';
+      }
+      if (view !== name) return;
+      view = Sk.TOP; lsSet(KEY_VIEW, view);
+      if (open) show(Sk.TOP); else layout(true);
+    };
+    if (typeof api.onPartViews === 'function') api.onPartViews((list) => {
+      partBtns.slice().forEach((b) => { if (!list.some((v) => v.name === b.dataset.part)) dropPartBtn(b); });
+      list.forEach((v) => {
+        if (abBtns[v.name] || !VIEWS()[v.name] || v.full) return;
+        const b = h('button', { class: 'ttab', type: 'button', title: v.title, attrs: { 'aria-label': v.title }, data: { view: v.name, part: v.name }, on: { click: () => iconClick(v.name) } }, icon(v.icon));
+        abBtns[v.name] = b; partBtns.push(b);
+        act.insertBefore(b, spacer);
+      });
+      paintParts();
+    });
+    if (typeof api.onRole === 'function') api.onRole(paintParts);
 
     const widenFn = (px) => { wideOverride = px > 0 ? px : 0; if (active) layout(true); };
     window.__ttSettingsWiden = widenFn;

@@ -3,22 +3,23 @@
   if (typeof window === 'undefined') return;
   const P = window.__ttTbParts = window.__ttTbParts || {};
   if (P.settingsHub) return;
-  let _tb, TH, _tbTheme, aiModelShort, apkDownloadUrl, bumpFont, checkNotifySub, cidP, closeSheet, curFont, disablePush, dlUrl,
-    enablePush, extractLinks, getJson, hookSheetKeyboard, imeApply, installedAppVer, isMac, isOwnerUi, liveJson,
+  let _tb, TH, _tbTheme, aiModelShort, bumpFont, checkNotifySub, cidP, closeSheet, curFont, disablePush,
+    enablePush, extractLinks, getJson, hookSheetKeyboard, imeApply, isMac, isOwnerUi, liveJson,
     mayNotify, onTap, ownerUiShows, postJson, pushBlockedHere, pushEnabled, quiet, refocus, sendSubmit, showAIModel,
     showAgents, showBackup, showBoxMcp, showBoxSettings, showChannels, showCollab, showFeedback, showNotifications,
-    showShare, showSheet, showTelemetry, showThemes, showTmux, showUsage, showVoices, toast, ttHandle, twoTap,
-    verName, viaNotify, voiceLabel, wsHint;
+    showShare, showSheet, showTelemetry, showThemes, showTmux, showVoices, toast, ttHandle, twoTap,
+    viaNotify, voiceLabel, wsHint;
   P.settingsHub = (api) => {
     _tb = api;
     ({
-      TH, _tbTheme, aiModelShort, apkDownloadUrl, bumpFont, checkNotifySub, cidP, closeSheet, curFont, disablePush, dlUrl,
-      enablePush, extractLinks, getJson, hookSheetKeyboard, imeApply, installedAppVer, isMac, isOwnerUi, liveJson,
+      TH, _tbTheme, aiModelShort, bumpFont, checkNotifySub, cidP, closeSheet, curFont, disablePush,
+      enablePush, extractLinks, getJson, hookSheetKeyboard, imeApply, isMac, isOwnerUi, liveJson,
       mayNotify, onTap, ownerUiShows, postJson, pushBlockedHere, pushEnabled, quiet, refocus, sendSubmit, showAIModel,
       showAgents, showBackup, showBoxMcp, showBoxSettings, showChannels, showCollab, showFeedback, showNotifications,
-      showShare, showSheet, showTelemetry, showThemes, showTmux, showUsage, showVoices, toast, ttHandle, twoTap,
-      verName, viaNotify, voiceLabel, wsHint,
+      showShare, showSheet, showTelemetry, showThemes, showTmux, showVoices, toast, ttHandle, twoTap,
+      viaNotify, voiceLabel, wsHint,
     } = api);
+    try { if (sessionStorage.getItem(UPDATE_JOB_KEY)) setTimeout(watchUpdateJob, 2000); } catch (e) { /* empty */ }
     return { boxMcpView, runSnippet, settingsRows, showUpdates };
   };
 
@@ -47,7 +48,20 @@
       installed: 'Agent CLIs on this machine: ' + (inst.length ? inst.join(', ') : 'none found'),
     };
   }
+  function agentHooksView(d) {
+    const rows = d && d.ok === true && Array.isArray(d.hooks) ? d.hooks.filter((r) => r && HOOKS[r.harness]) : [];
+    if (!rows.length) return null;
+    const bad = rows.find((r) => r.state !== 'ok');
+    if (!bad) return { value: 'OK', line: 'In place for ' + rows.map((r) => HOOKS[r.harness][0]).join(', ') + '.', fix: false };
+    const [name, file] = HOOKS[bad.harness], ours = 'TermTether\'s ' + name + ' hooks ';
+    if (bad.state === 'unreadable') return { value: 'Unknown', line: file + ' could not be read as JSON, so ' + name + '\'s hooks cannot be checked.', fix: false };
+    const line = bad.changed ? ours + 'were in ' + file + ' at install and are not now: another program may have changed your ' + (bad.harness === 'claude' ? 'Claude' : name) + ' settings.'
+      : bad.state === 'replaced' ? ours + 'in ' + file + ' run another command, not this box\'s.' : ours + 'are missing from ' + file + '.';
+    return { value: bad.changed ? 'Changed' : bad.state === 'replaced' ? 'Not this box\'s' : 'Missing', line: line + ' Tap to re-install.', fix: true };
+  }
+  const HOOKS = { claude: ['Claude Code', '~/.claude/settings.json'], codex: ['Codex', '~/.codex/hooks.json'], grok: ['Grok', '~/.grok/hooks/termtether-agent.json'] };
   function settingsRows(item) {
+    const ia = (typeof globalThis !== 'undefined' && globalThis.__ttSettingsIa) || (typeof window !== 'undefined' && window.__ttSettingsIa);
     const onlyId = arguments.length > 1 ? arguments[1] : undefined;
     function verifyThisBox() {
       try { location.replace(location.pathname + location.search + '#ttv=1'); } catch (e) { quiet(e); }
@@ -64,6 +78,7 @@
       if (base && window.parent && window.parent !== window) {
         try { window.parent.postMessage({ type: 'tt-forget' }, 'https://sh.' + base); } catch (e) { quiet(e); }
       }
+      try { _tb.dropPartStores(); } catch (e) { quiet(e); }
       try { toast('Forgot the pinned key'); } catch (e) { quiet(e); }
       try { setTimeout(() => location.reload(), 600); } catch (e) { quiet(e); }
     }
@@ -76,7 +91,7 @@
       if (el && typeof el.set !== 'function') el.set = () => {};
       return el;
     }
-    function boxSettingSwitch(label, key, secure, desc) {
+    function boxSettingSwitch(label, key, secure, desc, saved) {
       const sw = rowSwitch({
         label: label, desc: desc, checked: false, pending: true, secure: secure,
         onToggle(next) {
@@ -94,7 +109,8 @@
             let on = !!next;
             if (rows && rows.length) for (let i = 0; i < rows.length; i++) if (rows[i].key === key) on = !!rows[i].value;
             sw.set({ pending: false, checked: on });
-            if (!(d && d.ok)) { sw.set({ pending: false, checked: !next }); toast((d && d.error) || 'Could not save'); }
+            if (!(d && d.ok)) { sw.set({ pending: false, checked: !next }); toast((d && d.error) || 'Could not save'); return; }
+            if (saved) saved(on);
           }).catch(() => { sw.set({ pending: false, checked: !next }); toast('Could not save'); });
         },
       });
@@ -104,6 +120,29 @@
         if (rows && rows.length) for (let i = 0; i < rows.length; i++) if (rows[i].key === key) on = !!rows[i].value;
         if (sw.set) sw.set({ pending: false, checked: on });
       }).catch((e) => { if (sw.set) sw.set({ pending: false }); quiet(e); });
+    }
+    function folderRow(it) {
+      if (!own('boxSettings')) return;
+      const url = '/__termtether/settings';
+      let set = () => {}, row = null;
+      const show = (rows, saved) => {
+        row = (rows || []).find((r) => r.key === it.key) || row;
+        if (row) set({ value: String(row.value), locked: !!row.locked, bad: !!row.problem,
+          note: row.problem || (row.locked ? 'Set by ' + row.env + ' on this TermTether. Change it there.' : saved ? 'Saved. New uploads go here.' : '') });
+      };
+      const save = (v) => postOk(url, v ? { key: it.key, value: v } : { key: it.key, reset: true }).then((d) => { show(d.settings, true); return d; }, (e) => ({ ok: false, error: e.message }));
+      const started = (d) => show(d && d.settings);
+      if (typeof item.fieldRow === 'function') {
+        set = item.fieldRow({ label: it.label, save: save, help: it.desc + ' A full path, or one that starts with ~/ for your home folder. A folder that is not there yet is created. Leave it empty for ~/uploads. Files you already uploaded stay where they are.' });
+      } else {
+        const b = item(it.label, () => {
+          if (row && row.locked) { toast('Set by ' + row.env + ' on this TermTether.'); return; }
+          const v = window.prompt(it.label, row ? row.value : '~/uploads');
+          if (v !== null) save(v.trim()).then((r) => { if (!r.ok) toast(r.error); });
+        }, { desc: it.desc });
+        set = (s) => { b.textContent = it.label + ': ' + s.value; };
+      }
+      getJson(url).then(started).catch(quiet);
     }
     function autoUpdateSwitch(it) {
       const sw = rowSwitch({
@@ -139,6 +178,30 @@
       const node = parent && parent.classList && parent.classList.contains('ttsetsw') ? parent : sw;
       if (node && node.style) node.style.display = 'none';
     }
+    function loadStripRows(it) {
+      if (!own('loadStrip')) return;
+      const P = () => _tb.loadStripPref(), at = () => (side ? 'side' : 'mid');
+      let side = (P() === 'off' ? _tb.loadStripAt() : P()) === 'side', stRow = null, nd = '';
+      const ndText = (v) => (typeof v === 'number' ? '127.0.0.1:' + v : String(v));
+      const paint = (s) => { const L = window.__ttLoadStrip; if (stRow) stRow.textContent = 'Netdata' + (nd ? ' at ' + nd : '') + ': ' + (L && L.statusLine ? L.statusLine(s) : 'not checked'); };
+      const apply = (v) => _tb.setLoadStrip(v, paint).then(() => paint(_tb.loadStripState()));
+      const sw = rowSwitch({ label: it.label, desc: it.desc, checked: P() !== 'off', onToggle: (on) => apply(on ? 'on' : 'off') });
+      const pl = item('Placement: ' + (side ? 'Side' : 'Middle'), () => {
+        side = !side; pl.textContent = 'Placement: ' + (side ? 'Side' : 'Middle');
+        _tb.saveLoadStripAt(at());
+        if (P() !== 'off') apply();
+      }, { desc: 'Middle, or to one side. ?loadstrip=mid|side|off tries one on this page.' });
+      const show = (rows) => (rows || []).forEach((r) => { if (r.key === 'metrics.netdataPort') { nd = ndText(r.value); addr.textContent = 'Netdata address: ' + nd; paint(_tb.loadStripState()); } });
+      const addr = item('Netdata address: 127.0.0.1:19999', () => {
+        const v = window.prompt('Netdata address: ip:port, a port (on 127.0.0.1) or an ip (port 19999). IPv6 in brackets: [::1]:19999', nd || '127.0.0.1:19999');
+        if (v && v.trim()) postOk('/__termtether/settings', { key: 'metrics.netdataPort', value: v.trim() }).then((d) => {
+          show(d && d.settings); if (sw && sw.set) sw.set({ checked: true }); apply('on');
+        }, (e) => toast(e.message));
+      }, { desc: 'Where TermTether reads Netdata: 127.0.0.1 or [::1] is this machine. Any other address is another machine, read over plain, unencrypted HTTP on your network. Setting one turns the strip on for this device. Nothing installs Netdata.' });
+      getJson('/__termtether/settings').then((d) => show(d.settings), quiet);
+      stRow = item('Netdata', () => { if (P() !== 'off') apply(); });
+      paint(_tb.loadStripState());
+    }
     function paintItem(it) {
       const kind = it.kind;
       const desc = it.desc;
@@ -146,7 +209,7 @@
       if (kind === 'slot') {
         if (it.slot !== 'quick-start') return;
         const qs = _tb._qs;
-        if (qs && qs.enabled) item((label || 'Quick start') + (qs.dot ? ' · ●' : ''), () => _tb.showQuickstart(), { desc: desc });
+        if (qs && qs.enabled) item(label + (qs.dot ? ' · ●' : ''), () => _tb.showQuickstart(), { desc: desc });
         return;
       }
       if (kind === 'theme') item('Theme: ' + (TH().NAMES[_tbTheme.curTheme] || 'Default'), () => showThemes(), { desc: desc });
@@ -191,7 +254,14 @@
             toast('Hidden files ' + (next ? 'shown' : 'hidden'));
           },
         });
-      } else if (kind === 'boxKey') boxSettingSwitch(label, it.key, it.secure, desc);
+      } else if (kind === 'loadStrip') loadStripRows(it);
+      else if (kind === 'boxKey') boxSettingSwitch(label, it.key, it.secure, desc);
+      else if (kind === 'folderKey') folderRow(it);
+      else if (kind === 'partSettings') {
+        const ps = ia && ia.partSettings ? ia.partSettings(_tb._parts) : [];
+        const saved = (key) => (on) => { try { _tb.partSettingSaved(key, on); } catch (e) { quiet(e); } };
+        for (let k = 0; k < ps.length; k++) boxSettingSwitch(ps[k].label, ps[k].key, undefined, ps[k].help, saved(ps[k].key));
+      }
       else if (kind === 'notifications') {
         if (!own('notifs') && mayNotify()) {
           const note = rowSwitch({
@@ -263,12 +333,30 @@
             label: label + (d.envForced ? ' (operator-set)' : ''),
           });
         }).catch(() => hideSwitch(sw));
-      } else if (kind === 'usage') { if (own('usage')) item(label, () => showUsage(), { desc: desc }); }
-      else if (kind === 'feedback') { if (own('feedback')) item(label, () => showFeedback(), { desc: desc }); }
+      } else if (kind === 'feedback') { if (own('feedback')) item(label, () => showFeedback(), { desc: desc }); }
       else if (kind === 'tmux') { if (own('boxSettings')) item(label, () => showTmux(), { desc: desc }); }
       else if (kind === 'boxSettings') { if (own('boxSettings')) item(label, () => showBoxSettings(), { desc: desc }); }
       else if (kind === 'agents') { if (own('agents')) item(label, () => showAgents(), { desc: desc }); }
       else if (kind === 'channels') { if (own('channels')) item(label, () => showChannels(), { desc: desc }); }
+      else if (kind === 'agentHooks') {
+        if (own('boxMcp')) {
+          let v = null, t = 0;
+          const show = (x) => { hk.textContent = label + ' · ' + x; };
+          const hk = item(label, () => {
+            if (!v) return;
+            if (!v.fix) return toast(v.line, 6000);
+            if (!t) { show('Tap again to re-install'); toast(v.line, 3000); t = setTimeout(() => { t = 0; show(v.value); }, 3000); return; }
+            clearTimeout(t); t = 0; show('Re-installing…');
+            startUpdateJob();
+          }, { desc: desc });
+          getJson('/__termtether/box-mcp').then((d) => {
+            v = agentHooksView(d);
+            const dl = v && hk.querySelector && hk.querySelector('.ttsetd');
+            if (v) show(v.value);
+            if (dl) dl.textContent = v.line;
+          }).catch(quiet);
+        }
+      }
       else if (kind === 'boxMcp') {
         if (own('boxMcp')) {
           const mcpItem = item(label, () => showBoxMcp(), { desc: desc });
@@ -316,12 +404,13 @@
         if (!own('collab')) return;
         const row = item(label, () => showCollab(), { desc: desc });
         collabState().then((d) => { if (d && d.verify && row) row.textContent = label + ' · Verified'; });
-      } else if (kind === 'collab') {
-        if (!own('collab')) return;
-        const collabItem = rowSwitch({
-          label: label, desc: desc, checked: false, secure: 'off', flip: false, onToggle() { showCollab(); },
-        });
-        collabState().then((d) => { if (d && collabItem.set) collabItem.set({ checked: !!d.collab }); });
+      } else if (kind === 'socialLink') {
+        if (it.gate && !own(it.gate)) return;
+        item(label, () => {
+          if (typeof window.__ttOpenSettingsSection === 'function') window.__ttOpenSettingsSection('collaboration');
+        }, { desc: desc });
+      } else if (typeof item.paintKind === 'function' && item.paintKind(it)) {
+        /* empty */
       } else if (kind === 'share') { if (own('share')) item(label, () => showShare(), { desc: desc }); }
       else if (kind === 'links') item(label, () => showSheet(extractLinks()), { desc: desc });
       else if (kind === 'guestNote') {
@@ -331,7 +420,7 @@
         if (soItem) twoTap(soItem, 'Sign out everywhere — Confirm? Yes', 'Re-login required on every device, including this one', () => {
           soItem.textContent = 'Signing out…';
           fetch('/__termtether/revoke-all', { method: 'POST', cache: 'no-store' }).then((r) => r.json()).then((d) => {
-            if (d && d.ok) { toast('Signed out all devices — re-login required'); if (!(window.__ttMultibox && window.__ttMultibox.signedOut())) setTimeout(() => location.reload(), 900); }
+            if (d && d.ok) { toast('Signed out all devices — re-login required'); const gone = _tb.dropPartStores(); if (!(window.__ttMultibox && window.__ttMultibox.signedOut())) setTimeout(() => gone.then(() => location.reload()), 900); }
             else {
               const code = d && d.code;
               if ((code === 'superseded' || code === 'throttled') && d.error) toast(d.error.charAt(0).toUpperCase() + d.error.slice(1), 6000);
@@ -345,8 +434,7 @@
         twoTap(forgetItem, 'Forget this TermTether — Confirm? Yes', 'Stops trusting the pinned key. Sign-in stays.', forgetThisBox);
       }
     }
-    const ia = (typeof globalThis !== 'undefined' && globalThis.__ttSettingsIa) || (typeof window !== 'undefined' && window.__ttSettingsIa);
-    const ctx = { touch: !!_tb._ttTouch, mac: !!isMac, owner: isOwnerUi() === true, mayNotify: !!mayNotify(), own: own, qs: _tb._qs };
+    const ctx = { touch: !!_tb._ttTouch, mac: !!isMac, owner: isOwnerUi() === true, mayNotify: !!mayNotify(), own: own, qs: _tb._qs, parts: _tb._parts };
     const cats = ia && ia.catalog ? ia.catalog(ctx) : [];
     for (let c = 0; c < cats.length; c++) {
       const cat = cats[c];
@@ -410,7 +498,7 @@
     if (F && F.backToList) F.backToList();
   }
   function showDepDetail(r) {
-    const box = settingsBox({ title: r.label, category: 'TermTether', onBack: () => showUpdates() });
+    const box = settingsBox({ title: r.label, category: 'TermTether', standalone: !_updatesBackToSettings, onBack: () => showUpdates() });
     const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = r.label; box.appendChild(hd);
 
     const verdict = document.createElement('div');
@@ -448,36 +536,89 @@
     box.appendChild(cl);
   }
 
+  const UPDATE_JOB_KEY = 'tt_sysjob_update';
+  const UPDATE_JOB_POLL_MS = 3000;
+  const UPDATE_JOB_MAX_MS = 20 * 60 * 1000;
+  let _updateWatch = null;
+  const jobUrl = (op) => '/__termtether/sys-job?job=update' + (op ? '&op=' + op + cidP() : '');
+  function openUpdateJob() {
+    fetch(jobUrl('open'), { method: 'POST', cache: 'no-store' }).then((r) => r.json()).then((d) => {
+      if (!(d && d.ok)) toast(d && d.attach ? 'Its window is on its own tmux server: ' + d.attach : d && d.error === 'no-client' ? 'Its window is in the termtether_sys workspace' : 'Could not open the update window', 6000);
+    }).catch(() => toast('Could not open the update window', 4000));
+  }
+  function startUpdateJob() {
+    fetch('/__termtether/server-update', { method: 'POST', cache: 'no-store' })
+      .then((r) => r.json()).then((d) => {
+        if (d && d.ok) { toast(d.already ? 'A server update is already running' : d.where === 'private' ? 'Updating the server on its own tmux server: a workspace of yours is named termtether_sys' : 'Updating the server in the background…', d.where ? 6000 : 3000); watchUpdateJob(); }
+        else toast('Server update could not start' + (d && d.error ? ' (' + d.error + ')' : ''), 5000);
+      })
+      .catch(() => { toast('Server update could not start', 5000); });
+  }
+  function updateJobOutcome(d) {
+    const st = d && d.state;
+    if (st === 'ok') return { done: true, ok: true, text: 'Server updated' };
+    if (st === 'failed') return { done: true, ok: false, text: 'Server update failed — tap to open its window' };
+    if (st === 'idle') return { done: true, ok: null, text: '' };
+    return null;
+  }
+  function watchUpdateJob() {
+    if (_updateWatch) return;
+    const started = Date.now();
+    const w = _updateWatch = { t: 0 };
+    try { sessionStorage.setItem(UPDATE_JOB_KEY, String(started)); } catch (e) { /* empty */ }
+    const stop = () => { clearTimeout(w.t); if (_updateWatch === w) _updateWatch = null; try { sessionStorage.removeItem(UPDATE_JOB_KEY); } catch (e) { /* empty */ } };
+    const tick = () => {
+      if (_updateWatch !== w) return;
+      if (Date.now() - started > UPDATE_JOB_MAX_MS) return stop();
+      fetch(jobUrl(''), { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+        const out = updateJobOutcome(d);
+        if (!out) return;
+        stop();
+        if (out.ok === true) {
+          toast(out.text, 4000);
+          fetch(jobUrl('dismiss'), { method: 'POST', cache: 'no-store' }).catch(quiet);
+        } else if (out.ok === false) toast(out.text, 15000, openUpdateJob);
+      }).catch(quiet).then(() => { if (_updateWatch === w) w.t = setTimeout(tick, UPDATE_JOB_POLL_MS); });
+    };
+    w.t = setTimeout(tick, UPDATE_JOB_POLL_MS);
+  }
+
   let _updatesBackToSettings = false;
   function showUpdates(backToSettings) {
     if (backToSettings === true || backToSettings === false) _updatesBackToSettings = !!backToSettings;
-    const box = settingsBox({ title: 'Updates', category: 'TermTether', onBack: () => frameBackToList() });
+    const box = settingsBox({ title: 'Updates', category: 'TermTether', standalone: !_updatesBackToSettings, onBack: () => frameBackToList() });
     const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'Updates'; box.appendChild(hd);
     const item = (label, fn) => { const b = document.createElement('button'); b.className = 'c7it'; b.textContent = label; onTap(b, fn); box.appendChild(b); return b; };
+    const note = (text, parent) => {
+      const d = document.createElement('div'); d.className = 'ttupnote'; d.textContent = text;
+      d.style.cssText = 'display:block;color:var(--ttsoft);font:400 13px/1.4 system-ui,sans-serif;padding:8px 4px';
+      (parent || box).appendChild(d); return d;
+    };
 
 
-    const srvItem = document.createElement('button'); srvItem.className = 'c7it'; srvItem.textContent = '🖥 Update server'; box.appendChild(srvItem);
-    twoTap(srvItem, '🖥 Update in a window — Confirm? Yes', 'Tap “Confirm? Yes” to open the update window', () => {
-      fetch('/__termtether/server-update?' + (wsHint('s') + cidP()).replace(/^&/, ''), { method: 'POST', cache: 'no-store' })
-        .then((r) => r.json()).then((d) => {
-          if (d && d.ok) { toast('Updating in a new window — watch your terminal'); }
-          else { toast('Server update could not start' + (d && d.error ? ' (' + d.error + ')' : '')); }
-        })
-        .catch(() => { toast('Server update could not start'); });
-    });
-    liveJson('/__termtether/server-version').then((v) => {
-      const inst = v && v.installed, lat = v && v.latest;
-      if (inst && lat && inst !== lat) { srvItem.textContent = '🖥 Server update — ' + inst + ' → ' + lat; srvItem.style.color = 'var(--ttok)'; }
-      else if (inst && lat && inst === lat) { srvItem.textContent = '✓ Server up to date (' + inst + ')'; }
-      else if (inst) { srvItem.textContent = '🖥 Server (' + inst + ')'; }
-    }).catch(quiet);
+    const srvSlot = document.createElement('div'); box.appendChild(srvSlot);
+    const srvRow = () => {
+      const b = document.createElement('button'); b.className = 'c7it'; b.textContent = 'Update server'; srvSlot.appendChild(b);
+      twoTap(b, 'Update server in the background — Confirm? Yes', 'Tap “Confirm? Yes” to update the server', () => {
+        srvSlot.textContent = '';
+        startUpdateJob();
+      });
+      liveJson('/__termtether/server-version').then((v) => {
+        const inst = v && v.installed, lat = v && v.latest;
+        if (inst && lat && inst !== lat) { b.textContent = 'Update server — ' + inst + ' → ' + lat; b.style.color = 'var(--ttok)'; }
+        else if (inst && lat && inst === lat) { b.textContent = '✓ Server up to date (' + inst + ')'; }
+        else if (inst) { b.textContent = 'Update server (' + inst + ')'; }
+      }).catch(quiet);
+    };
+    if (_updateWatch) note('Updating the server in the background…', srvSlot);
+    else srvRow();
     const depBox = document.createElement('div'); box.appendChild(depBox);
     const depItem = (label, fn) => {
       const b = document.createElement('button'); b.className = 'c7it'; b.textContent = label;
       onTap(b, fn); depBox.appendChild(b); return b;
     };
     depItem('⋯ Checking dependencies…', () => {});
-    fetch('/__termtether/dep-versions', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+    fetch('/__termtether/dep-versions', { cache: 'no-store' }).then((r) => { if (r.status === 503) throw new Error('http 503'); return r.json(); }).then((d) => {
       const rows = (d && d.deps) || [];
       depBox.textContent = '';
       for (const r of rows) {
@@ -518,15 +659,22 @@
       const cmd = (m[1] || '').trim() || 'claude';
       fetch('/__termtether/win?op=new' + wsHint('s') + cidP(), { method: 'POST', cache: 'no-store' }).then((r) => r.json()).then((d) => {
         if (d && d.ok && d.target) {
+          const F = window.__ttShell && window.__ttShell.full;
+          if (F && F.on()) F.hide({ focus: true });
+          _tb.switchWindowNow(d.target);
           toast('New window — launching ' + cmd);
-          setTimeout(() => fetch('/__termtether/send', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ win: d.target, text: cmd, enter: true }) }).catch(quiet), 700);
-        } else toast('New window failed');
+          setTimeout(() => {
+            try { const F = window.__ttShell && window.__ttShell.full; if (F && F.on()) { toast('Not launched: the terminal is hidden'); return; } } catch (e) { quiet(e); }
+            fetch('/__termtether/send', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ win: d.target, text: cmd, enter: true }) }).catch(quiet);
+          }, 700);
+        } else toast(d && d.error === 'no-such-workspace' ? 'That workspace was closed' : d && d.retry ? 'Still connecting: try again' : 'New window failed');
       }).catch(() => toast('New window failed'));
       refocus();
       return;
     }
     m = /^@@split\s+([\s\S]+)/.exec(text);
     if (m) {
+      try { if (window.__ttTermHidden && window.__ttTermHidden()) return; } catch (e) { quiet(e); }
       fetch('/__termtether/win?op=split' + wsHint('ws') + '&cmd=' + encodeURIComponent(m[1].trim()) + cidP(), { method: 'POST', cache: 'no-store' })
         .then((r) => r.json()).then((d) => toast(d && d.ok ? 'Split — running' : 'Split failed')).catch(() => toast('Split failed'));
       refocus();

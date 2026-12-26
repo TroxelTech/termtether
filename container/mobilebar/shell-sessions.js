@@ -35,7 +35,7 @@
       sortB.dataset.sort = m;
     };
     paintSort();
-    const plusB = desk ? iconBtn('plus', 'New workspace', () => newWs()) : iconBtn('plus', 'New window', () => newWindow(api.myWs()));
+    const plusB = desk ? iconBtn('plus', 'New workspace', () => newWs()) : iconBtn('plus', 'New window', () => askNewWindow(api.myWs()));
     if (desk) host.acts.appendChild(plusB);
     host.acts.appendChild(sortB);
     if (!desk) host.acts.appendChild(plusB);
@@ -53,15 +53,75 @@
     const tree = h('div', { class: 'ttscroll', attrs: { role: 'tree' } });
     host.body.appendChild(h('label', { class: 'ttflt' }, icon('search'), flt));
     host.body.appendChild(tree);
+    let down = false, owed = false;
+    const menuUp = () => !!document.getElementById('termtethermenu');
+    tree.addEventListener('pointerdown', () => { down = true; }, true);
+    const release = () => { down = false; if (owed) setTimeout(flush, 0); };
+    const RELEASE = ['pointerup', 'pointercancel', 'keyup'];
+    RELEASE.forEach((t) => document.addEventListener(t, release, true));
+    function flush() { if (!owed || down || menuUp()) return; owed = false; paint(); }
+    const paintSoon = () => { if (down || menuUp()) { owed = true; return; } owed = false; paint(); };
 
     const back = () => { if (ctx.back) ctx.back(); else { api.closeSheet(); api.refocus(); } ctx.reload(); };
 
-    function newWindow(ws) {
-      api.winAct('new', '', ws ? '&s=' + encodeURIComponent(ws) : '', true).then((r) => {
-        if (r && r.target) api.switchWin(r.target, ws || String(r.target).split(':')[0], () => ctx.done());
-        else api.toast('Could not create window');
+    function newWindow(ws, extra, held) {
+      api.winAct('new', '', (ws ? '&s=' + encodeURIComponent(ws) : '') + (extra || ''), true).then((r) => {
+        if (r && r.target) { if (extra) api.closeSheet(); api.switchWin(r.target, ws || String(r.target).split(':')[0], () => ctx.done()); }
+        else if (held && held(r)) { /* empty */ }
+        else api.toast(r && r.error === 'no-such-workspace' ? 'That workspace was closed' : r && r.retry ? 'Still connecting: try again' : 'Could not create window');
         ctx.reload();
       });
+    }
+    let choiceP = null, choiceAt = 0;
+    const loadChoices = () => {
+      if (!choiceP || Date.now() - choiceAt > 60000) {
+        choiceAt = Date.now();
+        const none = () => { choiceP = null; return []; };
+        choiceP = new Promise((ok) => ok(api.newWindowChoices())).then((r) => (r && r.ok !== false && Array.isArray(r.choices) ? r.choices : none()), none);
+      }
+      return choiceP;
+    };
+    if (api.newWindowChoices && api.isOwner && api.isOwner()) loadChoices();
+    const SAYS = { 'number-taken': (n) => 'Window ' + n + ' is taken. Pick another number, or leave it empty.',
+      'bad-number': () => 'Use a number from 0 to 999, or leave it empty.', 'not-installed': () => 'That is not installed now.' };
+    function askNewWindow(ws) {
+      if (!api.newWindowChoices) return newWindow(ws);
+      loadChoices().then((cs) => (cs.length > 1 ? newWindowPrompt(ws, cs) : newWindow(ws)));
+    }
+    function newWindowPrompt(ws, cs) {
+      api.closeSheet();
+      const st = (el, css) => { el.style.cssText = css; return el; };
+      const inp = (ph, css, num) => st(h('input', { type: 'text', attrs: { placeholder: ph, 'aria-label': ph, autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off', ...(num ? { inputmode: 'numeric', maxlength: '3' } : {}) } }),
+        'box-sizing:border-box;font-size:16px;background:var(--ttinput);color:var(--tttext);border:1px solid var(--ttline2);border-radius:8px;padding:10px;min-width:0;' + css);
+      const nm = inp('Name (optional)', 'flex:1'), no = inp('No.', 'width:68px', true);
+      const msg = st(h('div', { attrs: { role: 'status' } }), 'color:var(--ttwarn);font-size:13px;min-height:1em;margin:6px 2px 0');
+      const btns = cs.map((c) => st(h('button', { class: 'c7it', type: 'button', data: { choice: c.id }, on: { click: () => open(c.id) } }, c.label),
+        'width:auto;margin:0;text-align:center;word-break:normal' + (c.def ? ';color:var(--ttok)' : '')));
+      let busy = false;
+      const hold = (b) => { busy = b; btns.forEach((x) => { x.disabled = b; }); };
+      function open(id) {
+        if (busy) return;
+        hold(true); msg.textContent = '';
+        const extra = '&c=' + encodeURIComponent(id) + '&wname=' + encodeURIComponent(nm.value) + '&n=' + encodeURIComponent(no.value.trim());
+        newWindow(ws, extra, (r) => {
+          hold(false);
+          const say = r && SAYS[r.error];
+          if (say) { msg.textContent = say(no.value.trim()); return true; }
+          api.closeSheet(); return false;
+        });
+      }
+      const enter = (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); open(cs[0].def ? cs[0].id : ''); } else if (e.key === 'Escape') back(); };
+      const ov = h('div', { class: 'c7center', attrs: { id: 'termtethersheet' } },
+        h('div', { class: 'c7box' },
+          h('div', { class: 'c7hd' }, 'New window' + (ws ? ' in ' + ws : '')),
+          st(h('div', {}, nm, no), 'display:flex;gap:8px'),
+          st(h('div', {}, ...btns), 'display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:8px;margin-top:10px'), msg,
+          h('button', { class: 'c7close', type: 'button', on: { click: back } }, 'Cancel')));
+      if (api.hookSheetKeyboard) api.hookSheetKeyboard(ov);
+      ov.addEventListener('mousedown', (e) => { if (e.target === ov) back(); });
+      ov.addEventListener('keydown', enter);
+      document.body.appendChild(ov);
+      setTimeout(() => { try { nm.focus(); } catch (e) {} }, 50);
     }
     function renameWindow(w) {
       api.editSheet('Edit window ' + w.index, [
@@ -76,6 +136,7 @@
       }, back);
     }
     function closeWindow(w) { api.winAct('kill', w.key).then(() => ctx.reload()); }
+    function pinWindow(w, on) { api.winAct('pin', w.key, '&on=' + (on ? 1 : 0)).then(() => ctx.reload()); }
     function renameWs(s) {
       api.editSheet('Rename workspace', [{ label: 'Workspace name', value: s }], (v) => {
         const clean = cleanWs(v[0]);
@@ -106,22 +167,26 @@
     function winMenu(e, w) {
       const items = [
         ['Open', () => pick(w)],
-        ['Rename…', () => renameWindow(w)],
-        ['Move to workspace…', () => api.moveWindow(w.key, w.index, w.name, w.session, ctx.data().sessions || [])],
         ['Open in new window', () => api.openWinNewWindow(w.session, w.index)],
+        null,
+        ['Rename…', () => renameWindow(w)],
+        w.pinned ? ['Unpin', () => pinWindow(w, false)] : ['Pin to top', () => pinWindow(w, true)],
+        ['Move to workspace…', () => api.moveWindow(w.key, w.index, w.name, w.session, ctx.data().sessions || [])],
       ];
       if (w.notif) items.push(['Mark as read', () => api.clearNotif(w.key).then(() => ctx.reload())]);
-      items.push(['New window here', () => newWindow(w.session)]);
+      items.push(null, ['New window here', () => askNewWindow(w.session)]);
       items.push(['Close window', () => closeWindow(w), confirmCloses() ? 'Close window — confirm?' : undefined]);
-      ctx.menu(e.clientX, e.clientY, items);
+      ctx.menu(e.clientX, e.clientY, items, { boxRows: true });
     }
     function sessMenu(e, s) {
       ctx.menu(e.clientX, e.clientY, [
-        ['New window', () => newWindow(s.name)],
-        ['Rename workspace…', () => renameWs(s.name)],
         ['Open in new tab', () => api.openWsTab(s.name)],
+        null,
+        ['Rename workspace…', () => renameWs(s.name)],
+        null,
+        ['New window', () => askNewWindow(s.name)],
         ['New workspace…', () => newWs()],
-      ]);
+      ], { boxRows: true });
     }
 
     const atBtn = (e) => {
@@ -129,8 +194,8 @@
       return b ? { clientX: Math.max(4, b.right - 190), clientY: b.bottom + 2 } : { clientX: (e && e.clientX) || 0, clientY: (e && e.clientY) || 0 };
     };
 
-    const SYM_ICON = { input: 'bell', working: 'hourglass', done: 'check' };
-    const SYM_CLASS = { input: 'ttbell', working: 'ttbusy', exit: 'ttexit', done: 'ttdone' };
+    const SYM_ICON = { input: 'bell', working: 'hourglass', unknown: 'ask', done: 'check' };
+    const SYM_CLASS = { input: 'ttbell', working: 'ttbusy', unknown: 'ttunk', exit: 'ttexit', done: 'ttdone' };
     function symEl(x, more) {
       if (!x) return null;
       const title = more && more.length ? [x.label].concat(more).join('\n') : x.label;
@@ -140,12 +205,13 @@
     }
     function sessRow(s) {
       const row = h('div', {
-        class: 'ttrow ttsess' + (s.open ? ' ttopen' : '') + (s.cur ? ' ttcur' : ''), attrs: { tabindex: '0', role: 'treeitem', 'aria-expanded': s.open ? 'true' : 'false' },
+        class: 'ttrow ttsess' + (s.open ? ' ttopen' : '') + (s.cur ? ' ttcur' : '') + (s.sys ? ' ttsys' : ''),
+        attrs: Object.assign({ tabindex: '0', role: 'treeitem', 'aria-expanded': s.open ? 'true' : 'false' }, s.sys ? { title: 'TermTether system jobs' } : {}),
         data: { session: s.name },
         on: {
           click: () => {
             if (filter) return;
-            if (s.open) closed[s.name] = M().ackIds(ctx.data().notifs, s.name); else delete closed[s.name];
+            if (s.open) closed[s.name] = M().ackIds(ctx.data().notifs, s.name); else if (s.sys) closed[s.name] = false; else delete closed[s.name];
             writeClosed(closed); paint();
           },
           keydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } },
@@ -157,7 +223,7 @@
       h('span', { class: 'ttname', text: s.name }),
       h('span', { class: 'ttmeta', text: String(s.count) }),
       h('span', { class: 'ttacts' },
-        iconBtn('plus', 'New window in ' + s.name, () => newWindow(s.name)),
+        iconBtn('plus', 'New window in ' + s.name, () => askNewWindow(s.name)),
         iconBtn('pencil', 'Rename workspace', () => renameWs(s.name)),
         iconBtn('more', 'More workspace actions', (e) => sessMenu(atBtn(e), s))));
       return row;
@@ -174,7 +240,7 @@
     let shown = new Map();
     function winRow(w) {
       const row = h('div', {
-        class: 'ttrow ttwin' + (w.here ? ' ttsel' : '') + (sheetMsg(w) ? ' tthasmsg' : ''), attrs: { tabindex: '0', role: 'treeitem', 'aria-selected': w.here ? 'true' : 'false' },
+        class: 'ttrow ttwin' + (w.here ? ' ttsel' : '') + (sheetMsg(w) ? ' tthasmsg' : '') + (w.pinned ? ' ttpinned' : ''), attrs: { tabindex: '0', role: 'treeitem', 'aria-selected': w.here ? 'true' : 'false' },
         title: winTitle(w),
         data: { key: w.key },
         on: {
@@ -186,10 +252,10 @@
         },
       },
       h('span', { class: 'ttidx', text: String(w.index) }),
-      api.agentIconEl(w.cmd),
+      api.agentIconEl(w.agent || w.cmd),
       symEl(w.sym),
       nameCell(w),
-      h('span', { class: 'ttstate ttmeta', text: w.text + (w.age ? ' · ' + w.age : '') + (w.panes > 1 ? ' · ' + w.panes + 'p' : '') + costOf(w), title: costTip(w) }),
+      h('span', { class: 'ttstate ttmeta', text: (w.pinned ? 'pinned · ' : '') + w.text + (w.age ? ' · ' + w.age : '') + (w.panes > 1 ? ' · ' + w.panes + 'p' : '') + costOf(w), title: costTip(w) }),
       h('span', { class: 'ttacts' },
         iconBtn('pencil', 'Rename', () => renameWindow(w)),
         iconBtn('more', 'More window actions', (e) => winMenu(atBtn(e), w)),
@@ -249,7 +315,13 @@
       shown = new Map();
       clear(tree);
       if (d.loading && !d.windows) { tree.appendChild(h('div', { class: 'ttnote', text: 'Loading windows…' })); return; }
+      if (d.wait) {
+        const n = window.__ttShellRetry.note(d.wait);
+        n.removeAttribute('role');
+        tree.appendChild(n);
+      }
       if (!d.ok) {
+        if (d.wait) return;
         tree.appendChild(h('div', { class: 'ttnote ttwarn', text: api.winsErrText(d) }));
         tree.appendChild(h('button', { class: 'ttlink', type: 'button', text: '↻ Retry', on: { click: () => ctx.reload() } }));
         return;
@@ -270,15 +342,18 @@
       }
     }
     const off = ctx.onData((d, info) => {
-      if (!info || !(info.names || info.active)) { paint(); return; }
+      if (!info || !(info.names || info.active)) { paintSoon(); return; }
       if (info.names) relabel(info.names);
       if (info.active) reselect();
     });
     const offNames = ctx.watchNames ? ctx.watchNames() : null;
-    window.addEventListener('tt-agent-cost', paint);
+    window.addEventListener('tt-agent-cost', paintSoon);
     paint();
     return {
-      unmount() { off(); if (offNames) offNames(); window.removeEventListener('tt-agent-cost', paint); },
+      unmount() {
+        off(); if (offNames) offNames(); window.removeEventListener('tt-agent-cost', paintSoon);
+        RELEASE.forEach((t) => document.removeEventListener(t, release, true));
+      },
       focus() { try { flt.focus(); } catch (e) {} },
       repaint: paint,
       reload: () => ctx.reload(),

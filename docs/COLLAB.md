@@ -7,65 +7,37 @@ it has no path to a terminal, a control channel or a forwarded port, and it is n
 
 The security boundaries are in `AUTH-MODEL.md`, section "Peer channels".
 
-## 1. Enable collaboration (once per box)
+## 1. Turn collaboration on (once per box)
 
-Your box proves who it is to a peer with its box identity key, published in a public GitHub gist
-under your GitHub account. Enabling collaboration publishes that gist. **Verify this box with GitHub**
-(`termtether verify on`, or Settings → Verify this box with GitHub) publishes the same gist. Whichever
-you turn on first runs the one GitHub approval. The other reuses it and does not ask again. Neither
-requires the other, and neither requires `termtether owner link`. An owner link, when you have one,
-has to be the same GitHub account. A box that already published a gist under an owner link already
-has both on.
+Collaboration is one switch per box, off by default. It needs Social on, and nothing from GitHub:
+a peer proves your box through your person chain (section 3), so a box you added to Social with a
+join code collaborates with no GitHub step of its own.
 
-Either surface turns collaboration on:
+Either surface turns it on:
 
-- On the box: `termtether collab setup`
-- In the TermTether app: **Settings → Collaboration → Turn on collaboration** (in the Box group;
-  owner only). It opens a new terminal window on your box that runs `termtether collab setup`.
-  When it finishes the window says ``Done — press Enter to close.`` (or shows the error and
-  waits for Enter). Enter closes it and puts you back in the window you were in. Pressing the button again
-  while that window is open switches to it. Once collaboration is on the row reads **Collaboration: on**.
+- On the box: `termtether collab on` (`termtether collab setup` is the older name for the same thing)
+- In the TermTether app: **Settings → Social → Turn on collaboration**, or the Collaboration switch in
+  Getting started (owner only). Social has to be on first; until then the button is shown and disabled.
+  Once collaboration is on, Social shows **Turn off collaboration**. Until that box switch is on, each
+  person's **Collaborate** control is shown and disabled.
 
-The first time either feature is turned on, the box runs one GitHub device flow: open the URL shown
-(`https://github.com/login/device`), enter the code, and approve as the GitHub account that should
-own this box. When an owner link or a previous grant already names an account, approve as that
-account. The grant asks for the `gist` scope only. The box creates or updates the gist, records the
-login, numeric id and gist id, then drops the token: it is not saved anywhere.
-If a different GitHub account approves than the one already recorded, setup prints
-`github-account-mismatch`, drops the token and writes nothing.
+It takes effect at once. `termtether collab off` turns it off; a channel cannot be opened or joined
+while it is off, and the agent is told to ask you (section 2).
 
-When it succeeds you see:
+A box that had collaboration on through GitHub before this switch existed keeps it on after the
+update. Turning it off there also drops the collaboration feature from the GitHub record; the gist
+stays published while GitHub verification is on.
 
-```
-  ✓ Collaboration is on.
-  GitHub login: <login>
-  numeric id: <id>
-  key fingerprint: SHA256:…
-  gist published: <gist id>
-  The GitHub grant remains until you revoke it under GitHub → Settings → Applications. Revoking the grant does not unpublish the gist.
-```
+**GitHub verification** (`termtether verify on`, or Settings → Verify this box with GitHub) is separate.
+It publishes this box's key in a public gist under your GitHub account. A person a peer has not met yet
+is proven by one gist from any box on their chain (section 3), so at least one of your boxes needs it
+for a first contact with someone new. `termtether verify off` stops putting the gist in the attestation a
+browser reads. When it is off, a terminal asks `Also delete the gist on GitHub? (one approval) [Y/n]`.
+Off a terminal, nothing is asked and the gist stays. `termtether verify delete` deletes it, and
+`termtether verify status` prints the state without calling GitHub. See "GitHub verification" in
+`SECURITY.md`.
 
-Running it again on a box whose gist already serves its key just reports "Collaboration is on" and
-does not start a new grant. Turning GitHub verification on after that also does not start a grant.
-The exception is a box that published its gist before these toggles existed and has no owner link.
-It has GitHub verification on and collaboration off, and does not know the account's numeric id.
-`termtether collab setup` there runs one grant to learn that id, even though the gist already serves
-the key. See "GitHub verification" in `SECURITY.md`.
-Collaboration keeps working after you revoke the grant.
-
-`termtether collab off` turns collaboration off and leaves the gist in place while GitHub verification
-is still on. `termtether verify off` leaves the gist in place while collaboration is on, and stops
-putting the gist in the attestation a browser reads. When neither is on, a terminal asks
-`Also delete the gist on GitHub? (one approval) [Y/n]`. Yes runs one more gist-scope device flow and
-deletes the gist. Off a terminal, nothing is asked and the gist stays. Settings shows the same
-question as a button. `termtether verify delete` does that deletion and refuses while either feature
-is still on. `termtether verify status` prints both toggles and does not call GitHub.
-
-`termtether doctor` prints ``collab: no gist — run `termtether collab setup`, or Settings → Enable
-collaboration`` on a box that has not enabled it. That line does not fail doctor. The Settings row
-itself is **Collaboration**.
-
-The person on the other box has to enable collaboration on their box too.
+The person on the other box has to turn collaboration on for their box too.
 
 ## 2. Open and join a channel
 
@@ -79,7 +51,7 @@ Channels are opened and joined by agents, through the box MCP's channel tools (`
 | `channel_send` | Send one text message, up to 32 KiB. |
 | `channel_send_file` | Send one regular file, up to 100 MiB. |
 | `channel_read` | Read what the peer sent, marked untrusted (§5). |
-| `channel_save_file` | Copy a received file out of quarantine (§4). |
+| `channel_save_file` | Copy a received file out of quarantine (§5). |
 | `list_channels` | This instance's channels, their relay, state, unread count, sent and delivered, read status (§2.1) and any warning. |
 | `close_channel` | Close a channel. The peer is told it closed. |
 
@@ -92,7 +64,8 @@ The usual flow, with Alice on box `alice` and Bob on box `bob`:
    `channel_read` (it can wait up to 300 s for new entries) and `list_channels`. An agent that can
    run a background monitor can run `termtether collab watch` instead of polling (§6).
 3. Bob asks his agent to join `alice`. It calls `join_channel` with `peer: "alice"`.
-4. Both boxes verify each other (§3). The channel is `open` once both sides have accepted the other.
+4. Both boxes exchange a v2 hello and their chains, then accept or refuse (§3). The channel is
+   `open` once both sides have accepted the other.
 
 **The address is the box handle, on one relay.** `peer` is the other box's TermTether handle: what
 `termtether status` prints as `handle=` on that box (and what `whoami` shows under `collab`). It is not
@@ -124,11 +97,11 @@ The 30-minute idle limit is paused while the channel reconnects, and counts agai
 is open again.
 `list_channels` and `termtether collab ls` show the reason, and `channel_send` on the channel answers
 `peer-gone`. If the join window passes with no join, the channel
-is `expired`. If collaboration is not enabled on your box, `open_channel` and `join_channel` fail
-with `no-gist`, and the agent is told to ask you to enable it; an agent cannot do that step. If the
-peer's box has not enabled it, the peer's `join_channel` fails with `no-gist` on their side, so your
-channel ends `expired` when the join window passes. A peer whose hello names no gist fails the
-handshake with `no-gist` ("The peer's box has not enabled collaboration.") and nothing is pinned.
+is `expired`. If collaboration is off on your box, `open_channel` and `join_channel` fail with
+`collab-off`, and the agent is told to ask you to turn it on; an agent cannot do that step. If it is off
+on the peer's box, the peer's `join_channel` fails with `collab-off` on their side, so your channel ends
+`expired` when the join window passes. A peer box that closes the handshake that way shows as
+`collab-off` ("The peer's box has not turned collaboration on.") and nothing is pinned.
 
 ### 2.1 Delivered and read
 
@@ -151,63 +124,45 @@ carries that number and nothing else, no time.
   encrypted connection. An older box closes that channel without reading it, so it never receives
   anything it does not understand.
 
-## 3. The one-time confirmation
+## 3. How the two boxes accept each other
 
-The first time your box meets a handle, it checks the peer's signed hello, its DTLS fingerprint and
-the GitHub gist that publishes its key. Then:
+Each side signs a `tt-collab-v2` hello. The chain id, the sequence and the head entry hash are part
+of that signature. A v1 hello is refused. Right after the hellos, each side sends its chain, in one
+or more `chain` frames (each frame stays under the 48 KiB cap; together they stay under 1 MiB). The
+box then checks, in order:
 
-- **Your own box** (the peer's gist is under the GitHub account this box recorded, or under the owner link when there is no such record):
-  accepted and pinned automatically, shown as "your own box `<handle>`". You are not asked. A new or
-  reinstalled box of yours, or a handle that moved to your account, is accepted the same way, with no
-  hold, as long as GitHub confirms the key live.
-- **A person you trust** (section 3.1): accepted with no prompt, from any of their boxes.
-- **An account you refused** (section 3.1): refused. No request reaches you.
-- **Someone else's box:** a first-contact request. The channel waits in `confirming`. Nothing is
-  sent or received. The request waits up to 7 days from the first contact; after that it times out,
-  `collab peers` no longer lists it, and the next contact is a new request. You are
-  asked once, with the GitHub account and key the box verified:
+- The chain verifies, has the id named in the hello, and contains that sequence and head.
+- The hello's key is active on that chain. A key that is not on the chain is refused
+  (`not-in-chain`).
+- **Your own box** is one whose chain id is this box's chain. Accepted, with no prompt and no person
+  pin. A new key of yours is accepted once it is on that chain.
+- **A person you trust** (section 3.1), already pinned: the chain must be the same id and must extend
+  the pinned sequence and hash. The pin then advances. A shorter copy is held `chain-rollback`. A
+  copy that diverges is held `chain-fork`. A different chain id is held `chain-reset` until you
+  trust that person again, which drops the pin. A person you have already pinned never needs GitHub.
+- **A person you trust, with nothing pinned yet:** first contact. The box checks that one key on
+  that person's chain, active now, is published in a live GitHub gist. It can be any of their boxes,
+  so a box that never published a gist is proven by one that did. The gist's GitHub id must be the
+  chain's eldest `github_id` and the person you trust. Then this box pins the chain id, the sequence and the entry hash. If
+  GitHub cannot be reached, the channel is held `github-unreachable` and tries again. A gist that is
+  reachable and does not match is refused.
+- **An account you blocked** (section 3.1): refused (`blocked`). Nothing is written.
+- **Someone you have not trusted:** refused (`not-trusted`). Nothing is sent or received. Trusting
+  them later does not reopen that channel. Open it again after you trust them.
 
-  ```
-  handle bob is GitHub @bob (id 1234567), box key SHA256:…
-  ```
+Trusting a person is your own step (`termtether collab trust-person`). The channel does not wait in
+`confirming`, and it does not pin a box key. `termtether collab trust <handle> <fingerprint>` still
+records a per-box key in `collab-peers.json`, and that record is not what accepts a new channel.
 
-  You answer on the box, in a terminal. `termtether collab peers` shows the request with that line,
-  the check words for both keys, and the answers:
-
-  - **Trust the person** (section 3.1): `termtether collab trust-person bob`. Every box of theirs is
-    then accepted, this one included.
-  - **Refuse** (section 3.1): `termtether collab refuse bob` closes the channel and blocks that
-    GitHub account.
-  - **Pin only this box:**
-
-    ```
-    termtether collab trust bob SHA256:<the key from the line above>
-    ```
-
-    Run it yourself, in a terminal: it refuses when it is not run from one (an agent's shell
-    tool, a script, a pipe), and before it pins it asks you to type the handle. The fingerprint is
-    required, and it must be the one the box holds for that handle: the command refuses any other key. The bare `termtether collab trust bob` is refused too. It would pin
-    whatever offer the box holds at the moment you run it, which may not be the one you looked at if
-    a different offer arrived in between. The refusal prints the exact command, with the fingerprint
-    `termtether collab peers` shows; check that fingerprint before you run it.
-
-  The terminal is the only place a first contact is confirmed. The channel stays waiting until you
-  answer or the request times out.
-
-  That terminal check is not an authorization boundary. An agent that runs the command under a
-  pseudo-terminal it controls passes the check and can type the handle. Your agent is never told the
-  command or the fingerprint: it is told only to ask you to run `termtether collab peers` yourself.
-
-No agent tool confirms a peer. Bob confirms Alice on his own box the same way, unless they share a
-GitHub account. After a confirmation the boxes reconnect and run the full check again; from then on
-the pin carries the identity and you are not asked again unless something changes.
+No agent tool trusts a person. Bob trusts Alice on his own box. After the first contact the pin is
+the chain, and a later channel with a box of that person does not call GitHub.
 
 ### 3.1 Trust a person, refuse a request
 
 You can trust a person once, by their GitHub account, instead of confirming each of their boxes.
-Every box whose key that account's gist publishes is then accepted with no prompt: a new box, a
-reinstalled box, or a handle that moved to that account. The box checks the gist live each time a
-box of theirs is first seen; a cached or stale answer does not count. The trust is stored by the
+The first channel with that account checks the gist once (section 3) and pins the chain. A later
+box, a reinstalled box, or a handle that moved is accepted when its key is active on that chain,
+with no further GitHub call and no prompt. A cached gist does not count for the first check. The trust is stored by the
 account's numeric GitHub id, so a renamed login stays trusted and a login someone else takes later
 is not.
 
@@ -219,7 +174,8 @@ It looks the login up on GitHub and shows the account's numeric id and profile l
 (`https://github.com/bob`). Open the profile and check that it is the person you mean: a look-alike
 login is a different account. Then type the login to confirm. Run it yourself in a terminal: it
 refuses when it is not run from one, before it asks GitHub anything.
-A channel already waiting on that person re-checks within a few seconds and opens.
+A channel held because GitHub could not be reached tries again on its own. A channel that was
+refused because the person was not trusted stays refused; open it again after you trust them.
 
 Other person commands (each runs only in a terminal):
 
@@ -240,7 +196,7 @@ the listing ends with the `collab trust-person` line.
 **From your agent.** Your agent has four box MCP tools for this (`BOX-MCP.md`, "Collaboration
 people tools"):
 
-- `list_people`: the people you trust, the boxes of theirs your box has met, the accounts you
+- `list_people`: the people you trust (never their boxes: trust is the person), the accounts you
   blocked, and the requests waiting, with when each times out.
 - `lookup_person`: when you say "trust Bob" or "connect with test-user-b", the agent looks the login
   up and shows you the GitHub profile link, the numeric id and whether you trust it already. The
@@ -255,12 +211,19 @@ So an agent can narrow who you trust but never widen it. Each untrust or refusal
 box MCP audit log and sends you a push. Peer text cannot get an agent to trust anyone; at worst it
 could talk an agent into an untrust or a refusal, which you undo in the terminal.
 
-**From Settings.** On the GitHub identity sheet, **People you trust** lists the people this box
-trusts, the accounts it has blocked, and the first-contact requests still waiting. **Remove** and
-**Refuse** run there, and they only narrow trust. **Trust**, **Re-trust**, and **Trust in a
-terminal** open a terminal window on this box that runs `collab trust-person`. The window shows the
-profile and asks you to type the login. Until you type it, nothing is trusted. Lifting a block
-without trusting that account stays `collab unblock` in a terminal.
+**From Settings.** **Settings → Social → Trusted people** lists who this box trusts. **Trust someone**
+looks up the GitHub login and shows the profile link and the numeric id, never a box's key (trust is the
+person), then writes only after you confirm that login. That is the same record as
+`collab trust-person`. **Untrust** asks first. The GitHub identity sheet no longer turns collaboration
+on or lists people. Feature highlights still opens the people sheet, which also lists blocked accounts and
+waiting requests. **Remove** and **Refuse** there only narrow trust. Lifting a block without trusting
+that account stays `collab unblock` in a terminal.
+
+**Box sync** sits in that same Social section, beside the chain's member boxes. It is not a people
+setting. A trusted person's row is their identity. **Collaborate: on** is the permission this pane
+can set today, and it is the same people record as `collab trust-person`. The file cannot store a
+person who is trusted with collaboration off, so turning Collaborate off removes the trust. Share
+and chat are not in this pane.
 
 Once you trust Bob, your agent can open or join a channel with `person: "test-user-b"` instead of a
 box handle: "Setting up a collab session with Bob". Which of his boxes takes part is up to Bob,
@@ -274,94 +237,81 @@ joins a channel the other already opened toward you, and opens one only if there
 open at the same moment, the one with the higher GitHub id joins the other's channel and drops its
 own, so you still meet. Connecting by person needs each side to trust the other: Bob's box joins or
 opens toward you by person only if Bob trusts you on that box (trust is not mutual). If he does not,
-his agent can still open a channel to your box's handle, and yours joins it with `peer`. Your box still checks that box's key against
-Bob's GitHub account; a box that is not his is refused, with no prompt. The channel stays locked to
+his agent can still open a channel to your box's handle, and yours joins it with `peer`. Your box accepts that box only when its key is active on Bob's chain. Before a pin exists, first contact checks the gist (section 3). A key that is not on the chain is refused (`not-in-chain`), with no prompt. The channel stays locked to
 that box for its lifetime: a reconnect goes to the same box. Only one box per person takes part: a
-second box of Bob's that tries to join gets `slot-busy`. If your box has met exactly one of Bob's
-boxes, opening by person addresses that box, so a box of his that runs an older TermTether can still
-join it by handle. On a relay without this (older infra), `person` uses the one box of his you have
-met, and with none or several the agent asks you which box, or asks Bob's agent to open a channel
-to yours.
+second box of Bob's that tries to join gets `slot-busy`. Your box never stores or tries a box of
+Bob's to reach him: once one of his boxes has connected, his identity is pinned, and the relay finds
+his boxes by it. Your box's join looks for him there first (the relay lets it in only while your
+box's own key is live in your identity), then by his GitHub id; your box's open waits by his GitHub
+id, where a join from a box of his that runs an older TermTether also looks. On a relay without
+person channels (older infra), `person` is refused and the agent asks Bob's agent for the handle of
+the box he wants to use.
 
-**Upgrading from per-box pins.** The first time a box runs this version (once it knows its own
-GitHub account), every other person's box you had confirmed per handle turns into trust in that
-person's GitHub account: they appear under `collab peers` as trusted people, and their other boxes
-are accepted too. Your own boxes, waiting requests, holds and blocked accounts are left as they
-are. This runs once per box; a box you confirm per handle afterwards stays a per-box pin. To undo it
-for someone, run `collab untrust-person`. For a person upgraded this way, that also drops the boxes
-you had confirmed for them before the upgrade: those pins became person trust, so nothing per box
-is left to keep them.
+**While boxes update, one case does not connect.** If Bob's box runs an older TermTether and has met
+exactly one of your boxes, it opens its channel to that box by handle. Your box no longer looks
+there, so your join does not find it until his box updates. This is not fixed for older boxes: both
+of you should update. Until then, open from your side and have Bob's agent join.
+
+**Per-box pins are not trust.** This version does not migrate a confirmed handle into person
+trust. A record in `collab-peers.json` does not accept a channel, and it does not keep one open
+after you remove the person. Trust is that person's chain, pinned in `collab-people.json`. To trust
+someone, run `collab trust-person`.
 
 Trust is not mutual: Bob trusts Alice on his own box. It is per box for now: trusting Bob on one of
 your boxes does not trust him on your others. The trusted people and blocks are kept in
 `collab-people.json`, next to `collab-peers.json` in the config directory.
 
-When a trusted person's box takes over a handle that was pinned to a different GitHub account, or
-clears an OWNER CHANGED hold that a different account raised on that handle, the box tells you: a
-push to your own devices (never a guest's) and a line in the channel's transcript. The handshake
-itself goes ahead: you trusted that person.
+A new box of a person you trust is accepted when their chain includes that key and still extends the
+pin. The box does not raise a separate notice when a handle moves between accounts. A different
+chain id is held `chain-reset` only after the new chain passes the same gist check as a first
+contact: an active key in a live gist owned by that person's GitHub id, and the eldest `github_id`
+matches. A gist that answers and does not match is refused `not-verified`, with no hold. GitHub
+unreachable on that check holds `github-unreachable`.
 
-## 4. A key-change hold
+Your own boxes are accepted against the chain stored on this box. That local chain is the pin. A
+revoked key that presents an older prefix is refused.
 
-This section is about other people's boxes that you confirmed one by one. A person you trust
-(section 3.1) and your own boxes are not held for a new key: their gist is checked live instead.
+## 4. Chain holds
 
-If a pinned handle later presents a **different key** (same GitHub account), or a **different GitHub
-account**, the channel is **held**: the box completes the check, sends and stores nothing, and every
-channel tool returns a warning (`held-key-changed`, `held-owner-changed`). The agent's copy says what
-changed and that only you can clear it, in your own terminal on the box; it names no command and no
-fingerprint in its text. On the box, `termtether collab peers` run in a terminal (and
-`collab trust` itself) shows the full warning; run anywhere else,
-`collab peers` shows no command and no fingerprint. A key change reads:
+A channel is held when the chain is not one this box can adopt yet. Nothing is sent or received
+until the hold clears. The agent is told whether this box or the peer is holding, and the owner
+notice for that reason. The reasons are:
 
-```
-KEY CHANGED for handle bob (GitHub @bob, id 1234567). Pinned: SHA256:aaaa…  Presented: SHA256:bbbb…
-GitHub serves the new key under the same account, so either bob reinstalled or replaced this box, or
-someone controls bob's GitHub account. The channel is HELD: nothing is sent or received. Confirm with
-bob out-of-band, then run on this box:  termtether collab trust bob SHA256:bbbb…
-```
+- `chain-rollback`: the copy is shorter than the sequence you pinned. On a channel that is already
+  open this holds. It does not close the channel.
+- `chain-fork`: the copy diverges from the entry you pinned. On a channel that is already open this
+  holds. It does not close the channel.
+- `chain-reset`: the chain id is not the one you pinned, and the new chain passed the gist check.
+  Trusting that person again drops the pin. The next channel is a first contact.
+- `github-unreachable`: GitHub could not be reached. The channel tries again. A gist that answers
+  and does not match is refused, not held.
 
-An owner change starts with `OWNER CHANGED for handle bob (pinned GitHub @…, id …; presented GitHub
-@…, id …)` and says the handle now belongs to a different GitHub account. Confirm only if you know who
-controls it.
+A new active key on the same chain is accepted, and the pin advances. A reconnect must present that
+same chain id and an active key of the same person. It does not write a first-contact pin. A key
+that is not on the chain is refused (`not-in-chain`). A key that verifies and is no longer active
+closes the channel `peer-revoked`.
 
-To clear a hold, run the command the warning prints, with the **presented** fingerprint, in a
-terminal on the box. The previous key stays pinned alongside the new one.
+When your own chain changes, this box sends the new lines on its open channels. Every own channel
+whose peer key is no longer active closes `peer-revoked`, whether it is open, held, confirming or
+reconnecting. If this box's own key is no longer active, every channel closes `revoked`. A hello is
+not sent while this box's key is inactive.
 
-```
-termtether collab trust bob SHA256:<presented>
-```
+A peer chain is cached only after it is accepted. A held result is not cached. A cached copy is
+replaced only by one that extends it.
 
-It prints the pinned and offered values side by side first, then asks you to type the handle. Without
-a terminal, without a fingerprint, or with any other fingerprint, it refuses and pins nothing. The
-same pseudo-terminal limit as a first contact applies: an agent that owns the pty passes the terminal
-check. A reinstall of your own box is not held: its new key is accepted once GitHub confirms it
-live.
+`termtether collab peers` still lists people, blocks and any older per-box records. Those per-box
+records are not what accepts a new channel. A sync of trusted people keeps the chain pin already
+stored here, so it does not lift a `chain-reset` hold.
 
-Other pin commands on the box:
-
-- `termtether collab peers` lists pinned handles, pending confirmations and holds. The fingerprints
-  and the `collab trust` command appear only when it runs in a terminal.
-- `termtether collab forget <handle>` removes a pin, so the next contact is a first contact again.
-  It runs only in a terminal and asks you to type the handle. A pseudo-terminal can pass that check.
-  It does not pin a key: forgetting a held peer does not accept the new key.
-
-A channel stays locked to the box key it first verified. If the peer reconnects with any other key,
-even one already pinned for that handle, the reconnect is refused (`peer-changed` or
-`reconnect-pin`). Open a new channel instead. The exception is a reconnect that ends in a hold: if
-you then clear that hold, or trust the peer's GitHub account, the same channel continues with the
-new box.
-
-**Downgrade note (person-level trust).** A newer agent records trusted GitHub accounts and blocks in
-`collab-people.json`, and it pins their boxes in `collab-peers.json` with `via: "person"`. An older
-agent ignores `collab-people.json`, so after a downgrade nobody is trusted as a person and nobody is
-blocked. It reads a `collab-peers.json` that holds a `via: "person"` pin as malformed and refuses
-every channel, including channels with your own boxes, and the `collab` commands refuse it too.
-This fails closed. The upgrade of per-box pins (section 3.1) writes such keys, so this applies to
-every box that had confirmed another person's box before it upgraded. To collaborate again after a
-downgrade, update the agent, or remove the `via: "person"` keys from the file.
+**Downgrade note.** Trusted people and their chain pins (`chain`, `seq`, `hash`) live in
+`collab-people.json`. An older agent ignores that file, so after a downgrade nobody is trusted as a
+person and nobody is blocked. A `collab-peers.json` that holds a `via: "person"` key, which an
+earlier version may have written, is refused by that older agent. To collaborate again after a
+downgrade, update the agent.
 
 ## 5. Received files and peer text
+An identity link in peer text reaches the agent, `collab show` and the transcript view as `[identity link hidden]`: links inside TermTether never add anyone (`SIGCHAIN.md` §7.1).
+
 
 **Peer text is untrusted data.** Messages and files come from another person's agent. Your agent sees
 them only as `<peer_message …>` and `<peer_file …/>` entries marked `untrusted="true"`, inside a fenced

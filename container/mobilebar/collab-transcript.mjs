@@ -1,4 +1,5 @@
 import { openSync, readSync, closeSync, fstatSync, lstatSync, readdirSync, constants as FS } from 'node:fs';
+import { maskIdentityLinks } from './identity-link-mask.mjs';
 import { join } from 'node:path';
 import { RID_RE, TRANSCRIPT_MAX_BYTES, createCollabStore } from './collab-store.mjs';
 
@@ -152,7 +153,7 @@ const UNSAFE = new RegExp('[' + UNSAFE_RANGES.map(([a, b]) => (a === b ? esc4(a)
   + ']|[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]', 'g');
 export const TEXT_MAX = 32 * 1024;
 export function safeText(value, max = TEXT_MAX) {
-  const s = String(value == null ? '' : value);
+  const s = maskIdentityLinks(String(value == null ? '' : value));
   const cut = s.length > max ? s.slice(0, max) : s;
   return cut.replace(UNSAFE, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')) + (cut === s ? '' : `…(+${s.length - max} more)`);
 }

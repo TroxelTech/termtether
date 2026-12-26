@@ -6,9 +6,13 @@ import {
 
 export const PEOPLE_FILE_NAME = 'collab-people.json';
 
-const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+export const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const ID_KEY_RE = /^[1-9][0-9]{0,15}$/;
+export const CHAIN_ID_RE = /^[A-Za-z0-9_-]{43}$/;
+const HASH_RE = /^[A-Za-z0-9_-]{43}$/;
+export const CHAIN_VIAS = Object.freeze(['link', 'code', 'invite', 'words']);
+const NAME_MAX = 64;
 
 export function peoplePath(peersFile) {
   return join(dirname(peersFile || peersPath()), PEOPLE_FILE_NAME);
@@ -32,6 +36,58 @@ function validateBlocked(raw) {
   return out;
 }
 
+function cleanName(v) {
+  if (v == null || v === '') return '';
+  if (typeof v !== 'string' || v.length > NAME_MAX || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v)) return null;
+  return v;
+}
+
+function validateChains(raw) {
+  if (raw == null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [chain, c] of Object.entries(raw)) {
+    if (!CHAIN_ID_RE.test(chain) || !c || typeof c !== 'object' || Array.isArray(c)) return null;
+    const name = cleanName(c.name);
+    if (name === null || !CHAIN_VIAS.includes(c.via)) return null;
+    const pinned = c.seq != null || c.hash != null;
+    if (pinned && (!Number.isSafeInteger(c.seq) || c.seq < 1 || typeof c.hash !== 'string' || !HASH_RE.test(c.hash))) return null;
+    if (typeof c.added !== 'string' || !ISO_RE.test(c.added)) return null;
+    out[chain] = { name, via: c.via, ...(pinned ? { seq: c.seq, hash: c.hash } : {}), added: c.added };
+  }
+  return out;
+}
+
+function validateBlockedChains(raw) {
+  if (raw == null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [chain, b] of Object.entries(raw)) {
+    if (!CHAIN_ID_RE.test(chain) || !b || typeof b !== 'object' || Array.isArray(b)) return null;
+    const name = cleanName(b.name);
+    if (name === null || typeof b.at !== 'string' || !ISO_RE.test(b.at)) return null;
+    out[chain] = { name, at: b.at };
+  }
+  return out;
+}
+
+const has = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+const BOX_FP_RE = /^SHA256:[A-Za-z0-9_-]{43}$/;
+
+function validateLiftedChains(raw) {
+  if (raw == null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [chain, b] of Object.entries(raw)) {
+    if (!CHAIN_ID_RE.test(chain) || !b || typeof b !== 'object' || Array.isArray(b)) return null;
+    const name = cleanName(b.name);
+    if (name === null || typeof b.at !== 'string' || !ISO_RE.test(b.at)) return null;
+    if (typeof b.by !== 'string' || !BOX_FP_RE.test(b.by)) return null;
+    out[chain] = { name, at: b.at, by: b.by };
+  }
+  return out;
+}
+
 export function validatePeopleDoc(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 1) return null;
   const people = validatePeople(parsed.people);
@@ -39,11 +95,33 @@ export function validatePeopleDoc(parsed) {
   if (!people || !blocked) return null;
   if (Object.keys(people).some((id) => Object.prototype.hasOwnProperty.call(blocked, id))) return null;
   if (parsed.migrated != null && (typeof parsed.migrated !== 'string' || !ISO_RE.test(parsed.migrated))) return null;
-  return { v: 1, people, blocked, ...(parsed.migrated != null ? { migrated: parsed.migrated } : {}) };
+  const chains = validateChains(parsed.chains);
+  const blockedChains = validateBlockedChains(parsed.blocked_chains);
+  if (!chains || !blockedChains) return null;
+  if (Object.keys(chains).some((c) => has(blockedChains, c))) return null;
+  const pinned = new Set(Object.values(people).map((p) => p.chain).filter(Boolean));
+  if (Object.keys(chains).some((c) => pinned.has(c))) return null;
+  const lifted = validateLiftedChains(parsed.lifted_chains);
+  if (!lifted) return null;
+  for (const c of Object.keys(lifted)) if (has(blockedChains, c)) delete lifted[c];
+  return {
+    v: 1, people, blocked,
+    ...(parsed.migrated != null ? { migrated: parsed.migrated } : {}),
+    ...(Object.keys(chains).length ? { chains } : {}),
+    ...(Object.keys(blockedChains).length ? { blocked_chains: blockedChains } : {}),
+    ...(Object.keys(lifted).length ? { lifted_chains: lifted } : {}),
+  };
 }
 
 export function readPeopleFile(file, opts = {}) {
   return readStoreFile(file, validatePeopleDoc, emptyPeople, opts);
+}
+
+export function liftedChainsIn(file) {
+  try {
+    const r = readPeopleFile(file);
+    return (r && r.ok && r.doc.lifted_chains) || {};
+  } catch { return {}; }
 }
 
 export function writePeopleFile(file, doc, opts = {}) {
@@ -115,8 +193,9 @@ export function trustPerson(doc, { id, login, now }) {
 
 export function untrustPerson(doc, id) {
   const people = { ...doc.people };
+  const pinned = people[String(id)] && people[String(id)].chain;
   delete people[String(id)];
-  return { ...doc, people };
+  return pinned ? withChains({ ...doc, people }, dropKey(doc.chains, pinned), doc.blocked_chains) : { ...doc, people };
 }
 
 export function blockId(doc, { id, login, now }) {
@@ -155,13 +234,6 @@ export const RESOLVE_WHY = Object.freeze({
   malformed: 'GitHub returned an answer this box cannot use',
 });
 
-export function handlesOf(peersDoc, id) {
-  const peers = peersDoc && peersDoc.peers ? peersDoc.peers : {};
-  return Object.keys(peers).sort().filter((h) => {
-    const r = peers[h];
-    return r && r.github && r.github.id === Number(id) && Array.isArray(r.keys) && r.keys.length > 0;
-  });
-}
 
 export function liveRequests(peersDoc, nowMs) {
   const peers = peersDoc && peersDoc.peers ? peersDoc.peers : {};
@@ -186,4 +258,73 @@ export function refuseRequest({ peersFile, store, handle, now }) {
   delete peers[handle];
   const pinWrite = writePeerFile(peersFile, withPeers(pins.doc, peers));
   return { ok: true, github_id: p.github_id, login: p.login, pinWrite, ...(r.synced !== undefined ? { synced: r.synced } : {}) };
+}
+
+
+function dropKey(map, key) {
+  const out = { ...(map || {}) };
+  delete out[key];
+  return out;
+}
+
+function withChains(doc, chains, blockedChains) {
+  const out = { ...doc };
+  delete out.chains;
+  delete out.blocked_chains;
+  if (chains && Object.keys(chains).length) out.chains = chains;
+  if (blockedChains && Object.keys(blockedChains).length) out.blocked_chains = blockedChains;
+  return out;
+}
+
+export function chainStanding(doc, chain, eldestGithubId = null) {
+  if (!doc || typeof chain !== 'string') return null;
+  if (has(doc.blocked_chains, chain)) return 'blocked';
+  if (eldestGithubId != null && has(doc.blocked, String(eldestGithubId))) return 'blocked';
+  if (has(doc.chains, chain)) return 'chain';
+  if (Object.values(doc.people || {}).some((p) => p && p.chain === chain)) return 'pinned';
+  return null;
+}
+
+export function addChainPerson(doc, { chain, eldestGithubId = null, name = '', via, seq, hash, now }) {
+  const standing = chainStanding(doc, chain, eldestGithubId);
+  if (standing === 'blocked') return { why: 'blocked' };
+  if (standing) return { why: 'already' };
+  const pin = seq != null || hash != null ? { seq, hash } : {};
+  const chains = { ...(doc.chains || {}), [chain]: { name, via, ...pin, added: stamp(now) } };
+  return { doc: withChains(doc, chains, doc.blocked_chains) };
+}
+
+export function advanceChainPin(doc, { chain, seq, hash }) {
+  const rec = doc.chains && doc.chains[chain];
+  if (!rec || !Number.isSafeInteger(seq) || seq < 1 || typeof hash !== 'string' || !HASH_RE.test(hash)) return null;
+  if (seq < rec.seq || (seq === rec.seq && hash === rec.hash)) return null;
+  if (seq === rec.seq) return null;
+  return withChains(doc, { ...doc.chains, [chain]: { ...rec, seq, hash } }, doc.blocked_chains);
+}
+
+export function removeChainPerson(doc, chain) {
+  const people = { ...doc.people };
+  for (const [id, p] of Object.entries(people)) if (p && p.chain === chain) delete people[id];
+  return withChains({ ...doc, people }, dropKey(doc.chains, chain), doc.blocked_chains);
+}
+
+function withoutLifted(doc, chain) {
+  if (!has(doc.lifted_chains, chain)) return doc;
+  const lifted = dropKey(doc.lifted_chains, chain);
+  const out = { ...doc };
+  if (Object.keys(lifted).length) out.lifted_chains = lifted; else delete out.lifted_chains;
+  return out;
+}
+
+export function blockChain(doc, { chain, name = '', now, at = null }) {
+  const removed = withoutLifted(removeChainPerson(doc, chain), chain);
+  return withChains(removed, removed.chains, { ...(doc.blocked_chains || {}), [chain]: { name, at: at || stamp(now) } });
+}
+
+export function unblockChain(doc, chain) {
+  return withChains(withoutLifted(doc, chain), doc.chains, dropKey(doc.blocked_chains, chain));
+}
+
+export function forgetLiftedChain(doc, chain) {
+  return has(doc && doc.lifted_chains, chain) ? withoutLifted(doc, chain) : null;
 }

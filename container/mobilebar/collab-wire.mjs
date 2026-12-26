@@ -4,7 +4,13 @@ export const MSG_TEXT_MAX_BYTES = 32 * 1024;
 export const REJECTS_TO_CLOSE = 3;
 export const RATE_MSGS_PER_S = 10;
 export const RATE_BYTES_PER_MIN = 1024 * 1024;
-export const HELD_REASONS = Object.freeze(['confirming', 'key-changed', 'owner-changed']);
+export const HELD_REASONS = Object.freeze([
+  'confirming', 'key-changed', 'owner-changed',
+  'chain-rollback', 'chain-fork', 'chain-reset', 'github-unreachable',
+]);
+export const CHAIN_TOTAL_MAX = 1024 * 1024;
+export const CHAIN_LINE_MAX = 4096;
+export const CHAIN_PARTS_MAX = 64;
 export const CHUNK_RAW_MAX = 32 * 1024;
 export const FILE_NAME_MAX_BYTES = 255;
 
@@ -18,6 +24,7 @@ const SEQ_MAX = Number.MAX_SAFE_INTEGER;
 
 const SHAPES = {
   hello: null,
+  chain: { req: ['lines', 'part', 'parts'], opt: [] },
   held: { req: ['reason'], opt: [] },
   msg: { req: ['id', 'seq', 'ts', 'text'], opt: ['reply_to'] },
   ack: { req: ['seq'], opt: [] },
@@ -68,6 +75,10 @@ export function parseFrame(raw) {
   try { obj = JSON.parse(raw); } catch { return refuse('malformed'); }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return refuse('malformed');
   if (typeof obj.t !== 'string' || !Object.prototype.hasOwnProperty.call(SHAPES, obj.t)) return refuse('unknown-type');
+  if (obj.t === 'hello') {
+    if (obj.v !== 2) return refuse('version');
+    return { ok: true, frame: obj };
+  }
   if (obj.v !== 1) return refuse('version');
   const shape = SHAPES[obj.t];
   if (!shape) return { ok: true, frame: obj };
@@ -75,6 +86,9 @@ export function parseFrame(raw) {
   switch (obj.t) {
     case 'held':
       if (!HELD_REASONS.includes(obj.reason)) return refuse('malformed');
+      break;
+    case 'chain':
+      if (!chainPartOk(obj)) return refuse('malformed');
       break;
     case 'bye':
       if (typeof obj.reason !== 'string' || !REASON_RE.test(obj.reason)) return refuse('malformed');
@@ -145,6 +159,70 @@ export const chunkFrame = (id, off, bytes) => ({ t: 'chunk', v: 1, id, off, data
 export const fileEndFrame = (id) => ({ t: 'file_end', v: 1, id });
 export const fileBadFrame = (id, reason) => ({ t: 'file_bad', v: 1, id, reason: REASON_RE.test(String(reason)) ? reason : 'bad' });
 export const resumeFrame = (id, off) => ({ t: 'resume', v: 1, id, off });
+
+function chainLineOk(line) {
+  if (typeof line !== 'string' || line.length < 1 || /[\r\n]/.test(line)) return false;
+  if (!wellFormed(line)) return false;
+  return utf8Bytes(line) <= CHAIN_LINE_MAX;
+}
+
+function chainPartOk(obj) {
+  if (!isSeq(obj.part, 1) || !isSeq(obj.parts, 1)) return false;
+  if (obj.parts > CHAIN_PARTS_MAX || obj.part > obj.parts) return false;
+  if (!Array.isArray(obj.lines) || obj.lines.length > 4096) return false;
+  return obj.lines.every(chainLineOk);
+}
+
+export function chainFrames(lines) {
+  if (!Array.isArray(lines) || lines.length > 4096) return null;
+  let total = 0;
+  for (const line of lines) {
+    if (!chainLineOk(line)) return null;
+    total += utf8Bytes(line);
+    if (total > CHAIN_TOTAL_MAX) return null;
+  }
+  let parts = 1;
+  for (let pass = 0; pass < 4; pass++) {
+    const groups = [];
+    let cur = [];
+    for (const line of lines) {
+      const next = cur.concat([line]);
+      if (cur.length && utf8Bytes(JSON.stringify({ t: 'chain', v: 1, lines: next, part: groups.length + 1, parts })) > FRAME_MAX_BYTES) {
+        groups.push(cur);
+        cur = [line];
+      } else {
+        cur = next;
+      }
+    }
+    if (cur.length || groups.length === 0) groups.push(cur);
+    if (groups.length > CHAIN_PARTS_MAX) return null;
+    if (groups.some((g) => utf8Bytes(JSON.stringify({ t: 'chain', v: 1, lines: g, part: 1, parts: groups.length })) > FRAME_MAX_BYTES)) return null;
+    if (groups.length === parts) {
+      return groups.map((g, i) => ({ t: 'chain', v: 1, lines: g, part: i + 1, parts: groups.length }));
+    }
+    parts = groups.length;
+  }
+  return null;
+}
+
+export function takeChainPart(acc, frame) {
+  const state = acc || { parts: null, got: new Map() };
+  if (!chainPartOk(frame)) return { ok: false, reason: 'chain-part' };
+  if (state.parts == null) state.parts = frame.parts;
+  if (frame.parts !== state.parts || state.got.has(frame.part)) return { ok: false, reason: 'chain-part' };
+  state.got.set(frame.part, frame.lines);
+  if (state.got.size < state.parts) return { ok: true, done: false, acc: state };
+  const lines = [];
+  let total = 0;
+  for (let i = 1; i <= state.parts; i++) {
+    for (const line of state.got.get(i)) {
+      total += utf8Bytes(line);
+      if (total > CHAIN_TOTAL_MAX || lines.length >= 4096) return { ok: false, reason: 'chain-size' };
+      lines.push(line);
+    }
+  }
+  return { ok: true, done: true, lines, acc: state };
+}
 
 export function createInboundMeter({ now = Date.now, perSecond = RATE_MSGS_PER_S, bytesPerMin = RATE_BYTES_PER_MIN } = {}) {
   const stamps = [];

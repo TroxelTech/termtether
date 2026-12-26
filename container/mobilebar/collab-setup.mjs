@@ -2,6 +2,9 @@ import { createInterface } from 'node:readline';
 import { createPrivateKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { CONFIG_DIR } from './config.mjs';
+import { socialOn } from './social-store.mjs';
+import { setCollabSwitch, turnCollabOff } from './collab-switch.mjs';
 import { createGhApi, OWNER_CLIENT_ID } from './gh-api.mjs';
 import { runDeviceFlow, DeviceFlowError } from './gh-device-flow.mjs';
 import { readOwnerRecord } from './gh-owner-store.mjs';
@@ -94,16 +97,12 @@ function resolveIdentity(opts, { allowLoad }) {
   return readIdentityView(boxIdentityPath());
 }
 
-function noGistLine(cliName) {
-  return `  collab: no gist — run \`${cliName} collab setup\`, or Settings → Enable collaboration`;
-}
-
-export function collabDoctorReport({ file, cliName = 'termtether' } = {}) {
+export function collabDoctorReport({ file } = {}) {
   const path = file || boxIdentityPath();
   let text;
   try { text = readFileSync(path, 'utf8'); }
   catch (e) {
-    if (e && e.code === 'ENOENT') return { degraded: false, lines: [noGistLine(cliName)] };
+    if (e && e.code === 'ENOENT') return { degraded: false, lines: [] };
     return { degraded: true, lines: ['  collab: identity file unreadable'] };
   }
   let raw;
@@ -111,7 +110,7 @@ export function collabDoctorReport({ file, cliName = 'termtether' } = {}) {
     return { degraded: true, lines: ['  collab: identity file unreadable'] };
   }
   const gistId = raw && raw.gist && raw.gist.id ? String(raw.gist.id) : '';
-  if (!gistId) return { degraded: false, lines: [noGistLine(cliName)] };
+  if (!gistId) return { degraded: false, lines: [] };
   try { createPrivateKey({ key: raw.priv, format: 'jwk' }); }
   catch { return { degraded: true, lines: [`  collab: identity file unreadable (gist ${gistId} is recorded)`] }; }
   return { degraded: false, lines: [] };
@@ -162,7 +161,7 @@ function featureLabel(feature) {
 }
 
 export async function enableFeature(feature, {
-  ownerFile, api = createGhApi(), loadIdentity = boxIdentity, record = recordGist,
+  ownerFile, base, api = createGhApi({ base }), loadIdentity = boxIdentity, record = recordGist,
   runFlow = runDeviceFlow, sleep = realSleep, now = Date.now, out = console,
   cliName = 'termtether', onCode, identityFile,
 } = {}) {
@@ -330,7 +329,7 @@ export async function disableFeature(feature, opts = {}) {
 
 export async function deletePublishedGist(opts = {}) {
   const {
-    ownerFile, api = createGhApi(), runFlow = runDeviceFlow, sleep = realSleep, now = Date.now,
+    ownerFile, base, api = createGhApi({ base }), runFlow = runDeviceFlow, sleep = realSleep, now = Date.now,
     out = console, onCode, clearGist: drop = clearGist,
   } = opts;
   const lines = [];
@@ -452,7 +451,10 @@ function publicFields(base) {
 export function createCollabService(deps) {
   return {
     status() {
-      return publicFields(featureSnapshot({ identityFile: deps.identityFile, ownerFile: deps.ownerFile }));
+      const view = publicFields(featureSnapshot({ identityFile: deps.identityFile, ownerFile: deps.ownerFile }));
+      let on = false;
+      try { on = typeof deps.collabOn === 'function' && deps.collabOn() === true; } catch { on = false; }
+      return { ...view, enabled: on, collab: on };
     },
   };
 }
@@ -495,15 +497,21 @@ export async function collabCommand(subOrArgv, opts = {}) {
   const sub = argv[0];
   const out = opts.out || console;
   const cliName = opts.cliName || 'termtether';
-  if (sub === 'setup') {
-    if (argv.length > 1) { out.error(collabUsage(cliName)); return 2; }
-    const r = await enableCollaboration(opts);
-    return r.code;
+  const socialDir = opts.configDir || (opts.file ? dirname(opts.file) : CONFIG_DIR);
+  const gated = sub === 'on' || sub === 'setup' || sub === 'peers' || sub === 'trust' || sub === 'forget'
+    || sub === 'ls' || sub === 'show' || sub === 'watch' || sub === 'purge'
+    || PEOPLE_SUBCOMMANDS.includes(sub);
+  if (gated && !socialOn(socialDir)) {
+    out.error(`collab ${sub}: turn Social on first.`);
+    return 1;
   }
-  if (sub === 'off') {
+  if (sub === 'on' || sub === 'setup' || sub === 'off') {
     if (argv.length > 1) { out.error(collabUsage(cliName)); return 2; }
-    const r = await disableFeature('collab', opts);
-    return r.code;
+    const on = sub !== 'off';
+    const r = on ? setCollabSwitch({ configDir: socialDir, on: true }) : turnCollabOff({ configDir: socialDir });
+    if (!r.ok) { out.error(`collab ${sub}: could not save the setting.`); return 1; }
+    try { out.log(on ? '  ✓ Collaboration is on.' : '  ✓ Collaboration is off.'); } catch { /* empty */ }
+    return 0;
   }
   if (sub === 'peers' || sub === 'trust' || sub === 'forget') return collabPeersCommand(argv, { ...opts, cliName, out });
   if (PEOPLE_SUBCOMMANDS.includes(sub)) return collabPeopleCommand(argv, { ...opts, cliName, out });

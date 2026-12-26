@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, lstatSync, existsSync, symlinkSync, statSync,
 } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -268,8 +268,9 @@ test('the real ttyd on the rendered unit: 0700 dir, 0600 socket, both mine, NO T
     });
 
     await t.test('the WebRTC bridge (ws + wsDial, as rtc.mjs dials it) keeps cid:/sub:/sock: args intact', async (tt) => {
+      const fromMobilebar = createRequire(join(HERE, 'mobilebar', 'package.json'));
       let WebSocket;
-      try { WebSocket = createRequire(join(HERE, 'mobilebar', 'package.json'))('ws'); } catch {
+      try { WebSocket = fromMobilebar('ws'); } catch {
         if (process.env.TT_TEST_REQUIRE_WS === '1') assert.fail('TT_TEST_REQUIRE_WS=1 but ws is not installed in container/mobilebar');
         tt.skip('ws is not installed in container/mobilebar (npm ci there to run this)');
         return;
@@ -294,10 +295,14 @@ test('the real ttyd on the rendered unit: 0700 dir, 0600 socket, both mine, NO T
       const out = await run(dial.base + q, dial.options);
       assert.match(out, /ARGS:work cid:cABC sub:t0ken sock:teamalex/, 'every arg, colons included');
       assert.match(out, /BRIDGE_42/);
+      if (!fromMobilebar.resolve('ws').startsWith(join(HERE, 'mobilebar', 'node_modules') + sep)) {
+        if (process.env.TT_TEST_REQUIRE_WS === '1') assert.fail('TT_TEST_REQUIRE_WS=1 but ws did not resolve from container/mobilebar');
+        tt.diagnostic('ws+unix canary not run: container/mobilebar has no ws of its own');
+        return;
+      }
       const ipc = await run(`ws+unix://${f.sock}:/ws${q}`, {});
-      assert.match(ipc, /BRIDGE_42/, 'the ws+unix form does reach the shell...');
-      assert.match(ipc, /ARGS:work cid\r?\n/, '...with everything from the first ":" of the query cut off');
-      assert.doesNotMatch(ipc, /cid:cABC/, 'if this ever fails, ws fixed its IPC parsing and wsDial can be simplified');
+      assert.match(ipc, /BRIDGE_42/);
+      assert.match(ipc, /ARGS:work cid:cABC sub:t0ken sock:teamalex/, 'ws cut the IPC query at a ":" again');
     });
 
     await t.test('another uid gets EACCES — and CAN connect once the 0700 is taken away (control)', async (tt) => {
@@ -389,18 +394,29 @@ case "\${1:-}" in
     else
       [ -n "\${FAIL_TCP:-}" ] && exit 0
       port="$(tr '\\n' ' ' < "$unit" | grep -oE -- '--port [0-9]+' | cut -d' ' -f2)"
-      "$STUB_NODE" -e "require('http').createServer((q,s)=>s.end('ok')).listen($port,'127.0.0.1')" >/dev/null 2>&1 </dev/null &
+      "$STUB_NODE" -e "require('http').createServer((q,s)=>s.end(process.env.STUB_LEGACY_ID)).listen($port,'127.0.0.1')" >/dev/null 2>&1 </dev/null &
     fi
     echo $! > "$STUB_DIR/pid" ;;
 esac
 `;
 
-async function freePort() {
-  return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+async function heldPort() {
+  const s = net.createServer();
+  await new Promise((resolve, reject) => { s.once('error', reject); s.listen(0, '127.0.0.1', resolve); });
+  return s;
 }
-const tcpAnswers = (port) => new Promise((resolve) => {
-  const s = net.connect(port, '127.0.0.1'); s.once('connect', () => { s.destroy(); resolve(true); }); s.once('error', () => resolve(false));
+const tcpBody = (port) => new Promise((resolve) => {
+  const req = http.get({ host: '127.0.0.1', port, path: '/', timeout: 2000 }, (res) => {
+    let b = ''; res.setEncoding('utf8');
+    res.on('data', (c) => { b += c; }); res.on('end', () => resolve(b)); res.on('error', () => resolve(null));
+  });
+  req.on('timeout', () => { req.destroy(); resolve(null); });
+  req.on('error', () => resolve(null));
 });
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return false; }
+  try { return !/^\d+ \(.*\) Z/s.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return true; }
+};
 
 const LOGINCTL = `#!/usr/bin/env bash
 case "$1" in
@@ -419,7 +435,8 @@ async function migrationFixture({ bin = TTYD, siblingConfig = null, siblingName 
   writeFileSync(join(stubDir, 'systemctl'), STUB, { mode: 0o755 });
   writeFileSync(join(stubDir, 'loginctl'), LOGINCTL, { mode: 0o755 });
   writeFileSync(join(stubDir, 'linger'), `${linger}\n`);
-  const port = await freePort();
+  const held = await heldPort();
+  const port = held.address().port;
   const legacy = unitText ? unitText({ bin, port, home: f.home }) : legacyUnit(bin, port);
   writeFileSync(join(unitDir, 'termtether-term.service'), legacy);
   const self = join(f.home, '.local', 'share', siblingName === 'termtether' ? 'termtether-dev' : 'termtether');
@@ -431,7 +448,7 @@ async function migrationFixture({ bin = TTYD, siblingConfig = null, siblingName 
   }
   const env = {
     TT_SYSTEMCTL: join(stubDir, 'systemctl'), STUB_DIR: stubDir, STUB_UNIT_DIR: unitDir, STUB_TTYD: TTYD || '/bin/false',
-    STUB_NODE: process.execPath, TT_LOGINCTL: join(stubDir, 'loginctl'), TT_TTYD_RUNTIME_BASE: f.rt,
+    STUB_NODE: process.execPath, STUB_LEGACY_ID: `legacy-${crypto.randomBytes(8).toString('hex')}`, TT_LOGINCTL: join(stubDir, 'loginctl'), TT_TTYD_RUNTIME_BASE: f.rt,
   };
   const migrate = (extra = {}) => {
     const r = bash(`tt_linux_term_migrate ${JSON.stringify(unitDir)} ${JSON.stringify(f.home)} ${JSON.stringify(self)}; rc=$?\necho "RESULT $rc $TT_TTYD_UPSTREAM"`, { ...env, ...extra });
@@ -441,19 +458,31 @@ async function migrationFixture({ bin = TTYD, siblingConfig = null, siblingName 
   };
   const unitNow = () => readFileSync(join(unitDir, 'termtether-term.service'), 'utf8');
   const calls = () => (existsSync(join(stubDir, 'calls')) ? readFileSync(join(stubDir, 'calls'), 'utf8') : '');
+  let legacyPid = 0;
+  const LEGACY = "process.once('message', (m, server) => { require('http').createServer((q, s) => s.end(process.env.STUB_LEGACY_ID)).listen(server, () => process.disconnect()); });";
+  const startLegacy = async () => {
+    const c = spawn(process.execPath, ['-e', LEGACY], { env: { ...process.env, STUB_LEGACY_ID: env.STUB_LEGACY_ID }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], detached: true });
+    await new Promise((resolve, reject) => c.send('listen', held, (e) => (e ? reject(e) : resolve())));
+    held.close();
+    c.unref();
+    writeFileSync(join(stubDir, 'pid'), `${c.pid}\n`);
+    legacyPid = c.pid;
+    return waitFor(async () => (await tcpBody(port)) === env.STUB_LEGACY_ID);
+  };
+  const legacyGone = () => waitFor(async () => !alive(legacyPid) && (await tcpBody(port)) !== env.STUB_LEGACY_ID, 3000);
   const cleanup = () => {
     try { process.kill(Number(readFileSync(join(stubDir, 'pid'), 'utf8')), 'SIGTERM'); } catch {}
+    try { held.close(); } catch {}
     f.cleanup();
   };
-  return { ...f, unitDir, port, legacy, self, env, migrate, unitNow, calls, cleanup };
+  return { ...f, unitDir, port, legacy, self, env, migrate, unitNow, calls, cleanup, startLegacy, legacyGone };
 }
 
 test('migration: an existing TCP terminal is switched to the socket and nothing is left on its port', async (t) => {
   if (!needTtyd(t)) return;
   const m = await migrationFixture();
   try {
-    bash('"$TT_SYSTEMCTL" --user restart termtether-term.service', m.env);
-    assert.ok(await waitFor(() => tcpAnswers(m.port)), 'fixture: the legacy listener is up');
+    assert.ok(await m.startLegacy(), 'fixture: the legacy listener is up, answering as itself');
     const r = m.migrate();
     assert.equal(r.rc, 0, r.log);
     assert.equal(r.upstream, `socket:${m.sock}`);
@@ -461,7 +490,7 @@ test('migration: an existing TCP terminal is switched to the socket and nothing 
     assert.ok(!/--port/.test(m.unitNow()));
     assert.ok(!existsSync(`${join(m.unitDir, 'termtether-term.service')}.pre-socket`), 'backup dropped once the socket answers');
     assert.ok(isSocket(m.sock));
-    assert.equal(await tcpAnswers(m.port), false, 'nothing is left listening on the old port');
+    assert.ok(await m.legacyGone(), 'the old TCP terminal is gone from its port');
     assert.match(r.log, /now listens on a private socket/);
     const before = m.calls();
     const again = m.migrate();
@@ -471,19 +500,28 @@ test('migration: an existing TCP terminal is switched to the socket and nothing 
   } finally { m.cleanup(); }
 });
 
+test('migration fixture: the legacy terminal\'s port is held from the moment it is picked, so nothing else can take it', async () => {
+  const m = await migrationFixture();
+  const other = net.createServer();
+  try {
+    const took = await new Promise((resolve) => { other.once('error', () => resolve(false)); other.listen(m.port, '127.0.0.1', () => resolve(true)); });
+    assert.equal(took, false, `port ${m.port} was free for anyone between being picked and being served`);
+    assert.ok(await m.startLegacy(), 'the legacy listener is up on it, answering as itself');
+  } finally { other.close(); m.cleanup(); }
+});
+
 test('migration: a socket that never answers is NOT rolled back onto TCP — the terminal is DOWN, the port closed', async (t) => {
   if (!needTtyd(t)) return;
   const m = await migrationFixture();
   try {
-    bash('"$TT_SYSTEMCTL" --user restart termtether-term.service', m.env);
-    assert.ok(await waitFor(() => tcpAnswers(m.port)));
+    assert.ok(await m.startLegacy(), 'fixture: the legacy listener is up, answering as itself');
     const r = m.migrate({ FAIL_SOCKET: '1' });
     assert.equal(r.rc, 1, r.log);
     assert.equal(r.upstream, `socket:${m.sock}`, 'the proxy is never pointed at a port');
     assert.equal(m.unitNow(), bashOk(`tt_linux_term_unit ${JSON.stringify(TTYD)} ${JSON.stringify(m.sock)}`), 'the unit stays on the socket');
     assert.ok(!/--port/.test(m.unitNow()));
     assert.ok(!existsSync(`${join(m.unitDir, 'termtether-term.service')}.pre-socket`), 'no TCP unit kept to restore');
-    assert.equal(await tcpAnswers(m.port), false, 'and nothing listens on the old port');
+    assert.ok(await m.legacyGone(), 'and the old TCP terminal is gone from its port');
     assert.match(r.log, /the terminal is DOWN\. It is NOT put back on TCP 127\.0\.0\.1:\d+/);
     assert.match(r.log, /reachable from every web page/);
   } finally { m.cleanup(); }
@@ -495,14 +533,13 @@ test('migration: a ttyd that cannot bind a socket takes the TCP terminal DOWN ra
   writeFileSync(fake, '#!/bin/sh\necho "libwebsockets is not compiled with UNIX domain socket support" >&2\nexit 1\n', { mode: 0o755 });
   const m = await migrationFixture({ bin: fake });
   try {
-    bash('"$TT_SYSTEMCTL" --user restart termtether-term.service', m.env);
-    assert.ok(await waitFor(() => tcpAnswers(m.port)), 'fixture: the legacy listener is up');
+    assert.ok(await m.startLegacy(), 'fixture: the legacy listener is up, answering as itself');
     const r = m.migrate({ TT_TTYD_CANDIDATES: '' });
     assert.equal(r.rc, 1, r.log);
     assert.equal(r.upstream, `socket:${m.sock}`);
     assert.equal(m.unitNow(), bashOk(`tt_linux_term_unit ${JSON.stringify(fake)} ${JSON.stringify(m.sock)}`),
       'the socket unit is written anyway: a fixed ttyd then just works');
-    assert.equal(await tcpAnswers(m.port), false, 'the TCP terminal is gone');
+    assert.ok(await m.legacyGone(), 'the TCP terminal is gone');
     assert.match(r.log, /could not serve a Unix socket/);
     assert.match(r.log, /no other ttyd on this box/);
     assert.match(r.log, /the terminal is DOWN/);
@@ -522,8 +559,7 @@ test('migration: a ttyd without socket support is replaced by another on the box
   writeFileSync(fake, '#!/bin/sh\necho "libwebsockets is not compiled with UNIX domain socket support" >&2\nexit 1\n', { mode: 0o755 });
   const m = await migrationFixture({ bin: fake });
   try {
-    bash('"$TT_SYSTEMCTL" --user restart termtether-term.service', m.env);
-    assert.ok(await waitFor(() => tcpAnswers(m.port)), 'fixture: the legacy listener is up');
+    assert.ok(await m.startLegacy(), 'fixture: the legacy listener is up, answering as itself');
     const noticePath = join(m.home, '.config', 'termtether', 'term-notice.json');
     writeFileSync(noticePath, '{"kind":"term-down","summary":"old","fix":"","at":"","key":"0"}');
     const r = m.migrate({ TT_TTYD_CANDIDATES: `${fake}\n${TTYD}` });
@@ -531,7 +567,7 @@ test('migration: a ttyd without socket support is replaced by another on the box
     assert.equal(r.upstream, `socket:${m.sock}`);
     assert.equal(m.unitNow(), bashOk(`tt_linux_term_unit ${JSON.stringify(TTYD)} ${JSON.stringify(m.sock)}`), 'the unit names the ttyd that can serve the socket');
     assert.ok(isSocket(m.sock));
-    assert.equal(await tcpAnswers(m.port), false);
+    assert.ok(await m.legacyGone(), 'the old TCP terminal is gone from its port');
     assert.match(r.log, /another ttyd on this box serves a Unix socket/);
     assert.equal(existsSync(noticePath), false, 'a good move clears the notice');
   } finally { m.cleanup(); rmSync(f, { recursive: true, force: true }); }
@@ -553,15 +589,14 @@ test('tt_ttyd_heal_bin: only a candidate that exists, is new enough, and serves 
 test('migration: a socket path this OS cannot bind stops and disables the TCP unit', async (t) => {
   const m = await migrationFixture({ bin: '/bin/sh' });
   try {
-    bash('"$TT_SYSTEMCTL" --user restart termtether-term.service', m.env);
-    assert.ok(await waitFor(() => tcpAnswers(m.port)));
+    assert.ok(await m.startLegacy(), 'fixture: the legacy listener is up, answering as itself');
     const r = m.migrate({ TT_TTYD_RUNTIME_BASE: `/tmp/${'x'.repeat(120)}` });
     assert.equal(r.rc, 1, r.log);
     assert.match(r.upstream, /^socket:/);
     assert.ok(!existsSync(join(m.unitDir, 'termtether-term.service')), 'no enabled TCP unit is left behind');
     assert.equal(readFileSync(join(m.unitDir, 'termtether-term.service.tcp-disabled'), 'utf8'), m.legacy);
     assert.match(m.calls(), /disable --now termtether-term\.service/);
-    assert.equal(await tcpAnswers(m.port), false);
+    assert.ok(await m.legacyGone(), 'the old TCP terminal is gone from its port');
     assert.match(r.log, /STOPPED and disabled/);
   } finally { m.cleanup(); }
 });

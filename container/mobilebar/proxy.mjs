@@ -13,6 +13,7 @@ import { httpRequestOptions, netConnectOptions, upstreamHost, describeUpstream, 
 import { issueGrant, withGrantArg } from './ttyd-grant.mjs';
 import { makeTermNoticeHandler, readTermNotice, termNoticeView, pushTermNoticeOnce } from './term-notice.mjs';
 import { json, jsonFail, JSON_HEADERS, readJsonBody, safeEqual, sameOrigin, writeFileAtomic, guardRequest, guardUpgrade } from './http-util.mjs';
+import { clockRequests } from './request-clock.mjs';
 import { startLocalModeFromConfig } from './local-server.mjs';
 import { LOCAL_OWNER_SUB, readLocalState, readToken as readLocalToken, revokeCodes as revokeLocalCodes, revokeSessions as revokeLocalSessions } from './local-mode.mjs';
 import { createLocalOffer, createLocalPeers } from './local-rtc.mjs';
@@ -23,7 +24,8 @@ import {
 import { serveApproveParked } from './approve-parked.mjs';
 import { tallyPushRefused } from './push-refused.mjs';
 import { pushSendOptions, pushTag } from './push-opts.mjs';
-import { pushAllowed } from './push-quiet.mjs';
+import { pushAllowed, sendMcpPush, sendQuestionPush, questionOver, restoreHeldQuestions } from './push-quiet.mjs';
+import { makeAgentLimits } from './agent-limit.mjs';
 import { ASSETS, INJECT, CONN_CARD_SRC, currentBundle, fetchTtydRaw, SEC_HEADERS } from './bundle.mjs';
 import { PUBLIC_PATHS } from './public-paths.mjs';
 import { negotiate, precompressAssets } from './encoding.mjs';
@@ -33,10 +35,10 @@ import { serveFiles, serveZip, filesRefusedReadOnly } from './files-api.mjs';
 import { startWindowsApi, serveWindowsData } from './windows-api.mjs';
 import { bindNotifs, addNotif, pruneNotifsWith, notifList } from './notifs.mjs';
 import { makeServeOpen } from './file-open.mjs';
-import { clientTty, tmuxRun, currentWin, TMUX, scrubLeakedTmuxEnv, tmuxScopeStatus } from './tmux.mjs';
+import { clientTty, tmuxRun, currentWin, tmuxBin, scrubLeakedTmuxEnv, tmuxScopeStatus } from './tmux.mjs';
 import { normSub, evalSub } from './authz.mjs';
 import { ctrlRefusalFor } from './owner-hint.mjs';
-import { sessionClaims } from './session-claims.mjs';
+import { sessionClaims, timeProblem, badTimeLog } from './session-claims.mjs';
 import { createOwnerSync } from './gh-owner-sync.mjs';
 import { createGhApi } from './gh-api.mjs';
 import { ownerFile } from './gh-owner-store.mjs';
@@ -44,17 +46,18 @@ import { createLiveSessions, wsCloseFrame, ROLE_CHANGED, REVOKED_WS_CODE } from 
 import { ownerTag, withOwnerArg, OWNER_TAG_RE, callerOwner } from './client-owner.mjs';
 import { boxAlerts } from './alert-feed.mjs';
 import { boxEvents } from './ctrl-events.mjs';
+import { boxMetrics, setBoxMetricsAddr, netdataAddrSetting } from './netdata-feed.mjs';
 import { withSocketArg } from './tmux-socket.mjs';
 import {
   installManifestUrl, installVersionUrl, isDevTier,
 } from './appver.mjs';
 import { usage as devUsageMeter, createWsClientSniffer, DEV_USAGE_TICK_MS } from './dev-usage.mjs';
 import { createDevUsageReporter, devUsageEnvForced, devUsageUrl, DEV_USAGE_REPORT_MS, DEV_USAGE_FIRST_REPORT_MS } from './dev-usage-reporter.mjs';
-import { autoUpdateEnabled, reportUpdateSession, checkUpdateSession } from './autoupdate.mjs';
+import { reportUpdateSession, checkUpdateSession } from './autoupdate.mjs';
 import { createAutoUpdater } from './autoupdate-check.mjs';
 import { evaluateDeps, summarizeDeps, VERSION_PARSERS as depVersionParsers } from './depver.mjs';
 import { createPathRoutes } from './path-view.mjs';
-import { parsePaneGeom, paneAtCell, statusRowsAbove, PANE_GEOM_FMT } from './path-link.mjs';
+import { paneCwdAt } from './pane-cwd.mjs';
 import { fsJailRoot } from './fs-jail.mjs';
 import * as bootPin from './bootstrap-pin.mjs';
 import * as testIssuer from './test-issuer.mjs';
@@ -66,14 +69,15 @@ import { logStr, logNum } from './log-safe.mjs';
 import { relayFeedback, makeFeedbackLimiter, FEEDBACK_BODY_MAX } from './feedback-relay.mjs';
 import { makeRestoreAlarmHandler } from './restore-alarm-route.mjs';
 import { makeSaveNow } from './save-gap-save.mjs';
-import { readUserProcs, reapStuckRestores, RESTORE_STUCK_S } from './restore-watchdog.mjs';
+import { readRestoreProcsAsync, reapStuckRestores, makeRestoreWatchdogTick, RESTORE_STUCK_S } from './restore-watchdog.mjs';
 import { sessionPolicy } from './session-policy.mjs';
 import { classify as classifyRoute, methodAllowed, readOnlyAllowed } from './route-policy.mjs';
 import { ownerOnlyRefused, OWNER_ONLY_BODY, setShareCapAdmit, requestRole, READ_ONLY_BODY } from './owner-guard.mjs';
-import { resolveSubRole, isManagerRole, ROLE_READ_ONLY } from './share-role-gate.mjs';
+import { resolveSubRole, isManagerRole, ROLE_READ_ONLY, ROLE_OWNER } from './share-role-gate.mjs';
 import { withRoleArg, createReadOnlyWsFilter } from './readonly-term.mjs';
 import { loadMcpToken, mcpTokenOffered, mcpRefusal, mcpPushMessage, mcpClassPushAllowed } from './mcp-token.mjs';
 import { createEventBus } from './event-bus.mjs';
+import { loadPrivateParts, servePartList } from './private-parts.mjs';
 import { createShareSync, shareFile, SHARE_CAP_NOTIFICATIONS } from './share-store.mjs';
 import { foldSubject } from './ident-fold.mjs';
 import { createShareReporter } from './share-report.mjs';
@@ -85,6 +89,7 @@ import { repairLiveNotifyHooks, ensureLiveHyperlinks } from './tmux-conf.mjs';
 import { createStatusRoute } from './status-route.mjs';
 import { createAuditRoute } from './mcp-audit-route.mjs';
 import { createBoxMcpRoute } from './box-mcp-route.mjs';
+import { startBoxMcpBoot } from './box-mcp-boot.mjs';
 import { createCollabTranscriptRoute } from './collab-transcript-route.mjs';
 import { sweep as collabSweep, retainDays as collabRetainDays } from './collab-retain.mjs';
 import { collabStateDir, collabStateBases } from './collab-store.mjs';
@@ -95,13 +100,16 @@ import { settingsRows, syncTmuxSettings, syncLockedRcSettings, writeSetting, sta
 import { readBoxPrefs, writeBoxPrefs } from './prefs-route.mjs';
 import { createSnippetStore } from './snippet-store.mjs';
 import { createBackupRoute } from './backup-route.mjs';
-import { runServerUpdateBackground, bindAutoUpdate, TT_CLI, UPDATE_SESSION, UPDATE_TMUX } from './updates.mjs';
+import { runServerUpdateBackground, bindAutoUpdate, autoUpdateOn, TT_CLI, UPDATE_SESSION, UPDATE_TMUX } from './updates.mjs';
 import { summarizeWindow, readAutoSums, writeAutoSums } from './ai-tools.mjs';
 import { saveRtcStatsSoon, boxAgentVersion, serveRtcStat, serveRtcStats, serveRtcDiag, serveRtcDiagGet, currentRtcStats, rtcDiagRing, telemetryDisabled } from './rtc-stats.mjs';
 import { startSignalClient } from './signal-client.mjs';
-import { startCollabEngine, collabEngine } from './collab.mjs';
-import { startOwnerSync, installEarlyPeopleHook } from './sync-wire.mjs';
+import { startCollabEngine, collabEngine, collabChannelRouteDeps } from './collab.mjs';
+import { collabSwitchOn, migrateCollabSwitch } from './collab-switch.mjs';
+import { startOwnerSync, installEarlyPeopleHook, syncItemOn, boxWords } from './sync-wire.mjs';
+import { FWD_RULES_NS } from './sync-forwards.mjs';
 import { createCollabChannelRoutes, collabSelf } from './collab-channel-route.mjs';
+import { createChatReadRoute, chatReadDeps } from './chat-read-route.mjs';
 import {
   TT_HANDLE, TT_CRED, AUTHZ_URL,
   refreshAuthz, noteAuthzStaleness, authzSnapshot, passGate, authorizeSub, setRevokeAllHook, setLocalSignOutHook,
@@ -158,9 +166,9 @@ function writeSubs(subs) { try { mkdirSync(nodePath.dirname(SUBS_FILE), { recurs
 const _sigCfg = String(cfg('TT_SIGNAL_HOST', '')).trim();
 const SIGNAL_HOST = /^(off|none|0|false|no)$/i.test(_sigCfg) ? ''
   : (_sigCfg || (RELAY_BASE ? `signal.${RELAY_BASE}` : '')).replace(/^(wss?|https?):\/\//, '').replace(/\/+$/, '');
-const BOOTSTRAP_PIN_ON = bootPin.pinEnabled(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''), cfg('TT_CHANNEL', ''));
-const PIN_OPTOUT_IGNORED = bootPin.pinOptOutIgnored(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''));
-if (PIN_OPTOUT_IGNORED) console.error('[termtether/pin] ' + bootPin.pinOptOutIgnoredLine(RELAY_BASE));
+const BOOTSTRAP_PIN = bootPin.pinDecision(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''), cfg('TT_CHANNEL', ''));
+const BOOTSTRAP_PIN_ON = BOOTSTRAP_PIN.on;
+const PIN_OPTOUT_IGNORED = BOOTSTRAP_PIN_ON && bootPin.pinOptOutIgnored(RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''));
 
 let SESSION_JWKS_PIN = String(cfg('TT_SESSION_JWKS', '')).trim();
 let capKeys = new Map();
@@ -185,6 +193,7 @@ const SOURCE_SIGNING_PUB = (() => {
 })();
 // SAFETY: The floor pin ships inside the signed agent and is per tier; no entry for this tier means no pin and the box fails closed.
 const AGENT_PIN = bootPin.parsePin((() => { try { return readFileSync(fileURLToPath(new URL('./bootstrap-pin.json', import.meta.url)), 'utf8'); } catch { return ''; } })(), RELAY_BASE);
+for (const l of bootPin.pinStartLines(BOOTSTRAP_PIN, RELAY_BASE, cfg('TT_BOOTSTRAP_PIN', ''), !!AGENT_PIN)) console.error('[termtether/pin] ' + l);
 let _pinOkUntil = 0;
 
 function applySessionJwksFromPinset(pinset) {
@@ -205,8 +214,7 @@ function applySessionJwksFromPinset(pinset) {
   }
   const relayPath = `${CONFIG_DIR}/relay.env`;
   try {
-    const cur = (() => { try { return readFileSync(relayPath, 'utf8'); } catch { return ''; } })();
-    relayenv.write(relayPath, relayenv.set(cur, 'TT_SESSION_JWKS', plan.jwks));
+    relayenv.update(relayPath, (cur) => relayenv.set(cur, 'TT_SESSION_JWKS', plan.jwks));
   } catch (e) {
     console.error(`[termtether/pinset] sessionJwks accepted but could not write relay.env (${e.message}) — in-memory pin still applied; fix on next update`);
   }
@@ -284,8 +292,10 @@ function pinLiveBad() { if (!BOOTSTRAP_PIN_ON) return false; try { return pinAla
 function pushTitle(m) { return (!m[PIN_ALARM_PUSH] && pinLiveBad()) ? 'termtether' : (m.title || 'termtether'); }
 function pushBody(m) { return (!m[PIN_ALARM_PUSH] && pinLiveBad()) ? 'Open termtether to see it.' : (m.body || ''); }
 
+const effectiveBootPin = () => pinSet.selectPin({ agentPin: AGENT_PIN, pinset: PINSET_ON ? getAcceptedPinset() : null, tier: RELAY_BASE });
+
 function servePinCheck(req, res, url) {
-  const { pin, source, seq } = pinSet.selectPin({ agentPin: AGENT_PIN, pinset: PINSET_ON ? getAcceptedPinset() : null, tier: RELAY_BASE });
+  const { pin, source, seq } = effectiveBootPin();
   const body = pinCheckAnswer({ params: url.searchParams, enforced: BOOTSTRAP_PIN_ON, pin, source, seq });
   res.writeHead(200, { ...JSON_HEADERS, ...SEC_HEADERS, 'cache-control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -294,7 +304,7 @@ function servePinCheck(req, res, url) {
 async function assertBootstrapPin() {
   if (!BOOTSTRAP_PIN_ON) return;
   if (Date.now() < _pinOkUntil) return;
-  const { pin, source, seq } = pinSet.selectPin({ agentPin: AGENT_PIN, pinset: PINSET_ON ? getAcceptedPinset() : null, tier: RELAY_BASE });
+  const { pin, source, seq } = effectiveBootPin();
   if (!pin) throw new Error('bootstrap-pin missing for ' + RELAY_BASE);
   const origin = 'https://sh.' + RELAY_BASE;
   // SAFETY: The box fetches and hashes the live bootstrap itself rather than trusting infra or the client; any mismatch refuses the peer.
@@ -393,6 +403,7 @@ function reportOwnerVerified(ownerSub) {
     .then((r) => console.log(`[termtether/oidc] reported verified owner email to registry: HTTP ${r.status}`))
     .catch((e) => { _ownerReported = false; });
 }
+const noteBadTime = badTimeLog();
 function verifySessionToken(tok) {
   if (typeof tok !== 'string') return null;
   const p = tok.split('.'); if (p.length !== 3) return null;
@@ -402,12 +413,13 @@ function verifySessionToken(tok) {
   const key = capKeys.get(hdr.kid);
   if (!key) { if (Date.now() - capKeysAt > 60000) refreshCapKeys(); return null; }
   try { if (!cryptoVerify('sha256', Buffer.from(p[0] + '.' + p[1]), { key, dsaEncoding: 'ieee-p1363' }, b64url(p[2]))) return null; } catch { return null; }
+  noteBadTime(timeProblem(payload));
   return sessionClaims(payload);
 }
 
 const TT_OIDC_ISSUER_PINNED = String(cfg('TT_OIDC_ISSUER', '')).trim().replace(/\/$/, '');
 const TT_OIDC_ISSUER = testIssuer.mayPinIssuer(TT_OIDC_ISSUER_PINNED, RELAY_BASE) ? TT_OIDC_ISSUER_PINNED : '';
-if (TT_OIDC_ISSUER_PINNED && !TT_OIDC_ISSUER) console.error(`[termtether/oidc] REFUSING the pinned issuer: it is a test-tier issuer and this box's base is ${RELAY_BASE}, not termtether.test. OIDC sign-in is off until the pin is fixed (run this box's login again on its own base).`);
+if (TT_OIDC_ISSUER_PINNED && !TT_OIDC_ISSUER) console.error(`[termtether/oidc] REFUSING the pinned issuer: it is a test-tier issuer and this box's base, ${RELAY_BASE}, is not on a tier that may hold one. OIDC sign-in is off until the pin is fixed (run this box's login again on its own base).`);
 const TT_OIDC_AUD = new Set(String(cfg('TT_OIDC_AUD', '')).split(',').map((s) => s.trim()).filter(Boolean));
 const TT_OIDC_JWKS_URL = (() => {
   const explicit = String(cfg('TT_OIDC_JWKS_URL', '')).trim();
@@ -427,8 +439,7 @@ const hdnAudLive = createHdnAudLive({
   source: cfgSource('TT_HDN_AUD').source,
   persist: (v) => {
     const relayPath = relayEnvPath() || `${CONFIG_DIR}/relay.env`;
-    const cur = (() => { try { return readFileSync(relayPath, 'utf8'); } catch { return ''; } })();
-    relayenv.write(relayPath, relayenv.set(cur, 'TT_HDN_AUD', v));
+    relayenv.update(relayPath, (cur) => relayenv.set(cur, 'TT_HDN_AUD', v));
   },
 });
 const oidcJwks = createJwksCache({ url: OIDC_ON ? TT_OIDC_JWKS_URL : '', parse: keysFromJwks });
@@ -445,6 +456,7 @@ function verifyAccessToken(tok) {
     now: Math.floor(Date.now() / 1000),
     idClaim: OIDC_ID_CLAIM,
     onUnknownKid: () => { oidcJwks.onUnknownKid(); },
+    onBadTime: noteBadTime,
   });
 }
 if (OIDC_ON) {
@@ -589,7 +601,7 @@ async function authorizeForwardOnce({ token, code, peerFp, via } = {}, held) {
     if (!issued) { console.warn('[termtether/fwd] could not issue a token (no usable DTLS fingerprint in the offer)'); return { why: 'code' }; }
   }
   console.log(`[termtether/fwd] forward OK port=${t.port}${entry.host !== '127.0.0.1' ? ` host=${entry.host}` : ''} sub=${sub}${issued ? (t.share ? ` (share link redeemed, label=${t.label.slice(0, 6)}… share=${t.sid})` : ' (code redeemed)') : (t.sid ? ` (share=${t.sid})` : '')}`);
-  if (t.sid && !issued) fwdStore.touchShare(t.label, t.sid);
+  if (t.sid && !issued) fwdStore.touchShare(t.label, t.sid, t.owner);
   const sid = t.sid, iat = t.iat;
   // SAFETY: A forwarded request on the caller's own credential is served only while that caller is not read-only.
   const writable = () => roleForSub(sub) !== ROLE_READ_ONLY;
@@ -598,10 +610,11 @@ async function authorizeForwardOnce({ token, code, peerFp, via } = {}, held) {
     : () => (writable() ? fwdStore.byLabel(t.label) : null);
   return { sub, owner: t.owner, iat: t.iat, port: t.port, host: entry.host, addr: entry.addr, scheme: entry.scheme, pin: entry.pin, current, label: t.label, ...(handedOut ? { share: true } : {}), ...(issued ? { token: issued } : {}), ...(pinned && pinned.shim === false ? { shim: false } : {}) };
 }
-const serveShare = createShareRoutes({ file: shareFile(CONFIG_DIR), sync: shares, owners: ownerSubs, allowedNow: () => authzSnapshot().subs, readJsonBody, callerRole });
+const serveShare = createShareRoutes({ file: shareFile(CONFIG_DIR), sync: shares, owners: ownerSubs, allowedNow: () => authzSnapshot().subs, readJsonBody, callerRole, linksBy: (sub) => fwdStore.sharesBy(ownerTag(sub), { live: fwdCodes.shareLive }) });
 const serveCollabSetup = createCollabRoutes({ service: createCollabService({
   identityFile: boxIdentityPath(),
   ownerFile: ownerFile(CONFIG_DIR),
+  collabOn: () => collabSwitchOn({ configDir: CONFIG_DIR }),
 }) });
 const serveRole = createRoleRoute({
   ownerSubs,
@@ -619,12 +632,16 @@ const serveRole = createRoleRoute({
 const serveForwards = createFwdRoutes({
   store: fwdStore, codes: fwdCodes, base: FWD_BASE, handle: TT_HANDLE, readJsonBody, checkPin: assertFwdPin, hints: fwdHints, jars: fwdJars,
   isOwner: (req) => isManagerRole(callerRole(req)),
+  isBoxOwner: (req) => callerRole(req) === ROLE_OWNER,
+  wordsOf: boxWords,
+  syncOn: () => syncItemOn(FWD_RULES_NS, { configDir: CONFIG_DIR }),
   fingerprint: () => { const id = boxIdentity(); return id ? id.fp : ''; },
 });
 const serveBackup = createBackupRoute({
   snippets: createSnippetStore({ file: `${CONFIG_DIR}/snippets.json` }),
   fwd: fwdStore, fwdEnabled: () => !!FWD_BASE && !!TT_HANDLE && fwdStore.ok(), deny: fwdDeny,
   settingsRows, writeSetting, readPrefs: readBoxPrefs, writePrefs: writeBoxPrefs, readJsonBody,
+  isBoxOwner: (req) => callerRole(req) === ROLE_OWNER,
 });
 
 
@@ -694,16 +711,7 @@ startWindowsApi();
 function paneCwdFor(req, body, cb) {
   const tty = clientTty(String((body && body.cid) || ''), callerOwner(req));
   if (!tty) return cb('');
-  tmuxRun(['display-message', '-c', tty, '-p', '#{window_id} #{status-position} #{status}'], (e, out) => {
-    const f = String(out || '').trim().split(/\s+/);
-    if (e || !/^@\d+$/.test(f[0] || '')) return cb('');
-    tmuxRun(['list-panes', '-t', f[0], '-F', PANE_GEOM_FMT], (e2, rows) => {
-      if (e2) return cb('');
-      const y = (Number(body && body.y) || 0) - statusRowsAbove(f[1], f[2]);
-      const p = paneAtCell(parsePaneGeom(rows), Number(body && body.x) || 0, y);
-      cb(p ? p.path : '');
-    });
-  });
+  paneCwdAt(tty, Number(body && body.x) || 0, Number(body && body.y) || 0, cb);
 }
 const pathRoutes = createPathRoutes({
   jailRoot: fsJailRoot(process.env, HOME), home: HOME, paneCwd: paneCwdFor, serveZip, secHeaders: SEC_HEADERS,
@@ -736,7 +744,7 @@ function recordFloor(v) {
 if (RELMAN_ON) recordFloor(installedAgentVersion());
 
 const autoUpdater = createAutoUpdater({
-  enabled: () => autoUpdateEnabled(CONFIG_DIR),
+  enabled: autoUpdateOn,
   channel: () => cfg('TT_CHANNEL', ''),
   relayBase: RELAY_BASE,
   relmanOn: RELMAN_ON,
@@ -765,12 +773,13 @@ const repairHyperlinks = () => ensureLiveHyperlinks(tmuxRun, (added) => {
 const repairLiveTmux = () => { repairNotifyHooks(); repairHyperlinks(); };
 repairLiveTmux();
 setInterval(repairLiveTmux, 10 * 60_000).unref();
+makeAgentLimits().start();
 
 const TTYD = process.env.TT_TTYD
   || firstPath([`${HOME}/.local/bin/ttyd`, '/usr/bin/ttyd', '/opt/homebrew/bin/ttyd', '/usr/local/bin/ttyd'])
   || 'ttyd';
 const DEP_BINS = [
-  { id: 'tmux', bin: TMUX, args: ['-V'] },
+  { id: 'tmux', get bin() { return tmuxBin(); }, args: ['-V'] },
   { id: 'ttyd', bin: TTYD, args: ['--version'] },
 ];
 const DEP_TTL_MS = 10 * 60_000;
@@ -802,7 +811,7 @@ function serveDepVersions(req, res) {
 }
 function serveSubscribe(req, res) {
   if (req.method !== 'POST' || !PUSH_ENABLED) { res.writeHead(PUSH_ENABLED ? 405 : 503, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
-  readJsonBody(req, (sub) => {
+  readJsonBody(req, res, (sub) => {
     const op = pushSubOp(sub);
     if (op) {
       const who = callerSubject(req);
@@ -834,7 +843,7 @@ setRevokeAllHook(() => {
   if (keep.length !== subs.length) { writeSubs(keep); console.log('[termtether/push] sign-out-all removed ' + (subs.length - keep.length) + ' subscription(s)'); }
 });
 const serveApprove = serveApproveParked;
-function broadcastPush(m, cb = () => {}) {
+function broadcastPush(m, cb = () => {}, away = false) {
   m = m || {};
   pushAllowed(!!m.urgent, (allow, reason) => {
     if (!allow) return cb({ sent: 0, suppressed: reason || 'present' });
@@ -859,22 +868,30 @@ function broadcastPush(m, cb = () => {}) {
         }
         cb({ sent: pick.send.length - dead.size, removed: dead.size + pick.prune.length, ...(pick.skipped ? { skipped: pick.skipped } : {}) });
       });
-  });
+  }, away);
 }
 function servePush(req, res) {
   if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
   const mcp = req._ttMcp === true;
   if (!PUSH_ENABLED || !(mcp || (PUSH_TOKEN && safeEqual(req.headers['x-termtether-token'] || '', PUSH_TOKEN)))) { res.writeHead(403, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
-  readJsonBody(req, (m) => {
+  readJsonBody(req, res, (m) => {
     const reply = (r) => { res.writeHead(200, { ...JSON_HEADERS }); res.end(JSON.stringify({ ok: true, ...r })); };
-    if (!mcp) return broadcastPush(m, reply);
+    if (!mcp) return m && m.question ? sendQuestionPush(m, broadcastPush, reply) : broadcastPush(m, reply);
     const built = mcpPushMessage(m, TT_HANDLE);
     if (!built.body) { res.writeHead(400, { ...JSON_HEADERS }); return res.end(JSON.stringify({ ok: false, error: 'empty' })); }
     if (!mcpClassPushAllowed()) { res.writeHead(429, { ...JSON_HEADERS }); return res.end(JSON.stringify({ ok: false, error: 'rate' })); }
-    broadcastPush(built, reply);
+    sendMcpPush(built, broadcastPush, reply);
   });
 }
 
+function serveQuestionOver(req, res) {
+  if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
+  if (!PUSH_TOKEN || !safeEqual(req.headers['x-termtether-token'] || '', PUSH_TOKEN)) { res.writeHead(403, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
+  readJsonBody(req, res, (m) => {
+    const ok = questionOver(m);
+    res.writeHead(ok ? 200 : 400, { ...JSON_HEADERS }); res.end(JSON.stringify({ ok }));
+  });
+}
 
 
 
@@ -889,13 +906,17 @@ const sseBeat = setInterval(() => { sseClients.beat(); }, SSE_HEARTBEAT_MS);
 if (sseBeat.unref) sseBeat.unref();
 const eventBus = createEventBus({
   sseClients, serveWindowsData, pruneNotifsWith, notifList, autoModeOn, readAutoSums, liveSessions, ownerSubs,
-  alerts: boxAlerts, events: boxEvents, JSON_HEADERS, logStr, logNum,
+  alerts: boxAlerts, events: boxEvents, metrics: boxMetrics, JSON_HEADERS, logStr, logNum,
 });
 function sseBroadcast(obj) { eventBus.sseBroadcast(obj); }
 function serveEvents(req, res) { return eventBus.serveEvents(req, res); }
+function serveMetrics(req, res) { return eventBus.serveMetrics(req, res); }
+loadPrivateParts({ relayBase: RELAY_BASE, configDir: CONFIG_DIR, publish: sseBroadcast })
+  .catch((e) => console.warn('[termtether/parts] ' + logStr(e && e.message, 200)));
+setBoxMetricsAddr(() => netdataAddrSetting({ configDir: CONFIG_DIR }));
 function serveOpenFiles(req, res) {
   if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
-  readJsonBody(req, (m) => {
+  readJsonBody(req, res, (m) => {
     m = m || {};
     const p = String(m.path || '');
     const pane = String(m.pane || '');
@@ -909,7 +930,7 @@ function serveOpenFiles(req, res) {
 function serveWinEvent(req, res) {
   if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
   if (!PUSH_TOKEN || !safeEqual(req.headers['x-termtether-token'] || '', PUSH_TOKEN)) { res.writeHead(403, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
-  readJsonBody(req, (m) => {
+  readJsonBody(req, res, (m) => {
     m = m || {};
     const win = String(m.win || ''); const kind = String(m.kind || 'update');
     if (!/^[A-Za-z0-9 ._-]{1,60}:\d{1,4}$/.test(win)) { res.writeHead(400, { ...JSON_HEADERS }); return res.end('{"ok":false}'); }
@@ -943,7 +964,6 @@ function serveAutoMode(req, res) {
   }
   j({ automode: autoModeOn() });
 }
-
 
 const PEEK_TIMEOUT_MS = 15000;
 
@@ -987,7 +1007,7 @@ if (devUsageAvailable()) {
 }
 function serveDevUsage(req, res) {
   if (req.method === 'POST') {
-    return readJsonBody(req, (m) => {
+    return readJsonBody(req, res, (m) => {
       devUsage.setOn(!!(m && m.on === true)).then((r) => {
         if (r.ok) return json(res, r.view);
         res.writeHead(r.status, { ...JSON_HEADERS });
@@ -1005,7 +1025,7 @@ const feedbackLimiter = makeFeedbackLimiter();
 function serveFeedback(req, res) {
   const j = (status, o, extra) => { try { res.writeHead(status, { ...JSON_HEADERS, ...(extra || {}) }); res.end(JSON.stringify(o)); } catch (e) {} };
   if (req.method !== 'POST') return j(405, { ok: false, error: 'POST required' });
-  readJsonBody(req, async (m) => {
+  readJsonBody(req, res, async (m) => {
     const out = await relayFeedback({
       relayBase: RELAY_BASE, handle: TT_HANDLE, cred: TT_CRED, caller: callerOwner(req),
       message: m && m.message, page: m && m.page, userAgent: req.headers['user-agent'] || '',
@@ -1028,11 +1048,11 @@ const serveRestoreAlarm = makeRestoreAlarmHandler({
 });
 if (process.platform === 'linux') {
   const stuckS = Number(process.env.TT_RESTORE_STUCK_S) > 0 ? Number(process.env.TT_RESTORE_STUCK_S) : RESTORE_STUCK_S;
-  setInterval(() => {
-    try {
-      reapStuckRestores({ procs: readUserProcs(), maxAgeS: stuckS, kill: (pid, sig) => process.kill(pid, sig), dir: TMUX_SOCKET.resurrectDir, log: console });
-    } catch (e) { console.error(`[termtether/restore] stuck-restore check failed: ${e.message}`); }
-  }, 60_000).unref();
+  const tick = makeRestoreWatchdogTick({
+    read: readRestoreProcsAsync,
+    reap: (procs) => reapStuckRestores({ procs, maxAgeS: stuckS, kill: (pid, sig) => process.kill(pid, sig), dir: TMUX_SOCKET.resurrectDir, log: console }),
+  });
+  setInterval(tick, 60_000).unref();
 }
 
 const serveTermNotice = makeTermNoticeHandler({ noticeDir: CONFIG_DIR, upstream: ttydUpstream, cliName: 'termtether' });
@@ -1075,6 +1095,16 @@ if (RTC_ON) {
   catch (e) { console.error('[termtether/rtc] disabled — failed to load rtc.mjs (is node-datachannel installed?):', e.message); }
 }
 
+let socialNoted = null;
+let applySocialServices = (state) => { socialNoted = state; };
+try {
+  const { onSocialState } = await import('./social-ops.mjs');
+  onSocialState((state) => applySocialServices(state));
+  const { bootSocial } = await import('./social-boot.mjs');
+  const boot = await bootSocial();
+  if (boot && boot.sync && boot.sync.locked) console.warn('[termtether/social] sync stays as the operator set it');
+} catch (e) { console.error('[termtether/social] boot failed:', e && e.message); }
+
 if (RTC_ON && rtc && SIGNAL_HOST && TT_HANDLE && TT_CRED) {
   await startSignalClient({
     SIGNAL_HOST, TT_HANDLE, TT_CRED, rtc,
@@ -1083,6 +1113,29 @@ if (RTC_ON && rtc && SIGNAL_HOST && TT_HANDLE && TT_CRED) {
     verifyAccessToken, authorizeSub, reportOwnerVerified, authzSnapshot,
     ctrlRefusal, verifySessionToken,
     dynAuthz: dynAuthzNow,
+    onSignalConnect: () => {
+      import('./social-boot.mjs').then(async ({ openSocial }) => {
+        const ops = openSocial();
+        const view = await ops.status();
+        if (view && view.state !== 'off') await ops.refresh();
+      }).catch((e) => console.error('[termtether/social] refresh failed:', e && e.message));
+    },
+    onChainPush: async (msg) => {
+      try {
+        const [{ deliverChainPush }, { openSocial }, { fpWords }] = await Promise.all([
+          import('./social-push.mjs'), import('./social-boot.mjs'), import('./fp-shared.mjs'),
+        ]);
+        await deliverChainPush(msg, {
+          open: () => openSocial(),
+          words: (fp) => fpWords(fp),
+          notify: (n) => {
+            if (!PUSH_ENABLED || !n || typeof n.text !== 'string') return;
+            broadcastPush({ title: 'Social', body: n.text, tag: String(n.tag || 'tt-social'), ownerOnly: 'social' }, () => {});
+          },
+          poke: () => sseBroadcast({ type: 'social' }),
+        });
+      } catch (e) { console.error('[termtether/social] push failed:', e && e.message); }
+    },
   });
 }
 
@@ -1092,20 +1145,71 @@ const syncNotify = (n) => {
   if (!PUSH_ENABLED || !n || typeof n.text !== 'string') return;
   broadcastPush({ title: 'Box sync', body: n.text, tag: String(n.tag || 'tt-sync'), ownerOnly: 'collab' }, () => {});
 };
+migrateCollabSwitch({ configDir: CONFIG_DIR });
 try {
-  installEarlyPeopleHook({ configDir: CONFIG_DIR, identity: boxIdentity, signRecord: signSyncRecord, notify: syncNotify, log: console.log });
+  installEarlyPeopleHook({ configDir: CONFIG_DIR, identity: boxIdentity, signRecord: signSyncRecord, notify: syncNotify, log: console.log, fwdStore });
 } catch (e) { console.error('[termtether/sync] people hook failed:', e && e.message); }
+const chatNotify = (e) => sseBroadcast({ type: 'chat', ...e });
 if (RTC_ON && rtc && SIGNAL_HOST && TT_HANDLE && TT_CRED) {
-  await startCollabEngine({ SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFIG_DIR, RELAY_BASE, STATE_DIR: COLLAB_DIR }).catch((e) => console.error('[termtether/collab] engine failed to start:', e && e.message));
+  const { createSocialRuntime } = await import('./social-runtime.mjs');
+  const { socialOn, onChainWritten } = await import('./social-store.mjs');
+  let chainHooked = false;
+  const socialRuntime = createSocialRuntime({
+    async start() {
+      await startCollabEngine({ SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFIG_DIR, RELAY_BASE, STATE_DIR: COLLAB_DIR }).catch((e) => console.error('[termtether/collab] engine failed to start:', e && e.message));
+      if (!chainHooked) {
+        chainHooked = true;
+        onChainWritten((lines) => {
+          const eng = collabEngine();
+          if (eng && typeof eng.announceChain === 'function') eng.announceChain(lines);
+        });
+      }
+      await startOwnerSync({
+        SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFIG_DIR, RELAY_BASE, notify: syncNotify,
+        endSessions: () => { const eng = collabEngine(); if (eng) eng.recheck(); },
+        fwd: { store: fwdStore, applySynced: serveForwards.applySynced },
+      }).catch((e) => console.error('[termtether/sync] failed to start:', e && e.message));
+      const { startChatEngine } = await import('./chat-engine-boot.mjs');
+      await startChatEngine({ SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFIG_DIR, notify: chatNotify, RELAY_BASE }).catch((e) => console.error('[termtether/chat] failed to start:', e && e.message));
+      chatNotify({ what: 'switch' });
+    },
+    async stop() {
+      const { stopCollabEngine } = await import('./collab.mjs');
+      const { stopOwnerSync } = await import('./sync-wire.mjs');
+      const { stopChatEngine } = await import('./chat-engine-boot.mjs');
+      stopCollabEngine();
+      stopOwnerSync();
+      stopChatEngine();
+      chatNotify({ what: 'switch' });
+    },
+  });
+  applySocialServices = (state) => {
+    socialNoted = state;
+    socialRuntime.apply(state).catch((e) => console.error('[termtether/social] services:', e && e.message));
+  };
+  {
+    const { onChatSwitch } = await import('./chat-switch.mjs');
+    const { applyChatSwitch } = await import('./chat-engine-boot.mjs');
+    onChatSwitch(() => applyChatSwitch({
+      running: () => socialRuntime.running(), configDir: CONFIG_DIR, start: { SIGNAL_HOST, TT_HANDLE, TT_CRED, notify: chatNotify },
+    }).then(() => chatNotify({ what: 'switch' })).catch((e) => console.error('[termtether/chat] switch:', e && e.message)));
+  }
+  const socialState = socialNoted || (socialOn(CONFIG_DIR) ? 'on' : 'off');
+  if (socialState !== 'on') {
+    console.warn('[termtether/collab] social is off: collaboration channels stay off');
+    console.warn('[termtether/sync] social is off: box sync stays off');
+  }
+  await socialRuntime.apply(socialState);
 }
-const collabChannels = createCollabChannelRoutes({
+const collabChannels = createCollabChannelRoutes(collabChannelRouteDeps(CONFIG_DIR, {
   engine: collabEngine,
   dir: COLLAB_DIR,
   peersFile: collabPeersPath(CONFIG_DIR),
   sendDeny: () => [CONFIG_DIR, ...collabStateBases(process.env), nodePath.dirname(dir)],
   self: () => collabSelf({ handle: TT_HANDLE, relay: RELAY_BASE, product: COLLAB_PRODUCT, configDir: CONFIG_DIR, home: HOME }),
   cliName: TT_CLI.split('/').pop() || 'termtether',
-});
+  base: RELAY_BASE,
+}));
 {
   const eng = collabEngine();
   if (eng) {
@@ -1114,13 +1218,6 @@ const collabChannels = createCollabChannelRoutes({
       broadcastPush({ title: 'Collaboration', body: n.text, tag: 'tt-collab-notice', ownerOnly: 'collab' }, (x) => console.log(`[termtether/collab] notice push: ${JSON.stringify(x)}`));
     });
   }
-}
-
-if (RTC_ON && rtc && SIGNAL_HOST && TT_HANDLE && TT_CRED) {
-  startOwnerSync({
-    SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFIG_DIR, RELAY_BASE, notify: syncNotify,
-    endSessions: () => { const eng = collabEngine(); if (eng) eng.recheck(); },
-  }).catch((e) => console.error('[termtether/sync] failed to start:', e && e.message));
 }
 
 const runCollabSweep = () => {
@@ -1204,9 +1301,10 @@ const server = http.createServer(guardRequest((req, res) => {
     return res.end(subscribeUnsure ? '{"ok":false}' : OWNER_ONLY_BODY);
   }
   if (dispatchRoutes(req, res, path) !== false) return;
+  if (path === '/__termtether/parts') return servePartList(req, res);
   if (rtc && path === '/__termtether/rtc/ice') { return rtc.clientIceConfig(req._ttOwner, { sub: req._ttSubject, iat: req._ttIat }).then((cfg) => { res.writeHead(200, { ...JSON_HEADERS }); res.end(JSON.stringify(cfg)); }).catch((e) => jsonFail(res, 500, 'ice-failed', { tag: 'rtc', err: e })); }
   if (rtc && path === '/__termtether/rtc/offer' && req.method === 'POST') {
-    return readJsonBody(req, async (m) => {
+    return readJsonBody(req, res, async (m) => {
       try {
         const opts = { nonce: m && m.nonce, live: liveSessions };
         if (OIDC_ON) {
@@ -1284,6 +1382,7 @@ const server = http.createServer(guardRequest((req, res) => {
   up.on('error', (e) => { const why = ttydDown(upstream, e); res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }); res.end(why); });
   req.pipe(up);
 }));
+clockRequests(server);
 
 server.on('upgrade', guardUpgrade((req, socket, head) => {
   let gSub, gIat, gRole;
@@ -1305,7 +1404,7 @@ server.on('upgrade', guardUpgrade((req, socket, head) => {
     req.url = withOwnerArg(req.url, ownerTag(g.sub));
     req.url = withSocketArg(req.url, TMUX_SOCKET.socket);
     req.url = withGrantArg(req.url, issueGrant(SHARED_TERM_DIR));
-    req.url = withRoleArg(req.url, gRole === ROLE_READ_ONLY);
+    req.url = withRoleArg(req.url, gRole === ROLE_READ_ONLY, gRole === ROLE_OWNER);
   } else {
     console.log('[termtether/pass] ws upgrade REJECTED (plaintext — box has no passthrough cert; run `termtether cert`)');
     try { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); } catch (e) {}
@@ -1397,6 +1496,7 @@ function openControlSocket() {
 if (!tenantTls) {
   server.listen(LISTEN, '127.0.0.1', () => {
     console.log(`termtether mobilebar proxy :${LISTEN} -> ttyd ${describeUpstream(ttydUpstream())} (plaintext)`);
+    restoreHeldQuestions(broadcastPush);
     openControlSocket();
   });
 } else {
@@ -1420,6 +1520,7 @@ if (!tenantTls) {
     socket.once('readable', peek);
   }).listen(LISTEN, '127.0.0.1', () => {
     console.log(`termtether mobilebar proxy :${LISTEN} -> ttyd ${describeUpstream(ttydUpstream())} (passthrough: TLS terminates here)`);
+    restoreHeldQuestions(broadcastPush);
     openControlSocket();
   });
 }
@@ -1462,13 +1563,19 @@ const serveBoxMcp = createBoxMcpRoute({
   uid: typeof process.getuid === 'function' ? process.getuid() : null,
   env: { ...process.env, PATH: [process.env.PATH || '', FIX_PATH, '/opt/homebrew/bin'].filter(Boolean).join(':') },
 });
+startBoxMcpBoot({
+  home: HOME, configDir: CONFIG_DIR, product: productFromBase(RELAY_BASE), cli: TT_CLI,
+  uid: typeof process.getuid === 'function' ? process.getuid() : null,
+});
 const serveCollabTranscript = createCollabTranscriptRoute({ dir: COLLAB_DIR, peersFile: collabPeersPath(CONFIG_DIR) });
+const chatRead = createChatReadRoute(chatReadDeps({ configDir: CONFIG_DIR, home: HOME }));
 bindRoutes({
+  serveChatRead: (req, res) => chatRead.serve(req, res),
   serveCollabTranscript,
   serveCollabChannels: (req, res, path) => collabChannels.serve(req, res, path),
-  serveEvents, serveWinEvent, serveAutoMode, serveApprove, pathRoutes,
+  serveEvents, serveMetrics, serveWinEvent, serveAutoMode, serveApprove, pathRoutes,
   serveShare, serveCollabSetup, serveRole, serveForwards, serveBackup, serveServerVersion, serveDepVersions,
-  serveOpenFiles, serveOpen, serveVapidKey, serveSubscribe, servePush,
+  serveOpenFiles, serveOpen, serveVapidKey, serveSubscribe, servePush, serveQuestionOver,
   serveDevUsage, serveFeedback, serveRestoreAlarm, serveTermNotice,
   serveSessionPolicy, serveHandles,
   serveStatus, serveAudit, serveBoxMcp,

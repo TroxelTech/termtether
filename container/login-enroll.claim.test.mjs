@@ -159,13 +159,10 @@ test('claim: an authorized answer with no valid approver is refused and the mint
   }
 });
 
-test('claim: a "n" at the TTY confirm after approval self-revokes the minted cred', () => {
-  const cfg = box(FRESH);
-  const r = login(cfg, { env: { MOCK_TTY: '1', MOCK_APPROVER: 'email:me@x.io' }, input: 'n\n' });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /nothing was saved/);
-  assertSelfRevokedOnce(r);
-  assert.equal(r.env, FRESH, 'relay.env untouched');
+test('claim: no question after approval, so an approved credential is kept, not self-revoked (a refused approver still is, above)', () => {
+  const r = login(box(FRESH), { env: { MOCK_TTY: '1', MOCK_APPROVER: 'email:me@x.io' }, input: 'n\n' });
+  assert.ok(!r.paths.some((p) => p.includes('self-revoke')), r.paths.join(' '));
+  assert.match(r.env, /^TT_OWNER=email:me@x\.io$/m, r.stdout + r.stderr);
 });
 
 test('claim: a different --owner without --accept-new-owner (no TTY) is refused locally — infra is never contacted', () => {
@@ -250,16 +247,12 @@ test('claim: no owner, no pin, no TTY on the new infra: refused with the command
   assert.equal(r.env, FRESH);
 });
 
-test('claim: no owner, no pin, TTY: the approver is pinned only after a y on the box', () => {
-  const yes = login(box(FRESH), { env: { MOCK_TTY: '1', MOCK_APPROVER: 'email:me@x.io' }, input: 'y\n' });
-  assert.equal(JSON.parse(yes.start.body).pin, '');
-  assert.match(yes.stdout, /Approved by email:me@x\.io — make this the owner of h\? \[y\/N\]/);
-  assert.match(yes.env, /^TT_OWNER=email:me@x\.io$/m, yes.stdout + yes.stderr);
-  const cfg = box(FRESH);
-  const no = login(cfg, { env: { MOCK_TTY: '1', MOCK_APPROVER: 'email:me@x.io' }, input: 'n\n' });
-  assert.equal(no.status, 1);
-  assert.match(no.stderr, /nothing was saved/);
-  assert.equal(no.env, FRESH, 'relay.env untouched');
+test('claim: no owner, no pin, TTY: the approver is pinned after the browser approval, with no second question', () => {
+  const r = login(box(FRESH), { env: { MOCK_TTY: '1', MOCK_APPROVER: 'email:me@x.io' }, input: '' });
+  assert.equal(JSON.parse(r.start.body).pin, '');
+  assert.match(r.stdout, /Approved by me@x\.io — h is now owned by the GitHub account with email me@x\.io\./);
+  assert.doesNotMatch(r.stdout, /make this the owner|\[y\/N\]/);
+  assert.match(r.env, /^TT_OWNER=email:me@x\.io$/m, r.stdout + r.stderr);
 });
 
 test('denied, expired and error answers stop the login with nothing written', () => {

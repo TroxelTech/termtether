@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 export function bashArgv(script, args = []) {
   if (typeof script !== 'string') throw new TypeError('bashArgv: script must be a string');
@@ -56,4 +56,23 @@ export function runUpdateStep(step, { cliName = 'termtether', label = 'installer
   }
   if (resultFile && String(read(resultFile)).trim() === ALREADY_CURRENT) return { done: true, code: 0, current: true };
   return { done: false, code: 0, current: false };
+}
+
+export const UPDATE_LOCK_STALE_MS = 3600_000;
+export function takeUpdateLock(file, { pid = process.pid, now = Date.now, alive = pidAlive } = {}) {
+  for (let i = 0; i < 2; i++) {
+    try { writeFileSync(file, `${pid}\n`, { flag: 'wx', mode: 0o600 }); return 0; } catch (e) { if (e.code !== 'EEXIST') return 0; }
+    try {
+      const holder = Number(readFileSync(file, 'utf8'));
+      if (now() - statSync(file).mtimeMs < UPDATE_LOCK_STALE_MS && (!holder || alive(holder))) return holder || -1;
+      rmSync(file, { force: true });
+    } catch { /* empty */ }
+  }
+  return 0;
+}
+export function dropUpdateLock(file, pid = process.pid) {
+  try { if (Number(readFileSync(file, 'utf8')) === pid) rmSync(file, { force: true }); } catch { /* empty */ }
+}
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }

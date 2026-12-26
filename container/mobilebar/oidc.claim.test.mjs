@@ -162,7 +162,7 @@ test('a token with no exp, or a non-numeric exp, is refused', () => {
   assert.equal(verifyAccessToken(inner({ exp: null }), cfg()), null, 'null exp');
   assert.equal(verifyAccessToken(inner({ exp: now - 1 }), cfg()), null, 'expired');
   assert.ok(verifyAccessToken(inner({ exp: now + 1 }), cfg()), 'a finite future exp is fine');
-  assert.ok(verifyAccessToken(inner({ exp: String(now + 60) }), cfg()), 'a numeric string is a number');
+  for (const exp of [String(now + 60), '1e12', [now + 60], true]) assert.equal(verifyAccessToken(inner({ exp }), cfg()), null, 'exp must be a JSON number: ' + JSON.stringify(exp));
 });
 
 test('email_verified:false refuses the identity; absent or true is accepted (CF Access omits it)', () => {
@@ -213,7 +213,41 @@ test('bind ON refuses a wrapper with no exp, a null or non-numeric exp, or an ex
   assert.equal(verifyAccessToken(wrap('alice', at, { exp: 0 }), on), null, 'exp 0 is long expired, not "no exp"');
   assert.equal(verifyAccessToken(wrap('alice', at, { exp: now - 1 }), on), null, 'expired wrapper');
   assert.deepEqual(verifyAccessToken(wrap('alice', at, { exp: now }), on), { sub: 'email:alice@example.com', iat: now }, 'exp is inclusive');
-  assert.ok(verifyAccessToken(wrap('alice', at, { exp: String(now + 60) }), on), 'a numeric string is a number');
+  assert.equal(verifyAccessToken(wrap('alice', at, { exp: String(now + 60) }), on), null, 'a string is not a JSON number');
   assert.ok(verifyAccessToken(wrap('alice', at, { exp: undefined }), cfg()), 'bind OFF: wrapper exp is not consulted');
   assert.equal(verifyAccessToken(wrap('alice', inner({ exp: undefined })), cfg()), null, 'bind OFF: the inner exp still is');
+});
+
+
+test('a token dated more than 5 minutes ahead is refused', () => {
+  const year = 365 * 86400;
+  assert.equal(verifyAccessToken(inner({ iat: now + year, exp: now + 2 * year }), cfg()), null);
+  assert.equal(verifyAccessToken(wrap('alice', inner({ iat: now + year })), cfg({ bindRequired: true, bindKey: bind.publicKey, handle: 'alice' })), null, 'inside a wrapper too');
+  assert.equal(verifyAccessToken(inner({ iat: now + 301 }), cfg()), null);
+  assert.equal(verifyAccessToken(inner({ iat: now + 300 }), cfg()).iat, now + 300, 'a box clock up to 5 minutes slow still signs in');
+});
+
+test('iat and nbf must be JSON numbers when present; a token without them is accepted as before', () => {
+  for (const v of [String(now), 'later', true, [now], {}]) {
+    assert.equal(verifyAccessToken(inner({ iat: v }), cfg()), null, 'iat ' + JSON.stringify(v));
+    assert.equal(verifyAccessToken(inner({ nbf: v }), cfg()), null, 'nbf ' + JSON.stringify(v));
+  }
+  assert.equal(verifyAccessToken(inner({ iat: undefined }), cfg()).iat, 0, 'no iat reads as 0, which any sign-out-all cutoff refuses');
+  assert.ok(verifyAccessToken(inner({ nbf: now + 60 }), cfg()), 'nbf keeps its 60 s of skew');
+  assert.equal(verifyAccessToken(inner({ nbf: now + 61 }), cfg()), null);
+});
+
+test('a correctly signed token refused for its times says why; a forged one and a good one say nothing', () => {
+  const why = (tok) => { const got = []; verifyAccessToken(tok, cfg({ onBadTime: (w) => got.push(w) })); return got.join(); };
+  assert.match(why(inner({ iat: now + 600 })), /600 s ahead of this box's clock/);
+  assert.match(why(inner({ nbf: now + 120 })), /120 s ahead of this box's clock/);
+  for (const c of ['exp', 'iat', 'nbf']) assert.match(why(inner({ [c]: String(now) })), new RegExp(`its ${c} is not a JSON number`));
+  assert.match(why(inner({ exp: undefined })), /has no exp/);
+  assert.equal(why(inner()), '');
+  assert.equal(why(jwt(ec().privateKey, { iss: ISS, aud: AUD, iat: now + 600, exp: now + 900 }, 'idp')), '');
+});
+
+test('the times Cloudflare Access documents are accepted: all three for a person, no nbf for a service token', () => {
+  assert.ok(verifyAccessToken(inner({ iat: now, nbf: now, exp: now + 3600 }), cfg()));
+  assert.ok(verifyAccessToken(inner({ iat: now, nbf: undefined, exp: now + 3600 }), cfg()));
 });

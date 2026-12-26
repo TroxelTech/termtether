@@ -15,7 +15,134 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Compile the browser UI (container/mobilebar/toolbar.min.js, the lazy <asset>.min.js files and
+  # toolbar.min.json). Without them a box serves its toolbar parts joined as they are, a body the build will
+  # soon stop producing. The compiler is esbuild-wasm at the exact version and sha512 integrity that
+  # package-lock.json pins, installed with --ignore-scripts so no install script runs. It is third-party code,
+  # so it runs HERE, in a job that holds only a read token: no write token, no OIDC token, no secret. It never
+  # runs in `release`, which can write the release and mint the attestation. This job compiles twice in fresh
+  # processes and requires the same bytes, then hands the files over as an artifact.
+  toolbar-min:
+    # Runs only in the public repo, never in a copy of this file elsewhere (see ci.yml).
+    if: ${{ github.repository == 'TroxelTech/termtether' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Compile the browser UI twice and compare
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          out="${RUNNER_TEMP}/toolbar-min"
+          mkdir -p "$out"
+          node scripts/build-toolbar-min.mjs container/mobilebar
+          cp container/mobilebar/*.min.js container/mobilebar/toolbar.min.json "$out/"
+          node scripts/build-toolbar-min.mjs container/mobilebar
+          for f in "$out"/*; do f="${f##*/}"
+            cmp "$out/$f" "container/mobilebar/$f" \
+              || { echo "::error::$f is not reproducible: a second compile in a fresh process differs"; exit 1; }
+          done
+          ls -l "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolbar-min
+          path: ${{ runner.temp }}/toolbar-min/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build the Linux box-mcp-peercred helper, which ties a box MCP caller to its terminal pane. Linux boxes have
+  # no compiler, so source.tgz carries a static binary per architecture. The compiler is zig, downloaded once and
+  # checked against the sha256 pinned in scripts/build-peercred.mjs. It is third-party code, so it runs HERE, in a
+  # job that holds only a read token, and never in `release`. The helper is built twice, each time from a freshly
+  # unpacked zig with empty caches, and the two builds must give the same bytes.
+  peercred:
+    # Runs only in the public repo, never in a copy of this file elsewhere (see ci.yml).
+    if: ${{ github.repository == 'TroxelTech/termtether' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Build box-mcp-peercred twice and compare
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/peercred"
+          zig="${RUNNER_TEMP}/zig.tar.xz"
+          node scripts/build-peercred.mjs --fetch-zig "$zig"
+          node scripts/build-peercred.mjs --zig-tarball "$zig" "$out"
+          node scripts/build-peercred.mjs --zig-tarball "$zig" "${RUNNER_TEMP}/peercred-again"
+          diff -r "$out" "${RUNNER_TEMP}/peercred-again" \
+            || { echo "::error::box-mcp-peercred is not reproducible: a second build differs"; exit 1; }
+          ls -lR "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: peercred
+          path: ${{ runner.temp }}/peercred/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build termtether's patched static ttyd for Linux (scripts/build-ttyd.mjs), which every source.tgz carries so a
+  # box installs it with no download of its own. Every source is downloaded once and kept only if its SHA-256 is the
+  # pinned one, then built twice from those files with `docker build --no-cache` (base image pinned by digest, apt
+  # from a dated snapshot, the compile with no network) and the two outputs compared. Nothing is cached between runs.
+  # The build is third-party code, so it runs HERE, in a job that holds only a read token, and never in `release`.
+  # `release` adopts the binaries only if build-ttyd.mjs --from finds the bytes container/ttyd-pin.sh pins.
+  ttyd-build:
+    # Runs only in the public repo, never in a copy of this file elsewhere (see ci.yml).
+    if: ${{ github.repository == 'TroxelTech/termtether' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Build our ttyd twice and compare
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/ttyd-src"
+          out="${RUNNER_TEMP}/ttyd"
+          node scripts/build-ttyd.mjs --fetch "$src"
+          node scripts/build-ttyd.mjs --sources "$src" "$out"
+          node scripts/build-ttyd.mjs --sources "$src" "${RUNNER_TEMP}/ttyd-again"
+          diff -r "$out" "${RUNNER_TEMP}/ttyd-again" \
+            || { echo "::error::ttyd is not reproducible: a second build differs"; exit 1; }
+          ls -lR "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ttyd
+          path: ${{ runner.temp }}/ttyd/
+          if-no-files-found: error
+          retention-days: 1
+
   release:
+    needs: [toolbar-min, peercred, ttyd-build]
     # Runs only in the public repo, never in a copy of this file elsewhere (see ci.yml).
     if: ${{ github.repository == 'TroxelTech/termtether' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
@@ -41,12 +168,62 @@ jobs:
         run: |
           if gh release view "server-v${SV}" >/dev/null 2>&1; then echo "skip=1" >> "$GITHUB_OUTPUT"; echo "server-v${SV} already exists"; fi
 
+      # Node for build-agent-source.sh's check of the compiled UI. Node builtins only: no `npm ci` in this job,
+      # so no third-party package code runs where the release is written and attested.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ steps.exists.outputs.skip != '1' }}
+        with:
+          node-version: 22
+
+      # The files toolbar-min compiled. Not trusted as they are: the build step below checks them against
+      # this job's own parts.
+      - name: Fetch the compiled UI from toolbar-min
+        if: ${{ steps.exists.outputs.skip != '1' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: toolbar-min
+          path: ${{ runner.temp }}/toolbar-min
+
+      # The binaries peercred built, checked the same way: against this job's own helper source.
+      - name: Fetch the Linux helper from peercred
+        if: ${{ steps.exists.outputs.skip != '1' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: peercred
+          path: ${{ runner.temp }}/peercred
+
+      # The ttyd that ttyd-build built, checked by the build step against this checkout's container/ttyd-pin.sh.
+      - name: Fetch our ttyd from ttyd-build
+        if: ${{ steps.exists.outputs.skip != '1' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ttyd
+          path: ${{ runner.temp }}/ttyd
+
       - name: Build agent source tarball (unsigned, reproducible)
         if: ${{ steps.exists.outputs.skip != '1' }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          scripts/build-agent-source.sh dist/source.tgz
+          # Both adopt files another job compiled, and compile nothing here. TT_TOOLBAR_MIN_FROM takes toolbar-min's
+          # files only if their sidecar matches these exact parts and this compiler version. TT_PEERCRED_FROM takes
+          # the helper only if its sidecar names this exact C source, the pinned zig and the licence notice. Anyone
+          # can rebuild a tag and compare: after `npm ci --ignore-scripts`,
+          # `TT_TOOLBAR_MIN=1 TT_PEERCRED=1 scripts/build-agent-source.sh out.tgz` compiles both locally.
+          export TT_PEERCRED_FROM="${RUNNER_TEMP}/peercred"
+          # TT_TTYD_FROM adds container/ttyd/<arch>/ttyd only after build-ttyd.mjs --from finds each binary's SHA-256
+          # in container/ttyd-pin.sh and container/ttyd-LICENSES.txt covering every component; anything else fails
+          # the build. With Docker, TT_TTYD=1 rebuilds them locally from the same pinned sources.
+          export TT_TTYD_FROM="${RUNNER_TEMP}/ttyd"
+          TT_TOOLBAR_MIN_FROM="${RUNNER_TEMP}/toolbar-min" scripts/build-agent-source.sh dist/source.tgz
+          TT_TOOLBAR_MIN_FROM="${RUNNER_TEMP}/toolbar-min" scripts/build-agent-source.sh "${RUNNER_TEMP}/rebuild.tgz"
+          cmp dist/source.tgz "${RUNNER_TEMP}/rebuild.tgz" \
+            || { echo "::error::source.tgz is not reproducible: a second build differs"; exit 1; }
+          tar -tzf dist/source.tgz > "${RUNNER_TEMP}/entries"
+          for f in mobilebar/toolbar.min.js mobilebar/toolbar.min.json peercred/peercred.json peercred/LICENSES.txt \
+            peercred/linux-{x64,arm64}/box-mcp-peercred ttyd/linux-{x64,arm64}/ttyd ttyd-pin.sh ttyd-LICENSES.txt; do
+            grep -qx "container/$f" "${RUNNER_TEMP}/entries" || { echo "::error::container/$f is missing from source.tgz"; exit 1; }
+          done
           printf '%s\n' "${SV}" > dist/server-version
           cp install.sh dist/install.sh
           # install.ps1 (the Windows WSL 2 bootstrapper) ships byte for byte, as in the private release: its

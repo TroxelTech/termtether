@@ -4,9 +4,17 @@
   const S = window.__ttShell = window.__ttShell || {};
   if (S.mountPhone) return;
   const D = () => window.__ttShellDom, VIEWS = () => window.__ttShellViews || {};
-  const MARKER = { sessions: 'wins', files: 'file', snippets: 'snip', settings: 'settings', ports: 'fwd' };
+  const MARKER = { sessions: 'wins', files: 'file', snippets: 'snip', settings: 'settings', ports: 'fwd', chat: 'chat' };
+  const chatOn = () => !!(window.__ttChat && window.__ttChat.state().on);
   const SEGS = [['snippets', 'Snippets'], ['ports', 'HTTP Forwarding']], SEGKEY = 'termtetherToolsSeg';
-  const lastSeg = () => { try { if (localStorage.getItem(SEGKEY) === 'ports') return 'ports'; } catch (e) {} return 'snippets'; };
+  let partSegs = [], ownerNow = () => false;
+  const TAKEN = ['tools', 'pane', 'type'];
+  const segs = () => (chatOn() ? SEGS.concat([['chat', 'Chat']]) : SEGS).concat(ownerNow() ? partSegs.filter((x) => VIEWS()[x[0]]) : []);
+  const lastSeg = () => {
+    let v = '';
+    try { v = localStorage.getItem(SEGKEY) || ''; } catch (e) {}
+    return v !== 'snippets' && segs().some((x) => x[0] === v) ? v : 'snippets';
+  };
 
   const PHONE_CSS = `
 #termtetherbar .c7row.c7tabs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;padding:0;overflow:visible;margin-top:2px}
@@ -62,6 +70,8 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
       const st = document.createElement('style'); st.id = 'ttphonecss'; st.textContent = PHONE_CSS; document.head.appendChild(st);
     }
     let tabs = [];
+    let lastRow = null, lastItems = [];
+    const F = () => window.__ttShell.full;
     let mounted = null, mountedView = '';
 
     function openView() {
@@ -71,19 +81,33 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
       if (!sh || !sh.dataset) return '';
       if (sh.dataset.view) return sh.dataset.view;
       if (sh.dataset.pane) return 'pane';
-      for (const v of Object.keys(MARKER)) if (sh.dataset[MARKER[v]]) return MARKER[v] === 'snip' || MARKER[v] === 'fwd' ? 'tools' : v;
+      for (const v of Object.keys(MARKER)) if (sh.dataset[MARKER[v]]) return MARKER[v] === 'snip' || MARKER[v] === 'fwd' || MARKER[v] === 'chat' ? 'tools' : v;
       return '';
     }
     function paintTabs() {
       const v = openView();
-      tabs.forEach((t) => t.el.classList.toggle('tton', !!t.view && t.view === v));
+      const up = F() ? F().on() : '';
+      tabs.forEach((t) => {
+        if (!t.full) { t.el.classList.toggle('tton', !!t.view && t.view === v); return; }
+        const at = up === t.full, name = at ? 'Terminal' : t.v.title;
+        if (t.el.title === name) return;
+        clear(t.el); t.el.appendChild(icon(at ? 'terminal' : t.v.icon)); t.el.appendChild(document.createTextNode(name));
+        t.el.title = name; t.el.setAttribute('aria-label', name);
+      });
     }
     try { new MutationObserver(paintTabs).observe(document.body, { childList: true }); } catch (e) {}
 
     function renderTabs(row, items) {
+      lastRow = row; lastItems = items;
       clear(row);
       row.classList.add('c7tabs');
       row.setAttribute('role', 'tablist');
+      const full = ownerNow() && F() ? F().offered().filter((v) => VIEWS()[v.name]) : [];
+      const sw = full.map((v) => {
+        const el = h('button', { class: 'tttab', type: 'button', attrs: { role: 'tab' }, data: { full: v.name } });
+        api.onTap(el, () => { api.closeSheet(); F().toggle(v.name); });
+        return { el, full: v.name, v };
+      });
       tabs = items.map(([id, fn, ic, label, view]) => {
         const el = h('button', { class: 'tttab', type: 'button', title: label, attrs: { 'aria-label': label, role: 'tab' } }, icon(ic || 'more'), label);
         if (view === 'sessions') { el.id = 'termtether-listbtn'; }
@@ -93,10 +117,13 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
           if (view === 'type' && open === 'type') return;
           fn(el);
         });
-        row.appendChild(el);
         return { el, view, id };
       });
+      const at = tabs.findIndex((t) => t.view === 'type') + 1;
+      tabs.splice(at || tabs.length, 0, ...sw);
+      tabs.forEach((t) => row.appendChild(t.el));
       paintTabs();
+      paintChatDot();
     }
 
     function placer(ov) {
@@ -123,7 +150,7 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
     function sheet(view, opts) {
       opts = opts || {};
       const tools = view === 'tools';
-      const want = tools ? (SEGS.some((x) => x[0] === opts.seg) ? opts.seg : lastSeg()) : view;
+      const want = tools ? (segs().some((x) => x[0] === opts.seg) ? opts.seg : lastSeg()) : view;
       const V = VIEWS()[want];
       if (!V) return;
       const cur = document.getElementById('termtethersheet');
@@ -157,13 +184,13 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
       const drop = (m) => { try { if (m && m.unmount) m.unmount(); } catch (e) {} };
       let mine = null, on = '';
       if (tools) {
-        const btns = SEGS.map(([v, label]) => h('button', { type: 'button', text: label, data: { seg: v }, attrs: { 'aria-pressed': 'false' } }));
+        const btns = segs().map(([v, label]) => h('button', { type: 'button', text: label, data: { seg: v }, attrs: { 'aria-pressed': 'false' } }));
         const sw = h('div', { class: 'c7cseg', attrs: { role: 'group', 'aria-label': 'Tools' } }, ...btns);
         box.insertBefore(sw, body);
         const p = (v) => {
           drop(mine); clear(body); clear(acts);
-          SEGS.forEach(([x]) => { delete ov.dataset[MARKER[x]]; });
-          ov.dataset[MARKER[v]] = '1';
+          ['snippets', 'ports', 'chat'].forEach((x) => { delete ov.dataset[MARKER[x]]; });
+          if (MARKER[v]) ov.dataset[MARKER[v]] = '1';
           btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.seg === v)));
           p.on = on = v;
           try { localStorage.setItem(SEGKEY, v); } catch (e) {}
@@ -171,6 +198,7 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
           mountedView = view;
         };
         pick = p;
+        p.keys = segs().map((x) => x[0]).join();
         btns.forEach((b) => api.onTap(b, () => { if (b.dataset.seg !== on) p(b.dataset.seg); }));
         p(want);
       } else {
@@ -204,6 +232,32 @@ html.tt-pill #termtethersheet button.c7it{border-color:transparent}
       const label = base + ', ' + n + (n === 1 ? ' notification' : ' notifications');
       el.setAttribute('aria-label', label); el.title = label;
       return true;
+    }
+
+    let chatN = 0;
+    function paintChatDot() {
+      const t = tabs.find((x) => x.view === 'tools');
+      if (!t) return;
+      const el = t.el;
+      const base = el.dataset.label || (el.dataset.label = el.getAttribute('aria-label') || 'Tools');
+      let dot = el.querySelector('.c7ndot');
+      if (!chatN) { if (dot) dot.remove(); el.setAttribute('aria-label', base); el.title = base; return; }
+      if (!dot) { dot = h('span', { class: 'c7ndot', attrs: { 'aria-hidden': 'true' } }); el.appendChild(dot); }
+      const label = base + ', ' + chatN + ' unread ' + (chatN === 1 ? 'message' : 'messages');
+      el.setAttribute('aria-label', label); el.title = label;
+    }
+    ownerNow = () => !!(api.isOwner && api.isOwner());
+    if (typeof api.onPartViews === 'function') api.onPartViews((list) => {
+      partSegs = list.filter((v) => !v.full && !MARKER[v.name] && TAKEN.indexOf(v.name) < 0).map((v) => [v.name, v.title]);
+      const fulls = (ownerNow() && F() ? F().offered().filter((v) => VIEWS()[v.name]) : []).map((v) => v.name).join();
+      if (lastRow && fulls !== tabs.filter((t) => t.full).map((t) => t.full).join()) renderTabs(lastRow, lastItems);
+      if (pick && pick.keys !== segs().map((x) => x[0]).join()) { const on = pick.on; api.closeSheet(); sheet('tools', { seg: on }); }
+    });
+    if (F()) F().subscribe(paintTabs);
+    const C = window.__ttChat;
+    if (C) {
+      C.attach(api, 'phone', { open: () => sheet('tools', { seg: 'chat', refresh: true }), settings: () => sheet('settings') });
+      C.subscribe((s) => { chatN = s.on ? s.unread : 0; paintChatDot(); });
     }
 
     return {

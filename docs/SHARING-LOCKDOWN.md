@@ -38,12 +38,29 @@ A role change applies within a few seconds and closes that guest's open connecti
 under the new role. A share entry whose role is missing reads as standard; one with a role the box does not
 know reads as read-only.
 
+A link to a forwarded app that someone made and handed out keeps working when their role changes. When you make a
+person read-only, **Settings → People with access** lists the links they made on their row, with one button to stop
+them. A link from an older agent is listed once it has been used again.
+
 `--notify` is off unless you pass it. It is one per-share capability flag (`notifications` on that
 `shares.json` entry; the Share sheet has the same toggle). An opted-in guest can subscribe their own
 device. They do not get the pin alarm or sign-out-all notices, and the flag does not open any other
 owner-only route. Turning the flag off stops their pushes; removing the share still drops the
 subscription the way every removal does. A guest's copy carries no window. No push offers Approve; it is
 parked ([parked-notification-approve.md](parked-notification-approve.md)).
+
+Enrolling the box again (`login`, or a setup command from the dashboard) treats the list like this:
+
+- **Same owner:** everyone stays, except people you had blocked. A block belongs to the handle and is lost when the
+  handle is released or the box moves to another one, so the box removes those people from its own list.
+- **New owner:** the list starts empty and `TT_ALLOWED_SUBS` in `relay.env` is cleared. The old list is kept beside it as
+  `shares.previous-owner-<time>.json`, and the command prints how to add each person back. The old list, the previous
+  owner's GitHub link and the new owner change together: if saving fails, the previous owner keeps all of it. If the command is
+  killed part way, run `login` again. The share list may still be set aside: rename the copy back to `shares.json` to
+  restore it.
+- **`site.env`:** it is your own file and is never edited. People in `TT_ALLOWED_SUBS` there keep access, also after a
+  change of owner, until you edit it. The command names them.
+- **No pinned owner:** such a box can't tell that its owner changed, so it keeps its list.
 
 The same list is in the client, owner-only: Settings → **Share with**, which also gives the link to send.
 
@@ -144,10 +161,16 @@ Both halves follow from how the box is built, and neither is configurable today:
   decision varies by sub. So `github:alice` on the allowlist means alice's shell *is* the owner's
   shell — same home directory, same SSH keys, same `sudo` rights, same agent credentials.
 - **The tmux session.** `container/termtether-attach.sh` picks the session from `?arg=`, else the
-  box-wide `~/.config/termtether/last-ws`, else the literal `main`, then runs
-  `tmux new -A -s "$s"`. No component of that is keyed by identity. Two allowed subs connecting with
-  no `?arg=` attach to the *same* session and see each other type — including the session the owner
-  is working in.
+  one this tab was last on (`tabs/<cid>`, or the same session renamed since, `ids/<cid>`), else the
+  box-wide `~/.config/termtether/last-ws`, else the live session attached most recently, and
+  creates a session (the literal `main` when nothing was named) only when none of them is live. A
+  `?arg=` that names a session which does not exist yet still creates it, which is how a guest gets
+  their own (only the box's owner, naming one that is not open while others are, is asked in the
+  terminal which to open instead). A returning tab may go back to the session it left instead (`left/<cid>`); the owner
+  tag only stops one person's record or note being used by another. No session is reserved for an
+  identity. Two allowed subs opening a new tab with no
+  `?arg=` attach to the *same* session and see each other type — including the session the owner is
+  working in.
 
 So `TT_ALLOWED_SUBS=github:alice,github:bob` is not "sharing the box" in the sense of giving alice and
 bob their own space on it. It hands each of them your account. Add a sub only if you would hand that

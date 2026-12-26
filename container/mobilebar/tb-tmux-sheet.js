@@ -39,7 +39,8 @@
     else if (o.type === 'enum') control = (o.values || []).length <= 4 ? 'choice' : 'select';
     else if (o.type === 'number') control = 'number';
     const locked = o.status === 'owned' ? 'TermTether\'s: ' + (o.owned || 'it depends on this value')
-      : o.status === 'unsupported' ? 'Needs tmux ≥ ' + o.since : '';
+      : o.status === 'unsupported' ? 'Needs tmux ≥ ' + o.since
+        : o.owner ? 'Set in your ~/.tmux.conf. Change it there, or turn on “TermTether settings override ~/.tmux.conf” above.' : '';
     const changed = value !== text(o.default);
     return {
       name: o.name, control, locked, value, from, changed, array: !!o.array,
@@ -149,6 +150,7 @@
       const q = st.q.trim();
       const opts = (d.options || []).filter((o) => !q || matches(o, q));
       const recipes = (d.recipes || []).filter((r) => !q || matches(r, q));
+      if (d.shared && d.shared.loaded) list.appendChild(overrideRow(d.shared));
       if (d.conflicts && d.conflicts.length) {
         list.appendChild(div(DIM + ';color:var(--ttwarn)', 'Your own lines after the options block override: ' + d.conflicts.join(', ') + '. Edit them in config edit.'));
       }
@@ -173,6 +175,28 @@
       });
       if (!list.children.length) list.appendChild(div(DIM, q ? 'Nothing matches “' + q + '”.' : 'This TermTether listed no options.'));
       back();
+    }
+
+    function overrideRow(sh) {
+      const wrap = div('margin:0 0 10px;padding:6px 4px;border-bottom:1px solid var(--ttline2)'); wrap.dataset.ttoverride = sh.override ? 'on' : 'off';
+      const b = btn((sh.override ? '☑ ' : '☐ ') + 'TermTether settings override ~/.tmux.conf', () => {
+        call('POST', { op: 'override', on: !sh.override }).then((r) => {
+          if (!r.ok) { toast((r.d && r.d.error) || 'Could not change it', 6000); return; }
+          toast(r.d.override ? 'TermTether settings now win over ~/.tmux.conf' : 'Your ~/.tmux.conf wins again');
+          return call('GET', null, '?all=1').then((g) => { if (g.ok && st.mode === 'options') { st.data = g.d; paint(); } });
+        }, () => toast('Could not reach this TermTether'));
+      });
+      b.dataset.ttfk = 'tmux:override';
+      wrap.appendChild(b);
+      const n = (sh.ownerSet || []).length;
+      wrap.appendChild(div(DIM, sh.override
+        ? 'On: TermTether\'s settings apply even where your ~/.tmux.conf sets the same option.'
+        : 'Off: an option your ~/.tmux.conf sets is yours, and TermTether leaves it alone' + (n ? ' (' + n + ' of them, greyed out below).' : '.')));
+      if ((sh.unresolved || []).length) {
+        wrap.appendChild(div(DIM, 'Your ~/.tmux.conf uses ' + sh.unresolved.join(', ') + ': an option set that way is not seen here, so TermTether\'s value applies to it.'));
+      }
+      if (sh.stale) wrap.appendChild(div(DIM + ';color:var(--ttwarn)', '~/.tmux/termtether.conf predates your last edit of ~/.tmux.conf; it is brought up to date when TermTether restarts or you save in config edit.'));
+      return wrap;
     }
 
     function optRow(o) {

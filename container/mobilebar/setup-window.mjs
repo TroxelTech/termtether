@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { CONFIG_DIR, HOME, RELAY_BASE } from './config.mjs';
 import { JSON_HEADERS, readJsonBody } from './http-util.mjs';
 import { resolveWorkspace } from './windows-api.mjs';
-import { clientTty, tmuxRun } from './tmux.mjs';
+import { clientTty, clientFormat, tmuxRun } from './tmux.mjs';
 import { tmuxLiteral } from './pane-target.mjs';
 import { sessionDest } from './workspace.mjs';
 import { callerOwner } from './client-owner.mjs';
@@ -30,7 +30,7 @@ const busy = new Set();
 
 export function serveSetupWindow(req, res) {
   const reply = (status, o) => { try { res.writeHead(status, { ...JSON_HEADERS }); res.end(JSON.stringify(o)); } catch (e) {} };
-  readJsonBody(req, (body) => {
+  readJsonBody(req, res, (body) => {
     const flow = body && body.flow;
     if (!isSetupFlow(flow)) return reply(400, { ok: false, error: 'unknown-flow' });
     if (!existsSync(TT_CLI)) return reply(503, { ok: false, error: 'cli-missing' });
@@ -63,8 +63,8 @@ export function serveSetupWindow(req, res) {
         });
       };
       if (tty) {
-        return tmuxRun(['display-message', '-c', tty, '-p', '#{session_name}\t#{window_id}'], (e, out) => {
-          const [sess, back] = String(out || '').trim().split('\t');
+        return clientFormat(tty, '#{session_name}\t#{window_id}', (e, out) => {
+          const [sess, back] = String(out || '').split('\t');
           if (sess) return spawn(sessionDest(sess), back || '');
           resolveWorkspace(u.searchParams.get('s') || '', (t) => spawn(t ? sessionDest(t) : '', ''));
         });

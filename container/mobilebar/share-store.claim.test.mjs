@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, readFileSync, statSync, rmSync, utimesSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   parseShareTarget, readShares, writeShares, addShare, removeShare, createShareSync, shareFile,
   MAX_SHARES, SHARE_EMAIL_NOTE, SHARE_FILE_NAME,
 } from './share-store.mjs';
+import { shareCommand } from './share-cli.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'tt-share-'));
 const quiet = { log() {}, error() {} };
@@ -191,6 +194,29 @@ test('review L5: a change computed from a stale read is refused, not merged over
   assert.equal(writeShares(f, stale.shares.concat([{ sub: 'github:bob' }]), { expectKey: stale.key }), null);
   assert.deepEqual(readShares(f).shares, [], 'alice stays removed');
   rmSync(d, { recursive: true });
+});
+
+test('share rm under a held lock names the holder', async (t) => {
+  const d = tmp(); const f = shareFile(d);
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeShares(f, [{ sub: 'github:alice' }]);
+  const mod = new URL('./config-lock.mjs', import.meta.url).href;
+  const kid = spawn(process.execPath, ['--input-type=module', '-e', `import { withConfigLock } from ${JSON.stringify(mod)};
+    withConfigLock(${JSON.stringify(d)}, () => { process.stdout.write('held'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); });`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => kid.kill('SIGKILL'));
+  await once(kid.stdout, 'data');
+  for (const r of [removeShare(f, 'github:alice'), addShare(f, 'github:bob')]) {
+    assert.equal(r.ok, false);
+    assert.match(r.why, new RegExp(`another command \\(process ${kid.pid}\\)[\\s\\S]*kill ${kid.pid}`));
+    assert.doesNotMatch(r.why, /changed while saving/);
+  }
+  const said = [];
+  assert.equal(shareCommand('rm', 'github:alice', { file: f, out: { log: (l) => said.push(l), error: (l) => said.push(l) } }), 1);
+  assert.match(said.join('\n'), new RegExp(`kill ${kid.pid}`));
+  assert.equal(writeShares(f, []), null, 'writeShares itself still answers null');
+  assert.deepEqual(readShares(f).shares.map((e) => e.sub), ['github:alice'], 'nothing was written');
+  kid.kill('SIGKILL'); await once(kid, 'exit');
+  assert.equal(removeShare(f, 'github:alice').removed, true);
 });
 
 test('review L6: every accepted share is one infra can revoke (no apostrophe); @login is github:', () => {

@@ -1,5 +1,6 @@
 
 import { createHash } from 'node:crypto';
+import { tierPolicy, SELF_HOSTED } from './tier-policy.mjs';
 
 // SAFETY: Two hashes per path at most: each extra hash is one more bootstrap that whoever can publish to the static host may serve, including an older, vulnerable one.
 export const MAX_HASHES_PER_PATH = 2;
@@ -28,7 +29,7 @@ export function tierForUpdateChannel(channel) {
   if (!ch || ch.startsWith('local:')) return null;
   const u = ch.replace(/\/install(?:\/.*)?$/i, '').replace(/\/+$/, '');
   if (/^https?:\/\/get\.termtether\.io\/dev$/i.test(u)) return 'termtether.dev';
-  if (/^https?:\/\/dl\.termtether\.dev$/i.test(u)) return 'termtether.dev';
+  if (/^https?:\/\/get\.termtether\.dev$/i.test(u)) return 'termtether.dev';
   if (/^https?:\/\/get\.termtether\.io\/qa$/i.test(u)) return 'qa.termtether.io';
   if (/^https?:\/\/get\.termtether\.io$/i.test(u)) return 'termtether.io';
   return null;
@@ -49,29 +50,40 @@ export function pinDocForBases(raw, bases) {
 }
 
 export function channelMatchesBase(owned, base) {
-  const b = String(base || '').toLowerCase();
-  if (owned === 'termtether.dev') return /(^|\.)termtether\.dev$/.test(b);
-  if (owned === 'termtether.io') return /^termtether\.io$/.test(b);
-  if (owned === 'qa.termtether.io') return b === 'qa.termtether.io' || b.endsWith('.qa.termtether.io');
-  return false;
+  return tierPolicy(owned).id === tierPolicy(base).id;
 }
 
-export const PIN_OPTOUT_BASE = 'termtether.test';
-export function pinOptOutIgnored(base, override) {
-  return /^(0|off|false|no)$/i.test(String(override == null ? '' : override).trim()) && String(base || '').trim().toLowerCase() !== PIN_OPTOUT_BASE;
-}
-export const pinOptOutIgnoredLine = (base) => `TT_BOOTSTRAP_PIN=0 is ignored on ${String(base || '(no base)')} (it is honoured only on ${PIN_OPTOUT_BASE})`;
-export function pinEnabled(base, override, channel) {
-  const v = String(override == null ? '' : override).trim();
-  if (/^(1|on|true|yes)$/i.test(v)) return true;
-  if (/^(0|off|false|no)$/i.test(v) && String(base || '').trim().toLowerCase() === PIN_OPTOUT_BASE) return false;
-  const b = String(base || '');
+const PIN_ON = /^(1|on|true|yes)$/i;
+const PIN_OFF = /^(0|off|false|no)$/i;
+const overrideOf = (v) => String(v == null ? '' : v).trim();
+
+export function pinDecision(base, override, channel) {
+  const policy = tierPolicy(base);
+  const v = overrideOf(override);
   const owned = tierForUpdateChannel(channel);
-  if (owned && !channelMatchesBase(owned, b)) return false;
-  if (/(^|\.)termtether\.dev$/i.test(b)) return true;
-  if (/^termtether\.io$/i.test(b)) return true;
-  return false;
+  if (PIN_ON.test(v)) return { on: true, why: 'forced', tier: policy.id, owned };
+  if (PIN_OFF.test(v) && policy.pinOptOut) return { on: false, why: 'opted-out', tier: policy.id, owned };
+  if (owned && policy !== SELF_HOSTED && !channelMatchesBase(owned, base)) return { on: false, why: 'channel', tier: policy.id, owned };
+  if (!policy.bootstrapPin) return { on: false, why: 'self-hosted', tier: policy.id, owned };
+  return { on: true, why: 'default', tier: policy.id, owned };
 }
+export const pinEnabled = (base, override, channel) => pinDecision(base, override, channel).on;
+
+export function pinOptOutIgnored(base, override) {
+  return PIN_OFF.test(overrideOf(override)) && !tierPolicy(base).pinOptOut;
+}
+export const pinOptOutIgnoredLine = (base) => `TT_BOOTSTRAP_PIN=0 is ignored on ${String(base || '(no base)')} (the ${tierPolicy(base).id} tier is pinned and does not allow turning it off)`;
+export const pinOptedOutLine = (base) => `bootstrap pin OFF on ${String(base || '(no base)')}: TT_BOOTSTRAP_PIN=0 is set, so this box does not check the bootstrap it is served`;
+export const pinMissingLine = (base) => `no bootstrap pin for ${String(base || '(no base)')} in this agent: every new peer is refused until a pin for this base is published${tierPolicy(base).pinOptOut ? ', or TT_BOOTSTRAP_PIN=0 is set in relay.env to run unpinned' : ''}`;
+export function pinStartLines(decision, base, override, hasAgentPin) {
+  const out = [];
+  if (decision.why === 'opted-out') out.push(pinOptedOutLine(base));
+  if (decision.why === 'self-hosted') out.push('⚠ ' + pinSelfHostedLine(base));
+  if (decision.on && pinOptOutIgnored(base, override)) out.push(pinOptOutIgnoredLine(base));
+  if (decision.on && !hasAgentPin) out.push(pinMissingLine(base));
+  return out;
+}
+export const pinSelfHostedLine = (base) => `bootstrap pinning is off for self-hosted base ${String(base || '(no base)')}: no TermTether release publishes a bootstrap pin for it, so this box does not check the bootstrap page browsers are served (TT_BOOTSTRAP_PIN=1 enforces a pin if one is published)`;
 
 // SAFETY: Once the live bytes mismatch, stale vs unsigned is decided by the published agent alone, so a tampered local pin cannot turn "unsigned" into "stale".
 export function pinVerdict({ allLiveMatch, publishedPinsLive }) {

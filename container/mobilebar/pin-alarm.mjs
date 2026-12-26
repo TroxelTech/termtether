@@ -52,7 +52,7 @@ export function createPinAlarm({ dir, handle = '', cli = 'termtether', note = ''
       urgent: true,
       tag: 'tt-pin-alarm',
       title: 'termtether: ' + (handle || 'your box') + ' is refusing the page infra serves',
-      body: 'The ' + (kind === 'fwd' ? 'forwarding ' : '') + 'page infra serves (' + what + ') is not in the signed pin set this box holds, so ' + (kind === 'fwd' ? 'forwards are' : 'new connections are') + ' refused.' + (note ? ' ' + String(note) + '.' : '') + ' Run `' + cli + ' doctor` on the box.',
+      body: 'The ' + (kind === 'fwd' ? 'forwarding ' : '') + 'page infra serves (' + what + ') is not in the signed pin set this box holds, so ' + (kind === 'fwd' ? 'forwards are' : 'new connections are') + ' refused.' + (note && kind === 'bootstrap' ? ' ' + String(note) + '.' : '') + ' Run `' + cli + ' doctor` on the box.',
     });
     st.pushes.push({ key, at: t });
     st.last = { kind, first: a.first, pushedAt: t, files: r, resolvedAt: 0 };

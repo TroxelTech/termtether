@@ -62,6 +62,7 @@ new code:
 | Unit | `~/.config/systemd/user/<product>-box-mcp.service` (systemd **user** unit) | `~/Library/LaunchAgents/io.<product>.box-mcp.plist` (user LaunchAgent) |
 | Runs as | you, never root | you, never root (no sudo) |
 | Logs | `journalctl --user -u <product>-box-mcp` | `launchctl print gui/$(id -u)/io.<product>.box-mcp` |
+| After a reboot | systemd starts it | launchd starts it at a screen login. With nobody logged in, the proxy loads it about 30 seconds after it starts, into `user/<uid>`, unless it is switched off |
 
 The loopback HTTP listener runs only when `box-mcp.json` holds at least one bearer token; agents on
 the socket never need it. Its port is loopback only: 4031 (prod) and 4033 (dev). If
@@ -143,13 +144,22 @@ daemon is running, the socket's modes, whether the audit log is writable, and wh
 it registered. Neither changes doctor's exit code: the box MCP is optional.
 
 `whoami`, called from your agent, says whether the daemon `attested` it to its pane or only
-`declared` it. On Linux, socket callers are attested. On macOS they are attested only when
-`<install>/connector/box-mcp-peercred` exists: install and update compile it with `cc` (the Xcode
-command line tools). Without a compiler the install goes on and macOS callers stay `declared`, which
-means no own-pane exemption and read-only channel tools. A `declared` caller also has no pane, agent
-or window in `whoami`, on a push it sends, on a channel message or in the audit log: the pane it
-names in `$TMUX_PANE` is not proof of anything, so the box does not repeat it. Install the tools
-(`xcode-select --install`) and run `termtether update` to get the helper.
+`declared` it. A socket caller is attested only through `<install>/connector/box-mcp-peercred`,
+which asks the kernel who is on the other end of the socket (`SO_PEERCRED` on Linux, `LOCAL_PEERPID`
+on macOS). On Linux the signed release carries a static build of it for x86_64 and arm64, and install
+and update put it in place. On macOS install and update compile it with `cc` (the Xcode command line
+tools). Without the helper the install goes on, the daemon logs that the helper is missing, `doctor`
+warns about it, and socket callers stay `declared`, which means no own-pane exemption and read-only
+channel tools. A `declared` caller also has no pane, agent or window in `whoami`, on a push it sends,
+on a channel message or in the audit log: the pane it names in `$TMUX_PANE` is not proof of anything,
+so the box does not repeat it. To get the helper, run `termtether update`; on macOS, install the tools
+first (`xcode-select --install`).
+
+The public repository's release workflow builds the same helper from `container/box-mcp-peercred.c` with
+`scripts/build-peercred.mjs`, so a Linux box installed from a release it builds from this version or a
+later one has the helper too. A tarball you build yourself has it only when you ask for it: on Linux, run
+`TT_PEERCRED=1 scripts/build-agent-source.sh out.tgz`. Without `TT_PEERCRED=1` the tarball leaves
+`container/peercred/` out, and a Linux box installed from it gets the safe fallback above, not an error.
 
 ## Sending into another agent's pane
 
@@ -164,7 +174,7 @@ whose contents the box cannot see, the scope's `crossAgent` decides, at once:
 
 - `attested` (the built-in `agent` scope): a caller the box attested to its own pane sends at once.
   That is the local stdio agent, running as the tmux user, the same trust as `tmux send-keys`. A
-  `declared` caller (a Mac without the `box-mcp-peercred` helper, or any peer the box could not tie to
+  `declared` caller (a box without the `box-mcp-peercred` helper, or any peer the box could not tie to
   a pane) and an HTTP token are refused. Their sends into shells still work.
   Codex's managed daemon is not a child of the TUI, so the process walk alone leaves that server
   with no pane. When every client socket of that daemon belongs to one tmux pane, the server is
@@ -219,7 +229,8 @@ pane it runs in (`$TMUX_PANE`):
 
 - tmux pane options `@tt_agent_state`, `@tt_agent_kind`, `@tt_agent_ts` (epoch ms), `@tt_agent` (the
   CLI), `@tt_agent_session`, `@tt_agent_task`, `@tt_agent_turn`. The app's window colours and
-  `list_panes` read them.
+  `list_panes` read them. On Linux also `@tt_agent_proc`, the session id again with the
+  process that has it open (boot id, pid and start time), for the restore.
 - one JSON line per event in `~/.local/state/termtether-agent-hooks/events.jsonl` (0600, in a 0700
   directory, rotated at 1 MiB): `ts`, `pane`, `workspace` and `window` (the tmux session and
   `session:index`), `tmux_session` and `window_id` (tmux's `$N` and `@N`), `harness`, `kind`, `state`,
@@ -237,7 +248,8 @@ No prompt, tool input or reply text is written to the log or to tmux. From a sub
 id in a `[tt-task T-xxxxxx from %N]` marker is kept (for agent delegation, built later).
 
 **States** (stable names): `idle` (at its prompt), `working`, `needs-approval` (a permission prompt),
-`waiting-input` (the agent asked a question), `ended`. **Event kinds**: `session-start`,
+`waiting-input` (the agent asked a question), `limited` (the turn failed on the plan's usage limit, which
+resets at `resets_at`, epoch s; it stays until the agent runs again), `ended`. **Event kinds**: `session-start`,
 `prompt-submitted`, `working` (a tool ran; at most one every 10 s), `needs-approval`, `waiting-input`,
 `finished`, `failed`, `session-end`.
 
@@ -245,16 +257,85 @@ id in a `[tt-task T-xxxxxx from %N]` marker is kept (for agent delegation, built
 | --- | --- |
 | `list_panes` | each row has `agent_state`: `{state, kind, ts, harness, session, task, age_s, stale}` or null |
 | `agent_events` | events in the order written; `pane`, `workspace` and `since` (epoch ms) filter, `limit` up to 500. To follow the log pass the reply's `next_cursor` back as `cursor`: it never skips or repeats an event, across rotation too, and `gap` is true when events were rotated away unread |
-| `wait_for_pane` | waits until a pane reaches one of `states` (default `idle`, `needs-approval`, `waiting-input`, `ended`), up to `timeout_s` (1 to 120, default 60), and returns the latest event either way, with `age_s` and `stale`. Pass `since` taken before you typed into the pane, or the previous turn's `idle` counts. A cancelled call returns at once. One connection may have 64 waiting at once; another one past that is refused at once, and none of them holds up the connection's other calls |
+| `wait_for_pane` | waits until a pane reaches one of `states` (default `idle`, `needs-approval`, `waiting-input`, `limited`, `ended`), up to `timeout_s` (1 to 120, default 60), and returns the latest event either way, with `age_s` and `stale`. Pass `since` taken before you typed into the pane, or the previous turn's `idle` counts. A cancelled call returns at once. One connection may have 64 waiting at once; another one past that is refused at once, and none of them holds up the connection's other calls |
 
 The window list shows the hook state when there is one: `needs-approval` and `waiting-input` are
 needs-you, `working` is working, `idle` is idle unless a permission or waiting push is still pending.
-A pane whose agent has no hook state, or whose `working` report is 10 minutes old with nothing since,
-falls back to the old screen and activity guess. `stale` in the box MCP marks a working or waiting
+A Claude Code, Codex or Grok pane with no hook state, an ended one, or a `working` report 10 minutes
+old with nothing since, is `unknown`: its hooks are not reporting, and tmux's activity cannot tell an
+idle agent repainting its screen from a working one (`termtether update` re-installs the hooks). Only
+an agent without TermTether hooks (aider, hermes) falls back to the activity guess. `stale` in the box MCP marks a working or waiting
 pane with no event for 10 minutes; nothing acts on it.
 
 These values are written by processes running as you, like the rest of tmux. They are a signal, not
 an identity: panes of one user are not isolated from each other, by design.
+
+## Notifications: agents notify on purpose
+
+TermTether does not push the person's devices just because an agent's turn ended.
+The agent calls `notify_user` when it has something worth a push: long work finished or failed, a
+decision is needed, or the person asked to hear about something. The server instructions and the
+tool's description say this, so no CLAUDE.md or AGENTS.md is edited. The text is the agent's own words,
+plain, at most 200 characters; the box writes the title (`Agent: <agent> in <window>`), and a tap opens
+the agent's window.
+
+| Push | Claude Code | Codex | Grok | Hermes | Now |
+| --- | --- | --- | --- | --- | --- |
+| Permission request | hook (`claude-notify.sh`) | hook (`agent-hook.sh`) | hook | none | stays |
+| Asked a question or form | hook (`AskUserQuestion`, elicitation) | none documented | none documented | none | stays, but held while you are at that agent's window or chat; a form is not sent if `notify_user` said it in the last 120 s |
+| Usage limit, and its reset | hook + proxy (`agent-limit.mjs`) | hook + proxy | none | none | stays |
+| Turn ended (`Stop`; Claude's idle "still waiting") | hook | hook | hook | none | a setting, off: "Also notify when a turn ends" |
+| `notify_user` | MCP | MCP | MCP | MCP, if configured | the way to notify |
+
+- **Kept for an agent with no working TermTether MCP.** "Working" is observed, not read from config:
+  the daemon marks the pane when the agent lists or calls its tools (`mcp/<pane>.<product>.seen` in
+  `~/.local/state/termtether-agent-hooks/`), and removes the mark when that pane's last connection
+  closes. A starting daemon removes all of its own marks, so an agent that a box update cut off gets its
+  turn-end pushes back until it connects again. A pane with no mark keeps its turn-end push, so it never
+  goes silent. A Codex that reaches the box through its background server (app-server) is never marked, since that
+  server can keep its connection after Codex quits: it keeps its turn-end pushes.
+- **Choices kept.** `TT_AGENT_PUSHES=off` and the mute still silence what they did. An explicit
+  `TT_AGENT_PUSHES=on` in the agent's environment or a site.env keeps Codex and Grok turn ends, unless Settings or `TT_TURN_END_PUSHES` says off.
+  `TT_TURN_END_PUSHES` (env or site.env) and Settings → "Also notify when a turn ends"
+  (`notify.turnEndPushes`) turn every turn end back on.
+- **In the app nothing changes.** The window event still goes for every turn end, so dots, unread and
+  the in-app list update as before. Only the push is different.
+- **Not while you look, but not lost.** A low or normal `notify_user` push is held while a tmux client (a
+  TermTether tab or a terminal) shows that window with input in the last 3 minutes, or the agent chat is
+  open on that agent's conversation and used in the last 3 minutes, or while you use TermTether at all.
+  The chat counts only on the owner's own visible page: it says so on the reads it makes anyway, and says
+  when it is hidden or closed. A page that went without a word stops counting after 75 seconds. The box
+  keeps the newest one per pane and sends it once nobody has used that window for 3 minutes, counted from
+  the push at the earliest, also if you are busy in another window by then. The window is the one the agent's
+  pane is in now, so closing, moving or renaming windows changes nothing, and a closed pane's push goes at
+  once. The push names and opens the window as it is called when it goes out. No push is held for more than 30 minutes, except by quiet hours. It drops it only if
+  you reply to that agent first. A prompt sent from the chat drops it at once. A prompt you submit in the pane
+  drops it once you also use that pane in the minute after it: the box cannot tell your prompt from a scheduled
+  one that comes right after a scroll. So if you answer and leave at once, you get that one push late. Known limit: if you
+  scroll or switch windows right before an automatic prompt and again within a minute after it, that counts as a reply. Keys,
+  scrolling, switching windows or a phone that reconnects only put it off. The tool answers
+  that it is held and will be sent, so the agent does not repeat it. Held pushes are in the proxy's
+  memory: a proxy restart loses them. Known limit: the box does not tell your own use of a window from a
+  guest's. A guest with full access who types in that window holds your push the same way, for 30 minutes
+  at most.
+- **Questions wait for you too.** Claude's question picker and an MCP server's form are pushed as "Claude has a
+  question", never with what was asked. While that agent's own window or chat is in view and used in the last
+  3 minutes, the push is held, and it is sent 3 minutes after the last use. It is dropped only when that
+  question is answered or its turn ends, which the hooks report; typing in the pane is not an answer. If you are
+  anywhere else it goes at once, a picker's as urgent. A held question survives a proxy restart
+  (`held-questions.json` in the config dir) and then waits 3 minutes more at most. It stays in that file
+  until it has been sent, so a restart in the middle of sending sends it again rather than not at all. The
+  hooks' small notes of each question (`question/` in their state dir, never the question) of a pane that
+  has closed are cleared once they are 33 minutes old, when the proxy starts or while it holds a push. A picker the hook cannot identify for certain is a permission request,
+  and those are never held. A configured ntfy topic gets the question at once.
+- **Urgent goes at once.** Only the mute stops a high urgency push from `notify_user`. In quiet hours a routine push is not
+  sent, and one already held waits until they end; the tool says which.
+- **One moment, one push.** After `notify_user`, the hook's own turn-end or question push for that pane
+  in the next 120 s is not sent (`mcp/<pane>.notified`). A permission request still is.
+- **Rate.** 1 per 30 seconds and 6 per 10 minutes per pane, and 12 per 10 minutes for all agents on the
+  box together, each refused in a plain sentence. A subagent runs in its parent's process, and an
+  in-process teammate in its lead's, so they share that pane's bucket; a teammate in its own pane has its
+  own, and the box-wide bucket bounds a team. The proxy's 60 per 10 minutes stays the backstop.
 
 ## Fleet: delegating to other agent panes
 
@@ -266,12 +347,12 @@ listed for a caller the box attested to its own pane, because the task marker na
 
 | Tool | What it does |
 | --- | --- |
-| `dispatch` | `target` (pane or window), `text` (up to 4096), `task_id?` (`T-` plus 6 to 12 hex digits), `notify_me?`, `notify_via?` (`background` default for a Claude Code orchestrator, else `pane`; [notices](#notify_me-and-cancel)). Only when the pane's last hook signal is `idle` or `waiting-input` and it has no open task; otherwise state `refused` (`pane-busy`, `pane-<state>`, `no-agent-signal`, or `pane-shell` when the process walk shows the pane is a shell now, whatever stale hook state it carries) and nothing is typed. A refusal is not final: dispatch the same `task_id` again later. A pane and a `task_id` are reserved from the check until the send returns, so two calls at once cannot both type. Types `[tt-task <id> from <your pane>] <text>` and Enter (the proxy's send: `send-keys -l` in bracketed paste). Returns at once with state `sent`, plus `warnings` and `conflicts` when another orchestrator dispatched to the same pane or workspace in the last 30 minutes. The same `task_id` again returns the task already recorded and types nothing |
-| `enqueue` | `target`, `text`, `task_id?`, `notify_me?`, `notify_via?`, `resume?`. Puts the task on that pane's [queue](#queues); `sent` when it went out at once, else `queued` with its position |
-| `queue_status` | `target?` or `workspace?`. Each queue in scope: depth, the oldest item's age, the head, the items, the worker's hook state, and `paused` (by which task, and why) |
+| `dispatch` | `target` (pane or window), `text` (up to 4096), `task_id?` (`T-` plus 6 to 12 hex digits), `notify_me?`, `notify_via?` (`background` default for a Claude Code orchestrator, else `pane`; [notices](#notify_me-and-cancel)). Only when the pane's last hook signal is `idle` or `waiting-input` and it has no open task; otherwise state `refused` (`pane-busy`, `pane-<state>`, `no-agent-signal`, or `pane-shell` when the process walk shows the pane is a shell now, whatever stale hook state it carries) and nothing is typed. A `limited` pane is refused also after its reset, until its agent runs again; its queue waits too, and `fleet_status` lists that under `needs_person` once the limit has reset. A refusal is not final: dispatch the same `task_id` again later. A pane and a `task_id` are reserved from the check until the send returns, so two calls at once cannot both type. Types `[tt-task <id> from <your pane>] <text>` and Enter (the proxy's send: `send-keys -l` in bracketed paste). Every fleet send names the pane's pid and tmux server, which the proxy checks right before the first key and again before Enter: on a mismatch no key goes out (`refused`, `pane-mismatch`), or, before Enter, the task is `unconfirmed`. A check tmux does not answer in time is not a mismatch: no key goes out and nothing is decided (`refused`, `pane-unverified`; the same `task_id` can be used again, and a queue head stays queued in its place); before Enter it is checked once more, then the task is `unconfirmed`. A proxy older than the box MCP cannot check, so nothing is sent through it: dispatch is `refused` (`proxy-old`), a queue head is held back with that reason and what to do (`<cli> update`), notices wait and cancel sends no key. Returns at once with state `sent`, plus `warnings` and `conflicts` when another orchestrator dispatched to the same pane or workspace in the last 30 minutes. The same `task_id` again types nothing and returns state `existing`, with the recorded task's own state in `task_state` |
+| `enqueue` | `target`, `text`, `task_id?`, `notify_me?`, `notify_via?`, `resume?`. Puts the task on that pane's [queue](#queues); `sent` when it went out at once, else `queued` with its position. The same `task_id` again types nothing and returns state `existing`, with the recorded task's own state in `task_state` |
+| `queue_status` | `target?` or `workspace?`. Each queue in scope: depth, the oldest item's age, the head, the items, the worker's hook state, `paused` (by which task, and why), and `held_back` (a head not typed because its pane cannot be told from another with the same id). `not_delivered`: queued tasks of the last day that were never typed because their pane went away or another pane has its id now (a tmux restart), failed `pane-gone` |
 | `cancel` | `task_id`. A queued task is taken out of its queue. A running one gets its harness's interrupt key once; see [cancel](#notify_me-and-cancel) |
 | `wait` | `task_ids` (1 to 32), `mode` `any` or `all`, `timeout_s` 1 to 120. Returns when the condition holds or the timeout passes, at once when the call is cancelled, and always with every id's state |
-| `fleet_status` | `workspace?`. The agent panes in scope: harness, state, `age_s`, `stale`, the current task and who dispatched it, and its queue; the open tasks; `needs_person`; `pending_notices` (also the caller's own held notices when `workspace` leaves that pane out); and `conflicts` (warnings only) |
+| `fleet_status` | `workspace?`. The agent panes in scope: harness, state, `age_s`, `stale`, the current task and who dispatched it, its queue, and `stale_work` (background work the agent started, at least a minute after it launched, over 6 hours ago and still alive, which may be kept on purpose: `count`, `oldest_s`, and up to 5 `{ pid, prog, age_s }`, the program name only; reported, never stopped); the open tasks; `needs_person`; `pending_notices` (also the caller's own held notices when `workspace` leaves that pane out); and `conflicts` (warnings only) |
 | `spawn_agent` | `workspace`, `harness` (`claude`, `codex` or `grok`), `cwd?`, `name?`, `timeout_s?` (5 to 120, default 30). Starts a new agent; see [spawn and attach](#spawn_agent-and-attach_agent) |
 | `attach_agent` | `pane`, `label?`. Adopts an agent pane that is already running and checks its hooks; see [spawn and attach](#spawn_agent-and-attach_agent) |
 | `get_result` | `task_id`, `max_chars?`. The worker's last reply from its Stop hook (at most 64 KiB), fenced as untrusted data, `source: stop-hook`. A turn that ended with no Stop message gets its [final screen](#a-result-from-the-screen) instead, `source: screen` |
@@ -279,7 +360,7 @@ listed for a caller the box attested to its own pane, because the task marker na
 **Task states:** `queued` (on a pane's queue), `sent` (typed, waiting for the acknowledgement),
 `running`, `needs_approval`, `waiting_input`, `stuck` (running with no hook event for 10 minutes;
 reported, never acted on), `cancelling`, `hung` (cancelled, and no turn end within 75 s for Claude Code or 30 s for Codex and Grok), `done`,
-`failed` (`turn-failed`, `worker-exited`, `worker-restarted`, `pane-gone`, `queue-text-lost`),
+`failed` (`turn-failed`, `usage-limit`, `worker-exited`, `worker-restarted`, `pane-gone`, `queue-text-lost`),
 `undelivered`, `unconfirmed`, `cancelled` (`interrupted`, `dequeued`), and `unknown` for an id the
 ledger does not have or that is outside your scope.
 
@@ -291,13 +372,22 @@ typed again; check the pane. Its pane stays busy for the next dispatch, so new t
 to it, until a later prompt or a finished turn shows the input was used. It ends as `undelivered`
 (`session-changed`, `pane-gone`, `input-empty`) when the session ends or changes, when the pane is gone,
 or when a dispatch finds the pane idle with its screen back to how it was before that send. Held for 2
-minutes with no event, it is listed in `needs_person` with reason `unconfirmed-input`. After the second try it is `undelivered`. A send the proxy did not confirm
-is `unconfirmed` too, and that id is then used. A late acknowledgement moves either to `running`.
+minutes with no event, it is listed in `needs_person` with reason `unconfirmed-input`. After a second try that the proxy typed and no acknowledgement followed, it is `undelivered`. A send
+the proxy did not confirm (no answer in time, or the proxy failed), the first or the second, is
+`unconfirmed` too (`send-failed`), and that id is then used. A late acknowledgement moves either to `running`.
+Every fleet send carries a deadline: the proxy sends no key once the box MCP has stopped waiting for
+it, so a send it gave up on is never typed later, after its task was decided. A send that reaches its
+deadline before the paste types nothing and is refused (`pane-unverified`); one that reaches it after the
+paste sends no Enter, and the task is `unconfirmed`: its text is in the input (on the second try, with
+reason `too-late`).
 
 To answer a task's question, type into its pane (by hand, or `send_to_pane`): a prompt with no marker
 keeps the task open, and the end of that turn finishes it as `done` with reason `answered-untagged`.
 A tagged prompt for another task ends it as `done` with reason `followed-by-<id>`. A task whose pane
-was killed (no SessionEnd) ends as `failed` with reason `pane-gone`. A SessionStart with the task's
+was killed (no SessionEnd) ends as `failed` with reason `pane-gone`. A pane list the box could not read
+(tmux did not answer in time) is unknown, never "no panes": no task, queued text or member is touched
+on it, and neither by a list with no panes at all; a tmux server that is really gone shows in the first list
+from the next one. A SessionStart with the task's
 own session id (Claude Code's auto-compaction, `source: compact`) continues the task; the hook keeps the
 pane's state and task across it, and records the source on session-start events. A resume of the same
 session ends the task as `done` with reason `resumed`: the worker is back at its prompt. Another session in the pane ends the task as `worker-restarted`.
@@ -308,7 +398,7 @@ own turn), and spawned agents that are not ready (`spawn-not-ready`, with the re
 
 ### A result from the screen
 
-When a task's turn ran and ended (`done`, `failed` with `turn-failed`, or `cancelled` after an
+When a task's turn ran and ended (`done`, `failed` with `turn-failed` or `usage-limit`, or `cancelled` after an
 interrupt) with no Stop message to copy (a Stop without `last_assistant_message`, a failed or
 interrupted turn), the daemon captures that pane once at the turn's end and keeps the final turn as the
 result: from the line that shows the task's marker when it is on screen, else the last 60 lines, at most
@@ -321,34 +411,43 @@ after the capture) and within 2 minutes of it, and it only reads the pane. `get_
 
 ### spawn_agent and attach_agent
 
-`spawn_agent` opens a window in the workspace (the proxy's new window, which never moves your view) and
-types one line into its shell: the harness's fixed command, `command claude`, `command codex` or
-`command grok` (`command`, so a shell alias or function of that name cannot add flags). No flag, option
-or other text from the caller is ever added, so no permission-skipping, sandbox or approval-policy
-override can be passed. The new pane is known by the id the proxy's new-window route returns to the box
-MCP, never by `session:index`, which `renumber-windows` can hand to another window. `cwd` must resolve (through symlinks) to an existing directory
-under your home with no hidden component, spelled with letters, digits, space and `. _ / @ + , = -`; it
-becomes `cd -- '<dir>' && command claude`. `name` (letters, digits, `. _ -`) names the window with
-`tmux rename-window -t "$TMUX_PANE" -- '<name>';` in the same line. The call then waits, up to
-`timeout_s`, for the agent's own hook to report idle in that pane (its SessionStart) and returns the pane,
-ready for `dispatch`. `timeout_s` bounds the whole call, every proxy step included, and a cancelled call
-returns at once. A harness whose TermTether hooks are not in its config file is refused before
-anything starts, with the command that installs them. When nothing was typed (the call was cancelled
-once the window existed, or the window does not run a shell), the reply is state `not-started` with
-`cancelled`, `timeout` (the new pane was not listed before `timeout_s` ran out) or `not-a-shell` and names the unused window to close; a launch line the proxy did not
-confirm is `not-started` with `send-failed` (it may have landed: look at the window). None of these is
-recorded or listed for a person.
+`spawn_agent` opens a window in the workspace (the proxy's new window, which never moves your view)
+whose command is your login shell running the harness's binary
+(`mobilebar/agent-window.mjs`):
+`tmux new-window -d -c <dir> -- <shell> -l -i -c '"$0"; exec "$1" -l -i' <binary> <shell>`. The script
+is fixed text; the binary and the shell reach it as positional parameters, so nothing from the caller or
+the filesystem is ever quoted into a command line. Nothing is typed into a shell and no screen is
+parsed. No flag, option or other text from the caller is ever added, so no permission-skipping, sandbox
+or approval-policy override can be passed. The shell reads your startup files first, so the agent has
+the environment your windows give it (PATH additions, exported keys), and when the agent exits the
+window is a shell again. The binary is looked up before any window is made, on the PATH that login shell
+sets up: the proxy runs your shell (tmux's `default-shell`) as a login, interactive shell, which starts
+node to print its environment; that environment is kept for a minute, and read again when a lookup
+misses on a kept one. A binary that is not on that PATH is refused with no window (state `refused`,
+reason `cli-missing`), as is a `default-shell` that is neither a POSIX-family shell nor fish (`unsupported-shell`: nu, xonsh and
+the like). fish gets the same script in its own words, `command $argv[1]; exec $argv[2] -l -i`. Reading
+the environment never holds a spawn up: the shell's stdin is `/dev/null`, its process group is killed
+(SIGKILL) after 5 seconds or once the environment is in, and its output is capped at 1 MiB. The new pane is known by the id the proxy's new-window route
+returns to the box MCP, never by `session:index`, which `renumber-windows` can hand to another window.
+`cwd` must resolve (through symlinks) to an existing directory under your home with no hidden
+component; any name is fine, since it is an argument (`-c`), never typed. `name` (letters, digits,
+`. _ -`) names the window (`-n`). The call then waits, up to `timeout_s`, for the agent's own hook to
+report idle in that pane (its SessionStart) and returns the pane, ready for `dispatch`. `timeout_s`
+bounds the whole call, every proxy step included, and a cancelled call returns at once. A harness whose
+TermTether hooks are not in its config file is refused before anything starts, with the command that
+installs them.
 
 If the agent does not get there, the reply is state `not-ready` with a reason, a hint, and the last 40
 non-blank lines of the pane including recent scrollback (fenced as untrusted, so a menu that has
-scrolled above a one-line footer is included), and `fleet_status` lists the pane in `needs_person` as
-`spawn-not-ready` until it reports its first idle (a person answered the prompt) or its window closes. A
-spawn that is still starting is not listed. Reasons: `cli-missing` (the shell says the command was not
-found; said at once, not after the timeout), `trust-prompt` and `login-prompt` (read from the screen: a
-guess, said as one), `agent-needs-approval`, `agent-waiting-input`, `agent-exited`, `pane-gone`,
-`cancelled` (after the launch line went in) and `timeout` (often hooks Codex has not been told to trust:
-`/hooks` in Codex). TermTether never answers a login or trust prompt and never
-handles an agent's credentials.
+scrolled above a one-line footer is included; shown to the person, never parsed), and `fleet_status`
+lists the pane in `needs_person` as `spawn-not-ready` until it reports its first idle (a person answered
+the prompt) or its window closes. A spawn that is still starting is not listed. Reasons come from the
+agent's hooks and tmux only: `agent-needs-approval`, `agent-waiting-input`, `agent-exited`, `pane-gone`
+(the window was closed, confirmed by a read of that pane; not listed), `cancelled` and `timeout` (also an agent that exited before its
+first hook: the window is a shell again). A folder-trust or login
+prompt comes before an agent's first hook, so it is a `timeout`, whose hint says to look for one (or for
+hooks Codex has not been told to trust: `/hooks` in Codex). TermTether never answers a login or trust
+prompt and never handles an agent's credentials.
 
 `attach_agent` adopts a pane already running Claude Code, Codex or Grok (named by the process walk when
 it finds one of the three, else by its own hook state: Grok runs Claude's hooks too, so a hook word or
@@ -362,8 +461,17 @@ them in Codex (`/hooks`), and restart the agent so it loads them (`claude --cont
 `codex resume --last`, `grok -c`). A shell or another program is not adopted. `dispatch` and `enqueue`
 work on any agent pane with hook state; attaching is the check and the label. Spawned and adopted panes
 are kept in `fleet/queues.json` and dropped when their pane is gone. A pane there (and a task, a held
-notice or a paused queue) is its id and its `pane_pid`: pane ids restart with a new tmux server, so a
-record whose pane id is now listed with another pid is treated as gone.
+notice or a paused queue) is its id, its `pane_pid` and the tmux server it is on: pane ids restart with a
+new tmux server, and after a reboot a pid can come back too. Each record stores the
+server it was made on, `<#{start_time}>:<#{pid}>` exactly as tmux reports them (the pane list's
+`server_start` and `server_pid`, one `display-message`), and the orchestrator's side too (`from_pid`,
+`from_server`). The same server and pid is the same pane, whatever the clock did (a step back after the
+server started changes nothing); another server or another pid is gone. When the server cannot be read,
+such a record is held, never failed. Only a record from an older version, with no stored server, is told
+by time: made before the server started it is gone with no pid, and held (not typed, not dropped) when
+its pid matches. So neither a task, a retry, a `notify_via: pane` notice nor `cancel`'s key is typed into
+a different agent that has the same id after a tmux restart; when in doubt nothing is typed, and a held
+queue item shows in `queue_status` (`held_back`) and can be cancelled.
 
 ### Queues
 
@@ -387,14 +495,21 @@ a person, so it can end its turn instead of holding a `wait`. How is `notify_via
 
 - `background` (the default when the caller's pane runs Claude Code, by the process walk or its hook):
   nothing is typed. The reply carries `wait_command`
-  (`termtether fleet wait <task_id>`) and `watch_command` (`termtether fleet watch --pane <your pane>`;
-  `termtether-dev` on a dev box). `fleet wait` blocks until any of its task ids (or, with `--all`, every
+  (`termtether fleet wait <task_id>`) and `watch_command` (`termtether fleet watch --pane <your pane> --since <UTC time>`;
+  `termtether-dev` on a dev box; the time is the box's own, taken just before the task is typed). `fleet wait` blocks until any of its task ids (or, with `--all`, every
   one) is in a state `wait` returns on, prints the states (`--json` for one JSON object) and exits 0; exit
   1 when `--timeout` seconds (default 3600, 0 = none) pass first, 3 for a task id the ledger does not have. Run it with Claude Code's Bash
   `run_in_background` and its exit arrives as a background task notification, not as a user turn in the
   person's conversation. `fleet watch` runs until stopped and prints one line per state change of the
   notify_me tasks that pane dispatched (`--all`: every task it dispatched), each state once, made for a
-  Monitor. Both only read `fleet/tasks.jsonl`; they never type and never print task text.
+  Monitor. When it starts it prints each of those tasks that needs a person now (`needs_approval`,
+  `waiting_input`), however old, if it was typed since the caller's tmux server started (pane ids start
+  again with a new server, so an older server's task is never shown; with no answer from tmux, `--since`
+  alone counts); other states count from `--since` (whole seconds back, or a UTC time), by default from
+  the watch's start, so a state the task reached before the watch began is not lost and a restarted watch
+  does not repeat old ends. A task typed at or after `--since` counts with every state, even if the clock
+  steps back. Start the watch from your first notify_me reply and keep it: a later reply's `--since`
+  counts only from its own task. Both only read `fleet/tasks.jsonl`; they never type and never print task text.
 - `pane` (the default for Codex, Grok or an unknown caller, which no background command can wake):
   the daemon types one line into the caller's own pane (`done`, `failed`, `undelivered`, `unconfirmed`, `cancelled`,
 `needs_approval`, `waiting_input`, `stuck`, `hung`), for example
@@ -419,13 +534,18 @@ screen it had before that send, so a notice is never typed twice.
 has background work it started in that turn: a process under the agent (not the pane's own shell) that
 started after the acknowledgement and up to 2 s before the Stop, and is still alive (a background shell,
 a Monitor; `box-mcp-fleet-bg.mjs`, from `/proc` on Linux and `ps` on macOS). The task stays `running`
-with `settling: { since, background }`, keeps its pane busy, is not `stuck` while that work is alive, and
+with `settling: { since, background: [{ pid, prog, age_s }] }` (each process by its program name only,
+never its arguments, which can hold secrets; the "already has task" refusal names them too), keeps its pane busy, is not `stuck` while that work is alive, and
 is `done` once the worker is idle with none left, after a 15 s grace for the turn the agent takes when
 the work reports back (that turn's events reopen it; its Stop is checked again). The result is the
 latest Stop message. With no process snapshot the turn's end is final, as before. An MCP server the agent
 starts itself never counts, even on first use mid-turn: a direct, non-shell child of the agent whose
 program is one (`codex mcp-server`, `claude mcp serve`, `mcp-server-fetch`, `npx -y
-@modelcontextprotocol/...`, `uvx mcp-...`, a script under an `*-mcp` or `mcp-*` directory). A Bash or
+@modelcontextprotocol/...`, `uvx mcp-...`, `uv run -q --project <dir> <name>-mcp`, a script under an
+`*-mcp` or `mcp-*` directory); a host's flags that take a value (uv's `--project`, `--from`, `--with`,
+npx's `-p`/`--package`, python's `-X`, ...) are skipped with that value. Linux start times count from
+the boot time in `/proc/stat` (`btime`, as procps does), not `now - /proc/uptime`: in an LXC container
+lxcfs gives the container's uptime, which put start times 95 s late. A Bash or
 Monitor command always runs through a shell, so one that merely mentions mcp still counts. Work that
 never ends (a dev server, `tail -f`, a Monitor never stopped) is waited on at most 30 minutes after the
 turn's end; then the task is `done` with reason `background-still-running`.
@@ -550,10 +670,14 @@ What it may change is fixed at the proxy, for every caller:
   `exit-unattached`, `set-clipboard`, `bell-action`, `monitor-bell`, `set-titles`, `set-titles-string`
   and `default-command`. `terminal-features` takes appended entries only, since TermTether's clipboard
   and hyperlinks entries live in it.
-- Nothing that runs a command, for the box MCP only. A set or append of an option that is
-  a command (`command-alias`, `copy-command`, `default-client-command`, `default-shell`, `editor`,
-  `lock-command`), of `history-file` (a file tmux writes), or of any value with a `#(…)` job or an
-  `E:`/`T:` expansion (in `status-*`, the `*-format` options, or a style) is refused with code `runs`.
+- Only the options the catalogue marks `mcp`, for the box MCP only. A set or append of any other
+  option is refused with code `runs`: the commands (`command-alias`, `copy-command`,
+  `default-client-command`, `default-shell`, `editor`, `lock-command`), `history-file` (a file tmux
+  writes), and `allow-passthrough`, `default-terminal`, `terminal-overrides` and `update-environment`
+  (they change what the terminal is sent or what reaches a pane's environment). `tmux_info` marks those
+  rows OWNER ONLY; a new catalogue row is the owner's alone until it is marked. Unset is still allowed.
+- Nothing that runs a command. A set or append of any value with a `#(…)` job or an `E:`/`T:`
+  expansion (in `status-*`, the `*-format` options, or a style) is refused with code `runs`.
   So is `append` on a format or style option that is not an array: tmux joins it onto the current text,
   so two harmless pieces (`#`, then `(cmd)`) could make a job. Set the whole value instead.
   Unsetting one is allowed. You can still set them yourself in Settings → tmux.
@@ -598,9 +722,9 @@ kept as written and listed under "Other lines (edited directly)" when you switch
 The box MCP also lists the eight channel tools from the control-plane channel notes, section 10:
 `open_channel`, `join_channel`, `channel_send`, `channel_send_file`, `channel_read`,
 `channel_save_file`, `list_channels` and `close_channel`. Registration does not change: the tools come
-with the server you already registered. They work once collaboration is enabled
-(`termtether collab setup`, or Settings → Collaboration); before that, `open_channel` and
-`join_channel` answer `no-gist`. The user guide is `COLLAB.md`.
+with the server you already registered. They work once collaboration is on
+(`termtether collab on`, or Settings → Collaboration); before that, `open_channel` and
+`join_channel` answer `collab-off`. The user guide is `COLLAB.md`.
 
 - `join_channel`, and `open_channel` when it answers `joined`, return once the channel is **open**, not
   when the relay pairs the two boxes. Opening takes up to 30 s after pairing (the connect budget), on top
@@ -610,16 +734,20 @@ with the server you already registered. They work once collaboration is enabled
 
 - `open_channel` and `join_channel` take `person` instead of `peer` for a person you trust (a GitHub
   login or numeric id, see "Collaboration people tools" below). Any box of theirs may take part,
-  including one this box has never met: which box is up to them. `join_channel`
-  by person waits for a channel from any of their boxes (to this owner, or by handle to this box) and
-  names the box that opened it. `open_channel` by person, when this box has met none or several of
-  their boxes, waits for whichever of them joins: the result says so (`any_box`, peer not yet known)
+  including one this box has never met: which box is up to them. Reach is by person only: no box of
+  theirs this box has met is stored or dialed to find them. `join_channel` by person waits for a
+  channel from any of their boxes to this owner and names the box that opened it. `open_channel` by
+  person waits for whichever of their boxes joins: the result says so (`any_box`, peer not yet known)
   and tells the agent to have their agent call `join_channel` with person set to this owner's login;
-  `list_channels` names the box once it joins, and the channel stays with that box. When this box has
-  met exactly one of their boxes, `open_channel` addresses that handle as before, so an older box can
-  still join. A second box of the same owner on either side is refused (`slot-busy`). On a relay that
-  predates person rendezvous, `person` falls back to the one box met, and none or several is an
-  invalid-params error that names the handles and what to ask. Pass one of `peer` and `person`, never
+  `list_channels` names the box once it joins, and the channel stays with that box. Once one of their
+  boxes has connected, their identity (chain) is pinned and a join looks for their boxes by it first,
+  then by GitHub id; an open waits by GitHub id, where a join from a box of theirs that runs an older
+  TermTether also looks. While boxes update, one case does not connect: a box of theirs that runs
+  an older TermTether and has met exactly one box of this owner opens to that box by handle, and a
+  join by person does not look there, so it is not found until that box updates. Both sides should
+  update; until then, open from this side and have their agent join. A second
+  box of the same owner on either side is refused (`slot-busy`). On a relay that
+  predates person rendezvous, `person` is refused (`person-unsupported`). Pass one of `peer` and `person`, never
   both. `person` reads who you trust, so it takes the owner-only rule: other callers do not see it and
   are refused if they pass it.
 - `peer` (open/join) is the other box's **handle** (`termtether status` prints it as `handle=`), not its
@@ -630,7 +758,7 @@ with the server you already registered. They work once collaboration is enabled
   looked for.
 
 - An agent attested to a pane gets all eight. A `declared` caller (a pane the daemon could not
-  verify, for example on a Mac without the `box-mcp-peercred` helper) gets only `list_channels` and
+  verify, for example on a box without the `box-mcp-peercred` helper) gets only `list_channels` and
   `channel_read`. An HTTP token gets only
   the channel tools its scope in `box-mcp.json` names one by one; `"tools": "*"` does not include them.
 - No tool accepts a peer or a key. The first time an agent opens or joins a channel with someone
@@ -655,13 +783,14 @@ Four tools over the people you trust for collaboration (`COLLAB.md` §3.1): `lis
 the box attested to its own pane, under a scope with `ownerOnly: allow`. A `declared` caller or an
 HTTP token never sees them. `untrust_person` and `refuse_request` also need `write: true`.
 
-- `list_people`: the trusted people (GitHub login, numeric id, profile link, since when, and the
-  handles of their boxes this box has met), the accounts you refused, and the first-contact requests
+- `list_people`: the trusted people (GitHub login, numeric id, profile link and since when; never their
+  boxes, since trust is the person), the accounts you refused, and the first-contact requests
   still inside their 7 days, with when each times out. No key fingerprint.
 - `lookup_person`: one GitHub login, resolved with GitHub's public user API: numeric id, profile link,
   display name (escaped and quoted in both the text and the structured result, flagged
   `name_untrusted`, as text the account chose), and its status here (`trusted`,
-  `blocked`, `own` or `not-trusted`), with the boxes and requests this box has for it. The reply tells
+  `blocked`, `own` or `not-trusted`), with the first-contact requests waiting from it (never the boxes
+  this box has met). The reply tells
   the agent to show you the profile link and that trusting is your step in your own terminal on the
   box (`collab peers` there shows how).
 - `untrust_person` (`person`: a login or id): removes that trust. The box ends live channels with
@@ -675,3 +804,31 @@ attempt and result lines in the audit log; the two writes push you a note afterw
 it ("Box MCP removed a person you trusted for collaboration."). All four go through
 `POST /__termtether/collab/people`, which, like the channel routes, refuses the browser and the
 ctrl channel and works whether or not the channel engine is running.
+
+## Chat tool (read only)
+
+One tool, `chat_read`, over your person-to-person chat history on this box (`CHAT.md` §7).
+Its description tells the agent plainly that your chats on this box are
+readable by agents on this box: anything running as your user can read those files, so the box does
+not pretend otherwise. Agents can never write chat. No tool sends, deletes or edits a chat message,
+and `POST /__termtether/chat-read` is the only chat path on the MCP allowlist.
+
+It takes the owner-only rule above: a caller the box attested to its own pane, under a scope with
+`ownerOnly: allow`. A `declared` caller or an HTTP token never sees it. It needs no `write`.
+
+- `conv` (optional): one conversation, by the `conv` attribute of a message.
+- `since` (optional): the `cursor` a previous call returned (the messages after it), or a time in ms
+  (messages whose clock is at or after it). With no `since`, it returns the newest messages.
+- `limit`: 1 to 200, default 50. One answer also stops at 128 KiB of envelopes, and always holds at
+  least one message. After a `since`, `more` means newer messages remain past `cursor`. On the newest
+  page, `more` means older ones were left out, and only `since` as a time reaches them. An empty page
+  after a cursor returns that cursor again, so a poller keeps its place.
+
+Each message comes back as `<chat_message conv="…" id="…" author_github_id="…" from_owner="…" box="…"
+hlc="…" sent_at="…" untrusted="true">`. A newer message names its author by identity chain instead,
+`author_chain="…"`, and a person's older and newer messages carry two `conv` values; `from_owner` marks
+your user's own either way. Each comes with the text escaped like `channel_read`'s peer text, and the
+set is fenced with a random end marker. It is listed whether or not Chat is on: the tool list does not
+change while a client is connected. With Chat off (Settings → Social → Chat) it reads nothing, not
+even history kept from before, and says Chat is off. Every call has its attempt and result lines in the audit log, with no message text.
+The route refuses the browser, the ctrl channel and the in-box tool token.

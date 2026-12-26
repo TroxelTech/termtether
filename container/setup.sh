@@ -34,6 +34,8 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 . "$SRC/node-dist.sh"
 # shellcheck source=ttyd-acquire.sh
 . "$SRC/ttyd-acquire.sh"
+# shellcheck source=ttyd-pin.sh
+. "$SRC/ttyd-pin.sh"
 # shellcheck source=voice-audio.sh
 . "$SRC/voice-audio.sh"
 # shellcheck source=wsl.sh
@@ -79,8 +81,7 @@ confirm_pkgs() {   # $1 = manager label, rest = package list
     exit 1
   fi
   if [ -n "$(tt_prereq_missing "$BIN_DIR")" ]; then
-    tt_hint "no packages installed. Optional extras (build tools, python3, ripgrep, htop, shellcheck) are skipped."
-    tt_hint "ttyd was not installed from the package manager. The pinned fetch is next, and it needs no root."
+    tt_hint "no packages installed. Optional extras (ripgrep, htop, shellcheck) are skipped."
   else
     tt_hint "no packages installed — what the terminal needs is already here."
   fi
@@ -103,7 +104,7 @@ pkgs_without_sudo() {
     exit 1
   fi
   tt_warn "not installing system packages: $(tt_sudo_why)."
-  tt_hint "The terminal has what it needs (${NEED_CMDS}). Optional extras (build tools, python3, ripgrep, htop, shellcheck) are skipped."
+  tt_hint "The terminal has what it needs (${NEED_CMDS}). Optional extras (ripgrep, htop, shellcheck) are skipped."
 }
 setup_missing() {
   local m c kept=""
@@ -118,41 +119,6 @@ setup_missing() {
 
 say_installing() {
   tt_pkg_installing
-  tt_ttyd_pkg_pending "${TTYD_PKG_BEFORE:-yes}"
-}
-
-sha256_of() {
-  if   command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum    >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
-  else return 1; fi
-}
-
-TTYD_PIN_VERSION=1.7.7
-
-ttyd_pin_sha() {
-  case "${1:-$(uname -m)}" in
-    x86_64)  echo 8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55 ;;
-    aarch64) echo b38acadd89d1d396a0f5649aa52c539edbad07f4bc7348b27b4f4b7219dd4165 ;;
-    *) return 1 ;;
-  esac
-}
-
-install_ttyd_static() {
-  local v="$TTYD_PIN_VERSION" arch sha tmp got; arch="$(uname -m)"
-  sha="$(ttyd_pin_sha "$arch")" || {
-    echo "    ttyd: no pinned hash for arch '$arch' — install ttyd via your package manager and re-run." >&2; return 1; }
-  echo "    ttyd: host package is $(tt_ttyd_version 2>/dev/null || echo 'absent'), floor is ${TT_TTYD_FLOOR} — fetching static ${arch} binary v${v} -> $BIN_DIR/ttyd"
-  tmp="$(mktemp)"
-  curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/tsl0922/ttyd/releases/download/${v}/ttyd.${arch}" -o "$tmp" || { echo "termtether: ttyd download failed" >&2; rm -f "$tmp"; return 1; }
-  got="$(sha256_of "$tmp")" || { echo "termtether: no sha256 tool available to verify ttyd — refusing an unverified binary." >&2; rm -f "$tmp"; return 1; }
-  if [ "$got" != "$sha" ]; then echo "termtether: ttyd SHA256 mismatch (got $got, want $sha) — refusing a possibly-tampered binary." >&2; rm -f "$tmp"; return 1; fi
-  install -m 0755 "$tmp" "$BIN_DIR/ttyd" || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
-  tt_ttyd_ok "$BIN_DIR/ttyd" || {
-    echo "termtether: fetched ttyd reports $(tt_ttyd_version "$BIN_DIR/ttyd" 2>/dev/null || echo '?'), below the ${TT_TTYD_FLOOR} floor" >&2
-    return 1
-  }
-  echo "    ttyd: SHA256 verified ✓ ($(tt_ttyd_version "$BIN_DIR/ttyd"))"
 }
 
 tmux_kept() {
@@ -173,138 +139,87 @@ tmux_resolve() {
   printf '%s' "$p"
 }
 
-TTYD_PKG_BEFORE="$(tt_ttyd_pkg_before)"
-TTYD_PKG_CARRIED=""; if tt_ttyd_pkg_mark_has package_pending_by; then TTYD_PKG_CARRIED=1; fi
-tt_setup_early_exit() { tt_ttyd_pkg_exit "${TTYD_PKG_BEFORE:-yes}" "${TTYD_PKG_CARRIED:-}" >/dev/null 2>&1 || true; tt_ui_on_exit "$1"; }
-trap 'tt_setup_early_exit $?' EXIT
-
 NEED_CMDS="curl git tmux jq"
-OPTIONAL_PKGS="ttyd"
-
-required_pkgs() { local p out=""; for p in "$@"; do case " $OPTIONAL_PKGS " in *" $p "*) ;; *) out="$out $p" ;; esac; done; printf '%s' "${out# }"; }
-optional_in() { local p out=""; for p in "$@"; do case " $OPTIONAL_PKGS " in *" $p "*) out="$out $p" ;; esac; done; printf '%s' "${out# }"; }
 
 pkg_install() {
   local label="$1"; shift
-  local req opt
   # shellcheck disable=SC2086  # PKGS is a word list
-  tt_pkg_run -q "$label" "$@" $PKGS && return 0
-  # shellcheck disable=SC2086
-  req="$(required_pkgs $PKGS)"; opt="$(optional_in $PKGS)"
-  if [ -n "${TT_PKG_TIMED_OUT:-}" ] || [ -z "$opt" ]; then tt_pkg_report "$label"; exit 1; fi
-  tt_warn "$label failed (exit ${TT_PKG_RC}) — retrying without ${opt}; ttyd is sorted out below."
-  [ -z "${PKG_BEFORE_RETRY:-}" ] || "$PKG_BEFORE_RETRY"
-  # shellcheck disable=SC2086
-  tt_pkg_run "$label (without ${opt})" "$@" $req || exit 1
+  tt_pkg_run "$label" "$@" $PKGS || exit 1
 }
 pkgs_install() {
   if declare -F tt_sudo_usable >/dev/null && tt_consent_possible && ! tt_sudo_usable; then pkgs_without_sudo; return 0; fi
   if command -v apt-get >/dev/null; then
-    PKGS="curl ca-certificates git tmux build-essential python3 python3-dev pkg-config jq htop ripgrep less locales shellcheck ttyd"
+    PKGS="curl ca-certificates git tmux jq htop ripgrep less locales shellcheck"
     confirm_pkgs "apt-get" $PKGS || return 0
     say_installing
     tt_pkg_sudo_prime || { pkgs_without_sudo; return 0; }
     tt_pkg_apt_argv
-    tt_pkg_wait_lock
     tt_pkg_run "apt-get update" "${TT_PKG_APT[@]}" update || exit 1
-    PKG_BEFORE_RETRY=tt_pkg_wait_lock pkg_install "apt-get install" "${TT_PKG_APT[@]}" install
+    pkg_install "apt-get install" "${TT_PKG_APT[@]}" install
     sudo locale-gen en_US.UTF-8 || tt_warn "locale-gen en_US.UTF-8 failed — continuing (see the log)."
   elif command -v dnf >/dev/null; then
-    PKGS="git curl tmux gcc gcc-c++ make python3 pkgconf-pkg-config jq htop less which ca-certificates tar gzip ttyd"
+    PKGS="git curl tmux jq htop less which ca-certificates tar gzip"
     confirm_pkgs "dnf" $PKGS || return 0
     say_installing
     tt_pkg_sudo_prime || { pkgs_without_sudo; return 0; }
     tt_pkg_run "dnf install" sudo dnf install -y --setopt=strict=0 $PKGS || exit 1
   elif command -v pacman >/dev/null; then
-    PKGS="git curl tmux nodejs npm base-devel python jq htop less ca-certificates ttyd"
+    PKGS="git curl tmux nodejs npm jq htop less ca-certificates"
     confirm_pkgs "pacman" $PKGS || return 0
     say_installing
     tt_pkg_sudo_prime || { pkgs_without_sudo; return 0; }
     tt_pkg_run -q "pacman keyring" sudo pacman -Sy --noconfirm --needed archlinux-keyring || tt_warn "archlinux-keyring refresh failed — continuing (see the log)."
     PKG_FAILED=""
     for p in $PKGS; do tt_pkg_run -q "pacman install $p" sudo pacman -S --noconfirm --needed "$p" || PKG_FAILED="$PKG_FAILED $p"; done
-    # shellcheck disable=SC2086
-    PKG_REQ_FAILED="$(required_pkgs $PKG_FAILED)"
-    [ -z "$PKG_FAILED" ] || { tt_warn "pacman could not install:$PKG_FAILED"; tt_hint "see the log: $TT_INSTALL_LOG"; }
-    [ -z "$PKG_REQ_FAILED" ] || { tt_err "required packages missing: $PKG_REQ_FAILED"; exit 1; }
+    [ -z "$PKG_FAILED" ] || { tt_err "required packages missing:$PKG_FAILED"; tt_hint "see the log: $TT_INSTALL_LOG"; exit 1; }
   elif command -v apk >/dev/null; then
-    PKGS="bash git curl tmux nodejs npm build-base python3 jq htop less ca-certificates tar ttyd"
+    PKGS="bash git curl tmux nodejs npm jq htop less ca-certificates tar"
     confirm_pkgs "apk" $PKGS || return 0
     say_installing
     tt_pkg_sudo_prime || { pkgs_without_sudo; return 0; }
     pkg_install "apk add" sudo apk add --no-cache
   elif command -v zypper >/dev/null; then
-    PKGS="git curl tmux gcc gcc-c++ make python3 jq htop less ca-certificates tar gzip ttyd nodejs npm"
+    PKGS="git curl tmux jq htop less ca-certificates tar gzip nodejs npm"
     confirm_pkgs "zypper" $PKGS || return 0
     say_installing
     tt_pkg_sudo_prime || { pkgs_without_sudo; return 0; }
     pkg_install "zypper install" sudo zypper --non-interactive install -y
   else
-    echo "termtether: unsupported distro (need apt/dnf/pacman/apk/zypper). Install ttyd+tmux+node yourself." >&2; exit 1
+    echo "termtether: unsupported distro (need apt/dnf/pacman/apk/zypper). Install tmux+node yourself." >&2; exit 1
   fi
 }
-if have_all $NEED_CMDS && { tt_ttyd_ok "$BIN_DIR/ttyd" || tt_ttyd_ok; } && [ "$(node_major)" -ge 18 ]; then
+if have_all $NEED_CMDS && [ "$(node_major)" -ge 18 ]; then
   tt_ok "system packages already present — nothing to install."
 else
-  TTYD_PKG_TRIED=1   # ttyd is on every list below: that was step 2 for it, and ttyd-acquire.sh need not ask again
   pkgs_install
-  tt_ttyd_pkg_settle "$TTYD_PKG_BEFORE" || true   # recorded at once as termtether's
 fi
 
-ttyd_pkg_install() {
-  local mgr argv=()
-  for mgr in apt-get dnf pacman apk zypper ""; do [ -n "$mgr" ] && command -v "$mgr" >/dev/null && break; done
-  case "$mgr" in
-    apt-get) ;;   # its argv needs the sudo prime first: tt_pkg_apt_argv, below
-    dnf)     argv=(sudo dnf install -y) ;;
-    pacman)  argv=(sudo pacman -S --noconfirm --needed) ;;
-    apk)     argv=(sudo apk add --no-cache) ;;
-    zypper)  argv=(sudo zypper --non-interactive install -y) ;;
-    *) return 1 ;;
-  esac
-  if declare -F tt_sudo_usable >/dev/null && tt_consent_possible && ! tt_sudo_usable; then
-    tt_say "  ttyd: not from ${mgr}: $(tt_sudo_why). termtether's own pinned, verified ttyd is next."
-    return 1
-  fi
-  tt_step "termtether would install or upgrade ttyd with ${mgr} (using sudo):"
-  tt_say "      ttyd"
-  tt_consent_pkgs "Install it now?" || { echo "    ttyd: package install declined"; return 1; }
-  say_installing
-  tt_pkg_sudo_prime || return 1
-  if [ "$mgr" = apt-get ]; then tt_pkg_apt_argv; tt_pkg_wait_lock; argv=("${TT_PKG_APT[@]}" install); fi
-  tt_pkg_run "$mgr install ttyd" "${argv[@]}" ttyd
-}
 tt_acq_candidates() { printf '%s\n' "$BIN_DIR/ttyd"; command -v ttyd 2>/dev/null || true; }
-tt_acq_pkg() {
-  [ -z "${TTYD_PKG_TRIED:-}" ] || return 1
-  TTYD_PKG_TRIED=1
-  local rc=0; ttyd_pkg_install || rc=$?
-  tt_ttyd_pkg_settle "$TTYD_PKG_BEFORE" || true   # recorded at once, as after the package list
-  return "$rc"
-}
-tt_acq_offer() {
-  local arch; arch="$(uname -m)"
-  ttyd_pin_sha "$arch" >/dev/null || return 1
-  printf '%s' "termtether can fetch ttyd ${TTYD_PIN_VERSION} for ${arch} — the upstream release from github.com/tsl0922/ttyd, checked against the SHA256 pinned in this installer — into $BIN_DIR/ttyd, for its own terminal only."
-}
-tt_acq_fetch() { install_ttyd_static; }
-tt_acq_manual() {
-  tt_hint "Upgrade: your package manager, if it has ttyd >= ${TT_TTYD_FLOOR}; or a release from https://github.com/tsl0922/ttyd/releases."
-}
-# shellcheck disable=SC2034  # read by tt_ttyd_acquire (ttyd-acquire.sh)
-TT_ACQ_RERUN="bash $SRC/setup.sh"
-TTYD_ACQ_OK=1
-tt_ttyd_acquire || TTYD_ACQ_OK=""
-tt_ttyd_pkg_unit_install "$TTYD_PKG_BEFORE" sudo || true
-if [ -z "$TTYD_ACQ_OK" ]; then
-  tt_err "no ttyd on this box can serve the terminal (need >= ${TT_TTYD_SOCKET_MIN} with Unix-socket support; ${TT_TTYD_FLOOR} or newer is supported)."
-  tt_acq_manual
-  if tt_acq_offer >/dev/null; then
-    tt_hint "Or let termtether fetch the pinned, verified ${TTYD_PIN_VERSION}: re-run and answer y, or run it with TERMTETHER_YES=1."
+echo "==> ttyd (termtether's pinned ${TTYD_PIN_VERSION}, serving a Unix socket)"
+TTYD_BIN=""
+TTYD_PIN_RC=0
+tt_ttyd_pin_ensure "$BIN_DIR" "$SRC/ttyd" || TTYD_PIN_RC=$?
+if [ "$TTYD_PIN_RC" = 0 ] && [ "$(tt_ttyd_grade "$BIN_DIR/ttyd")" = supported ]; then
+  TTYD_BIN="$BIN_DIR/ttyd"
+  tt_ok "ttyd $(tt_ttyd_version "$TTYD_BIN"): termtether's pinned build [$TTYD_BIN]"
+else
+  case "$TTYD_PIN_RC" in
+    0) tt_warn "the pinned ttyd [$BIN_DIR/ttyd] cannot serve the terminal's Unix socket on this box." ;;
+    1) tt_warn "this release has no usable pinned ttyd ${TTYD_PIN_VERSION} for $(uname -m); looking for one on this box." ;;
+    2) tt_say "  ttyd: termtether has no pinned build for $(uname -m); looking for one on this box." ;;
+  esac
+  if tt_ttyd_pick || [ "$TTYD_ACQ" = below-floor ]; then
+    [ "$TTYD_ACQ" = supported ] || tt_warn "using ttyd $(tt_ttyd_version "$TTYD_BIN") [$TTYD_BIN]: it serves the terminal's socket, but it is below the ${TT_TTYD_FLOOR} floor — a version this project has not run."
+    tt_ok "ttyd $(tt_ttyd_version "$TTYD_BIN") [$TTYD_BIN]"
   else
-    tt_hint "There is no pinned build for $(uname -m), so termtether cannot fetch one here."
+    tt_err "no ttyd on this box can serve the terminal (need >= ${TT_TTYD_SOCKET_MIN} with Unix-socket support; ${TT_TTYD_FLOOR} or newer is supported)."
+    if [ "$TTYD_PIN_RC" = 2 ]; then
+      tt_hint "There is no pinned build for $(uname -m). Install ttyd >= ${TT_TTYD_FLOOR} (a release from https://github.com/tsl0922/ttyd/releases) and re-run."
+    else
+      tt_hint "Install termtether from its release (curl … /install), which carries the pinned ttyd ${TTYD_PIN_VERSION}, or install ttyd >= ${TT_TTYD_FLOOR} and re-run."
+    fi
+    exit 1
   fi
-  exit 1
 fi
 
 echo "==> tmux"
@@ -318,7 +233,7 @@ else
   tt_hint "tmux $(tt_tmux_version "$TMUX_BIN" 2>/dev/null || echo '?') [$TMUX_BIN] predates a crash fix in ${TT_TMUX_FLOOR}. Settings -> Updates explains; brew install tmux is the simple fix."
 fi
 
-if [ "$TTYD_BIN" = "$BIN_DIR/ttyd" ]; then TTYD_SOURCE=fallback; else TTYD_SOURCE=host; fi
+if tt_ttyd_pin_current "$TTYD_BIN"; then TTYD_SOURCE=pinned; else TTYD_SOURCE=host; fi
 printf '{"tmux":{"path":"%s","version":"%s","floor":"%s"},"ttyd":{"path":"%s","version":"%s","source":"%s","floor":"%s","pin":"%s"}}\n' \
   "$TMUX_BIN" "$(tt_tmux_version "$TMUX_BIN" 2>/dev/null || echo unknown)" "$TT_TMUX_FLOOR" \
   "$TTYD_BIN" "$(tt_ttyd_version "$TTYD_BIN" 2>/dev/null || echo unknown)" "$TTYD_SOURCE" \
@@ -399,82 +314,10 @@ if [ "$TT_OUTSIDE_HOOK_MODE" = merge ]; then
 fi
 fi
 
-write_stock_tmux() {
-install -m 0644 /dev/stdin "$HOME/.tmux.conf" <<'TMUX'
-# termtether-tmux-conf 3
-set -g mouse on
-# right-click in the web terminal is the client's own menu: button 2 never reaches tmux, so
-# tmux's default MouseDown3Pane menu is only seen from a local/ssh client. Shift+right-click = browser's.
-set -g history-limit 100000
-set -g status-style bg=colour234,fg=colour252
-# Give window names room. tmux otherwise shrinks #W to an ellipsis once more than a handful of
-# windows compete with status-left/right (the unreadably-short names on a busy box).
-set -g status-left-length 40
-set -g status-right-length 24
-set -g status-right '#[fg=colour245]%H:%M'
-setw -g window-status-format ' #I:#W '
-setw -g window-status-current-format ' #I:#W* '
-setw -g window-status-current-style 'fg=yellow,bold'
-setw -g aggressive-resize on
-
-# forward copies/yanks to the host clipboard via OSC 52 (browser terminal relays it)
-set -g set-clipboard on
-set -as terminal-features ',*:clipboard'
-# OSC 8 hyperlinks: Claude Code's links are a label with the URL in the escape. tmux drops
-# the escape unless the attached client's terminal has the hyperlinks feature; ttyd's is xterm-256color.
-set -as terminal-features ',xterm*:hyperlinks'
-
-# middle-click: don't paste tmux's buffer (the browser already pastes the primary selection once)
-unbind -n MouseDown2Pane
-bind -n MouseDown2Pane select-pane -t = \; if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send-keys -M"
-
-# --- session persistence: survive reboot/power loss (resurrect + continuum) ---
-# Per tmux SERVER. This file is read by EVERY tmux server on the box, so the dir has to be
-# computed by the server that loads it rather than baked in here: -F expands the format, #{socket_path}
-# is server-level, and the DEFAULT server keeps the legacy path so an existing box's saves stay put.
-set -gF @resurrect-dir '#{?#{==:#{s|.*/||:socket_path},default},__HOME__/.local/share/tmux/resurrect,__HOME__/.local/share/tmux/resurrect/by-socket/#{s|.*/||:socket_path}}'
-set -g @resurrect-capture-pane-contents 'on'
-set -g @continuum-restore 'on'
-set -g @continuum-save-interval '15'
-set -g @resurrect-hook-post-save-all '__HOME__/.tmux/termtether-resurrect-save.sh'
-set -g @resurrect-hook-post-restore-all '__HOME__/.tmux/termtether-resurrect-restore.sh'
-run-shell "'__HOME__/.tmux/plugins/tmux-resurrect/resurrect.tmux'"
-run-shell "'__HOME__/.tmux/plugins/tmux-continuum/continuum.tmux'"
-TMUX
-local home_repl
-home_repl="$(printf '%s' "$HOME" | sed 's/&/\\&/g')"
-sed -i "s#__HOME__#${home_repl}#g" "$HOME/.tmux.conf"
-}
 . "$SRC/tmux-conf-safety.sh"
-TMUX_HOME_PROBLEM="$(tt_conf_home_problem "$HOME")"
-TMUX_CONF_DID=kept
-if [ -n "$TMUX_HOME_PROBLEM" ]; then
-  echo "==> NOT writing ~/.tmux.conf: ${TMUX_HOME_PROBLEM}."
-  echo "    tmux would run a broken or hijacked command from it. tmux keeps its own defaults (no session persistence)."
-  TMUX_CONF_DID=refused
-elif [ -f "$HOME/.tmux.conf" ]; then
-  if grep -q '^# termtether-tmux-conf 3$' "$HOME/.tmux.conf"; then
-    echo "==> keeping existing ~/.tmux.conf (stock v3)"
-  elif grep -q '^# termtether-tmux-conf ' "$HOME/.tmux.conf" \
-    || { grep -q "setw -g window-status-current-style 'fg=yellow,bold'" "$HOME/.tmux.conf" \
-         && grep -q '%H:%M %d-%b' "$HOME/.tmux.conf" \
-         && ! grep -q 'window-status-format' "$HOME/.tmux.conf"; }; then
-    echo "==> upgrading stock ~/.tmux.conf to v3 (per-server resurrect dir)"
-    [ -f "$HOME/.tmux.conf.pre-termtether" ] || cp -a "$HOME/.tmux.conf" "$HOME/.tmux.conf.pre-termtether"
-    notify_tail="$(awk '/# --- termtether notifications ---/,/# --- end termtether ---/' "$HOME/.tmux.conf" || true)"
-    write_stock_tmux
-    [ -n "$notify_tail" ] && printf '\n%s\n' "$notify_tail" >> "$HOME/.tmux.conf"
-    TMUX_CONF_DID=upgraded
-  else
-    echo "==> keeping existing ~/.tmux.conf (customized; backup would be ~/.tmux.conf.pre-termtether)"
-    [ -f "$HOME/.tmux.conf.pre-termtether" ] || cp -a "$HOME/.tmux.conf" "$HOME/.tmux.conf.pre-termtether"
-    TMUX_CONF_DID="kept-custom"
-  fi
-else
-  write_stock_tmux
-  TMUX_CONF_DID=wrote
-fi
-tt_outside_tmux_note "$TT_OUTSIDE_LEDGER" "$TMUX_CONF_DID" "$HOME/.tmux.conf"
+# shellcheck source=tmux-conf-step.sh
+. "$SRC/tmux-conf-step.sh"
+tt_tmux_conf_step linux "$HOME" "$TT_OUTSIDE_LEDGER" "${NODE_BIN:-node}" "$SRC/mobilebar"
 
 
 echo "==> user systemd unit: ttyd serving tmux on $TTYD_SOCK (no TCP port)"

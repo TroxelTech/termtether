@@ -78,7 +78,10 @@ test('TT_TEST_ONLY keeps one --exclude per line, sorted', () => {
   assert.deepEqual(paths, [...paths].sort(), 'TT_TEST_ONLY must be sorted by path, so the insertion point is derivable');
 });
 
-test('the payload still excludes node_modules and .git', () => {
-  assert.ok(!entries.some((e) => e.includes('/node_modules/')), 'node_modules must not ship');
+test('node_modules ships only as the vendored tree beside the proxy, and .git never', () => {
+  const nm = entries.filter((e) => /(^|\/)node_modules(\/|$)/.test(e));
+  assert.ok(nm.length > 0, 'the vendored container/mobilebar/node_modules is missing');
+  assert.deepEqual(nm.filter((e) => !e.startsWith('container/mobilebar/node_modules/')), [], 'another node_modules ships');
+  assert.ok(entries.includes('container/mobilebar/node_modules/.tt-vendor.sha256'), 'the vendored tree has no manifest');
   assert.ok(!entries.some((e) => e.includes('/.git/')), '.git must not ship');
 });

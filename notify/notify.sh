@@ -5,9 +5,6 @@ TITLE="${1:-termtether}"; BODY="${2:-}"; PRIORITY="${3:-default}"; TAGS="${4:-ro
 # shellcheck source=termtether-product-dirs.sh
 . "$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)/termtether-product-dirs.sh"
 
-tt_env_get() {
-  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1
-}
 
 tt_source_dir() {
   local dir="$1" f v
@@ -75,7 +72,8 @@ tt_strip_urlish() {
 PUSH_BODY="${TT_PUSH_BODY:-$BODY}"
 PUSH_TITLE="$(tt_strip_urlish "$TITLE")"
 PUSH_BODY="$(tt_strip_urlish "$PUSH_BODY")"
-body_json="$(jq -nc --arg t "$PUSH_TITLE" --arg b "$PUSH_BODY" --arg w "$WIN" --argjson u "$urgent" '{title:$t,body:$b,win:$w,urgent:$u}')"
+body_json="$(jq -nc --arg t "$PUSH_TITLE" --arg b "$PUSH_BODY" --arg w "$WIN" --argjson u "$urgent" --arg q "${TT_PUSH_QUESTION:-}" \
+  '{title:$t,body:$b,win:$w,urgent:$u} + (if $q == "" then {} else {question:($q | split(" ") | {pane:.[0], id:.[1]})} end)')"
 
 for _dir in ${_TT_DIRS[@]+"${_TT_DIRS[@]}"}; do
   (

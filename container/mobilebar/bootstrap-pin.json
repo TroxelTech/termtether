@@ -6,22 +6,22 @@
         {
           "path": "/",
           "sha256": [
-            "7721545198dd770dea8417b5e68073c5814e2217067a9fa2af90a3dcc10540ae",
-            "ce87ae66f0ced532c54824fc42644a1f7a9ee8c54b62bd20a343b0d475858cb5"
+            "d95f59af49176e65d0922a1dce28adffc429c0d271e61ba19dd8607f3f765950",
+            "610ae6457c9912b8a7b53aad4c565f1003c750005e30d779de977fc4e6c27c16"
           ]
         },
         {
           "path": "/assets/bootstrap.js",
           "sha256": [
-            "fdc18f13d00588af1a71f5b1b250451b1a71f843f66dcabf1d5ddadd07930654",
-            "ee4e3decffd5c18c88a248030ca46eb052824c753cdb7a77c3783d1a9a3dd51e"
+            "1788c0aa4e2d98f9f01ae9be98ac767d500b784e99e5d8875f22fe5081945d2b",
+            "9e9f157d86b2eaa7dbebfd4b9d0904ed4511f29b3f2f35861e714012d914e7dd"
           ]
         },
         {
           "path": "/assets/sw.js",
           "sha256": [
-            "afadbb5c70e3a22b279568096354f2755f191740eaa2afc70a7389bc25bbc8d5",
-            "8a3f9df031573609a2d50ba60d8652bc806595ac565d8a6eb4f29a9ff8ad6892"
+            "303a1eaea45f66f3b7f6ecf8e78d3b065d37ca9ca95e24e8014a628262d4f683",
+            "afadbb5c70e3a22b279568096354f2755f191740eaa2afc70a7389bc25bbc8d5"
           ]
         }
       ]

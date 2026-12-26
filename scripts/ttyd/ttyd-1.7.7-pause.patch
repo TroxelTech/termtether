@@ -1,0 +1,118 @@
+termtether's patch to ttyd 1.7.7: PAUSE and RESUME work again, and a closed session's pty is drained.
+
+Applied by scripts/build-ttyd.mjs to the pinned ttyd 1.7.7 source before upstream's own scripts/cross-build.sh
+builds it. container/ttyd-pin.sh pins this file's SHA-256 and the binaries it gives. Server-side only: no
+protocol or client change.
+
+Root cause (a regression from upstream's 2021 pty refactor; 1.7.0 through 1.7.7 and main): pty_spawn() sets
+pty_process.paused to true and nothing ever clears it. pty_pause() returns early when paused is set, so a
+client's PAUSE never stops reading the pty, and pty_resume() starts a read whatever the client asked. The only
+pacing left is per chunk (read_cb stops reading, SERVER_WRITEABLE restarts it after the chunk is sent), so a
+client that sends PAUSE keeps getting output at full speed. The same cause is described in
+https://github.com/tsl0922/ttyd/issues/1614
+
+1. paused now says whether the pty is being read: read_cb and pty_pause set it, pty_resume clears it.
+2. Each session keeps client_paused (PAUSE sets it, RESUME clears it). SERVER_WRITEABLE, and the end of the
+   initial messages, restart reading only when the client has not paused. RESUME restarts reading itself
+   only when no callback will: after the initial messages, and with no chunk waiting to be sent.
+3. Once the WebSocket is closed, ttyd keeps reading the pty and discards it until EOF (the fix proposed in
+   that issue). Otherwise a child that writes on its way out, after a client paused or as the session
+   closes, blocks on a full pty, is never reaped, and its pty descriptors leak. With a pause that works,
+   that gets more likely, so it is fixed here too.
+
+diff --git a/src/protocol.c b/src/protocol.c
+index 53e65d4..68a66b6 100644
+--- a/src/protocol.c
++++ b/src/protocol.c
+@@ -82,6 +82,7 @@ static void process_read_cb(pty_process *process, pty_buf_t *buf, bool eof) {
+   pty_ctx_t *ctx = (pty_ctx_t *)process->ctx;
+   if (ctx->ws_closed) {
+     pty_buf_free(buf);
++    if (!eof) pty_resume(process);  // drain until EOF, so an exiting child never blocks on a full pty
+     return;
+   }
+ 
+@@ -254,7 +255,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+       if (!pss->initialized) {
+         if (pss->initial_cmd_index == sizeof(initial_cmds)) {
+           pss->initialized = true;
+-          pty_resume(pss->process);
++          if (!pss->client_paused) pty_resume(pss->process);
+           break;
+         }
+         if (send_initial_message(wsi, pss->initial_cmd_index) < 0) {
+@@ -276,7 +277,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+         wsi_output(wsi, pss->pty_buf);
+         pty_buf_free(pss->pty_buf);
+         pss->pty_buf = NULL;
+-        pty_resume(pss->process);
++        if (!pss->client_paused) pty_resume(pss->process);
+       }
+       break;
+ 
+@@ -320,10 +321,15 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+           pty_resize(pss->process);
+           break;
+         case PAUSE:
++          pss->client_paused = true;
+           pty_pause(pss->process);
+           break;
+         case RESUME:
+-          pty_resume(pss->process);
++          pss->client_paused = false;
++          // Reading restarts here only when nothing else will restart it: before the initial messages are
++          // sent, and while a chunk waits for WRITEABLE, that callback resumes (reading now would replace
++          // the waiting chunk with the next one).
++          if (pss->initialized && pss->pty_buf == NULL) pty_resume(pss->process);
+           break;
+         case JSON_DATA:
+           if (pss->process != NULL) break;
+@@ -373,7 +379,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+       if (pss->process != NULL) {
+         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;
+         if (process_running(pss->process)) {
+-          pty_pause(pss->process);
++          pty_resume(pss->process);
+           lwsl_notice("killing process, pid: %d\n", pss->process->pid);
+           pty_kill(pss->process, server->sig_code);
+         }
+diff --git a/src/pty.c b/src/pty.c
+index 01e9d6b..618f297 100644
+--- a/src/pty.c
++++ b/src/pty.c
+@@ -63,6 +63,7 @@ void pty_buf_free(pty_buf_t *buf) {
+ static void read_cb(uv_stream_t *stream, ssize_t n, const uv_buf_t *buf) {
+   uv_read_stop(stream);
+   pty_process *process = (pty_process *) stream->data;
++  process->paused = true;
+   if (n <= 0) {
+     if (n == UV_ENOBUFS || n == 0) return;
+     process->read_cb(process, NULL, true);
+@@ -123,6 +124,7 @@ void pty_pause(pty_process *process) {
+   if (process == NULL) return;
+   if (process->paused) return;
+   uv_read_stop((uv_stream_t *) process->out);
++  process->paused = true;
+ }
+ 
+ void pty_resume(pty_process *process) {
+@@ -130,6 +132,7 @@ void pty_resume(pty_process *process) {
+   if (!process->paused) return;
+   process->out->data = process;
+   uv_read_start((uv_stream_t *) process->out, alloc_cb, read_cb);
++  process->paused = false;
+ }
+ 
+ int pty_write(pty_process *process, pty_buf_t *buf) {
+diff --git a/src/server.h b/src/server.h
+index e13d632..abe262d 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -52,6 +52,7 @@ struct pss_tty {
+ 
+   pty_process *process;
+   pty_buf_t *pty_buf;
++  bool client_paused;  // the client sent PAUSE and no RESUME since
+ 
+   int lws_close_status;
+ };

@@ -31,6 +31,7 @@ export const FALLBACK_ROUTES = Object.freeze([
   ['POST', '/__termtether/collab/channels'],
   ['POST', '/__termtether/collab/close'],
   ['POST', '/__termtether/collab/people'],
+  ['POST', '/__termtether/chat-read'],
   ['GET', '/__termtether/share'],
   ['POST', '/__termtether/share'],
   ['POST', '/__termtether/revoke-all'],

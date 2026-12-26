@@ -1,5 +1,5 @@
 import { foldIdentity } from './ident-fold.mjs';
-import { pinnedIdentity, describePinned } from './owner-tofu.mjs';
+import { pinnedIdentity, describePinned, ownerChangeWarning } from './owner-tofu.mjs';
 import { showUntrusted as shown } from './untrusted-text.mjs';
 
 const EMAIL_RE = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
@@ -48,24 +48,26 @@ export function ownerRequest({ flag, env, current, linked = false, enrolled = fa
   return { value: e, source: 'TT_OWNER' };
 }
 
-export function ownerHintStep({ hint, req = { value: '', source: '' }, current = '', rec = null, tty = false, cliName = 'termtether', handle = '' } = {}) {
-  if ((req && req.value) || !isEmail(hint)) return { action: 'use', owner: req };
-  if (pinnedIdentity(current, rec).ids.size) return { action: 'use', owner: { value: String(hint), source: 'owner_hint' } };
-  const owner = { value: String(hint), source: '--owner' };
-  const h = shown(handle);
-  const who = shown(owner.value);
-  if (tty) {
-    return { action: 'ask', question: `  Set up this machine as TermTether box ${h}.\n  Only ${who} will be able to open it through TermTether (local and SSH logins are not changed). Continue? [y/N] `, yes: owner, lines: [
-      '  Not enrolled. Nothing was changed.',
-      `  Enroll later:  ${cliName} enroll --session   (or name the owner: --owner you@example.com)`,
-    ] };
+export function ownerHintStep({ hint, req = { value: '', source: '' }, cliName = 'termtether', handle = '' } = {}) {
+  if (!isEmail(hint)) return { action: 'use', owner: req };
+  if (req && req.value) {
+    const a = normalizeOwner(req.value), b = normalizeOwner(String(hint));
+    if (a.ok && b.ok && a.pin !== b.pin) {
+      return { action: 'refuse', lines: [
+        `\n✗ enroll REFUSED: --owner names ${shown(req.value)}, but this setup command for ${shown(handle)} was made by ${shown(hint)}.`,
+        '  Only the account that made a setup command can approve it. Nothing was changed, and the setup session is kept.',
+        `  Run:  ${cliName} enroll --session`,
+      ] };
+    }
+    return { action: 'use', owner: req };
   }
-  return { action: 'refuse', lines: [
-    `\n✗ enroll needs an owner: nobody is at a terminal here to confirm who will own ${h}.`,
-    `  The setup command names ${who}. Only that account would be able to sign in.`,
-    `  If that is right, run:  ${cliName} enroll --session --owner ${who}`,
-    '  Nothing on this box was changed, and the setup session is kept.',
-  ] };
+  return { action: 'use', owner: { value: String(hint), source: 'owner_hint' } };
+}
+
+export function madeByLine(hint) {
+  return isEmail(hint)
+    ? `  This setup command was made by ${shown(hint)}. Only that GitHub account can approve it.`
+    : '  Only the GitHub account that made this setup command can approve it.';
 }
 
 export const hintYes = (answer) => /^(y|yes)$/i.test(String(answer == null ? '' : answer).trim());
@@ -78,11 +80,11 @@ function ownerFlagLines({ reason, raw, source, cliName, handle }) {
   return [head, '  Nothing on this box was changed.', `  Run:  ${cliName} login ${handle} --owner you@example.com`];
 }
 
-export function decideClaim({ current = '', rec = null, owner = { value: '', source: '' }, accept = false, tty = false, enrolled = false, cliName = 'termtether', handle = '' } = {}) {
+export function decideClaim({ current = '', rec = null, owner = { value: '', source: '' }, accept = false, tty = false, enrolled = false, cliName = 'termtether', handle = '', guests = null } = {}) {
   const p = pinnedIdentity(current, rec);
   const linkedId = rec && Number.isSafeInteger(rec.github_id) && rec.github_id > 0 ? `github:${rec.github_id}` : '';
   const P = p.current || linkedId;
-  const base = { action: 'claim', pin: '', changeFrom: '', accepts: [], write: '', writeApprover: false, confirmAfter: false, dropLink: false, changed: false, pinned: p, backfill: false };
+  const base = { action: 'claim', pin: '', changeFrom: '', accepts: [], write: '', writeApprover: false, announceAfter: false, dropLink: false, changed: false, pinned: p, backfill: false };
   const claim = (extra) => ({ ...base, ...extra });
   if (owner && owner.value) {
     const n = normalizeOwner(owner.value);
@@ -95,6 +97,7 @@ export function decideClaim({ current = '', rec = null, owner = { value: '', sou
     // SAFETY: --accept-new-owner confirms only an owner a person typed; infra's owner_hint always meets the question.
     const hinted = owner.source === 'owner_hint';
     if (accept && !hinted) return change;
+    const warn = ownerChangeWarning({ pinned: p, incoming: X, guests, cliName });
     const lines = [
       hinted
         ? '\n✗ enroll REFUSED: the setup command names a different owner than the one pinned on this box.'
@@ -102,12 +105,13 @@ export function decideClaim({ current = '', rec = null, owner = { value: '', sou
       `    pinned owner:  ${describePinned(p)}`,
       `    new owner:     ${shown(X)}`,
       '  Nothing on this box was changed, and TermTether was not contacted.',
+      ...warn,
       ...(hinted && accept ? ['  --accept-new-owner only confirms an owner named with --owner, not the one the setup command names.'] : []),
       hinted
         ? `  If the owner really is changing, confirm it on this box:  ${cliName} enroll --session --owner ${shown(addr(X))} --accept-new-owner`
         : `  If the owner really is changing, confirm it on this box:  ${cliName} login ${handle} --owner ${addr(X)} --accept-new-owner`,
     ];
-    if (tty) return { action: 'ask', question: `  Replace the pinned owner ${describePinned(p)} with ${shown(X)}? [y/N] `, yes: change, lines };
+    if (tty) return { action: 'ask', question: [...warn, `  Replace the pinned owner ${describePinned(p)} with ${shown(X)}? [y/N] `].join('\n'), yes: change, lines };
     return { action: 'refuse', lines };
   }
   if (p.ids.size) {
@@ -122,7 +126,7 @@ export function decideClaim({ current = '', rec = null, owner = { value: '', sou
     }
     return claim({ accepts: emails, writeApprover: !p.current });
   }
-  if (tty) return claim({ confirmAfter: true, writeApprover: true, backfill: !enrolled });
+  if (tty) return claim({ announceAfter: true, writeApprover: true, backfill: !enrolled });
   return { action: 'probe', lines: [
     `\n✗ login needs an owner: nobody is at a terminal here to confirm who approves ${handle}.`,
     `  Name the account that should own ${handle} and run:`,
@@ -205,16 +209,9 @@ export function approverVerdict(claim, approverRaw, { handle = '' } = {}) {
   return { ok: true, approver: a, pin: claim.writeApprover ? a : claim.write };
 }
 
-export function confirmQuestion(approver, handle) {
-  return `  Approved by ${shown(approver)} — make this the owner of ${handle}? [y/N] `;
-}
-
-export function notConfirmedLines(handle, cliName = 'termtether') {
-  return [
-    `\n✗ nothing was saved: ${handle} is not enrolled on this box (the owner was not confirmed).`,
-    `  Approving made a new enrolment for "${handle}", so a previous box for it (if any) was superseded.`,
-    `  Run \`${cliName} login ${handle}\` again, or \`${cliName} login ${handle} --owner you@example.com\`.`,
-  ];
+export function approvedLine(approver, handle) {
+  const who = String(approver == null ? '' : approver).replace(/^email:/i, '');
+  return `  Approved by ${shown(who)} — ${shown(handle)} is now owned by the GitHub account with email ${shown(who)}.`;
 }
 
 // SAFETY: With --owner given, a legacy authorization naming anyone else is refused before anything is written.

@@ -6,6 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import http from 'node:http';
+import '../scratch-home.mjs';
 import { createLocalHandler, startLocalServer, startLocalListeners, startLocalModeFromConfig, bindFailureText, cookieNameFor, LOOPBACK_HOSTS, TOKEN_HEADER, MAX_OFFER_BODY, OFFER_PATH, HEADERS_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from './local-server.mjs';
 import { ensureToken, mintCode, proofFor, writeLocalState, readLocalState, readToken, rotateToken, deleteSecrets, mintSession, checkSession, newLocalName, SESSION_TTL_MS } from './local-mode.mjs';
 import { probeListener } from './local-cli.mjs';
@@ -147,10 +148,13 @@ test('claim 3: a code redeems once for a session cookie, never the token; expire
   });
 });
 
-test('claim 3: an oversized redeem body is dropped', async () => {
+test('claim 3: an oversized redeem body is refused 413 and mints no session, even with a valid code', async () => {
   await withServer(async ({ base, dir }) => {
     const c = mintCode(dir);
-    await assert.rejects(hf(`${base}/__local/redeem`, { method: 'POST', body: JSON.stringify({ code: c, pad: 'x'.repeat(4096) }) }));
+    const r = await hf(`${base}/__local/redeem`, { method: 'POST', body: JSON.stringify({ code: c, pad: 'x'.repeat(4096) }) });
+    assert.equal(r.status, 413);
+    assert.deepEqual(await r.json(), { ok: false, error: 'body-too-large' });
+    assert.equal(r.headers.get('set-cookie'), null);
   });
 });
 

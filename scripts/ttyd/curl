@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+src="${TT_BUILD_SRC:-/src}"
+for url do :; done
+case "${url:-}" in http://*|https://*) ;; *) echo "curl (termtether build shim): no URL in: $*" >&2; exit 2 ;; esac
+line="$(awk -v u="$url" '$1 == u { print $2, $3 }' "$src/sources.lst")"
+if [ -z "$line" ]; then echo "curl (termtether build shim): $url is not a pinned source" >&2; exit 22; fi
+file="$src/${line% *}"; want="${line#* }"
+got="$(sha256sum "$file" | cut -d' ' -f1)"
+if [ "$got" != "$want" ]; then echo "curl (termtether build shim): $file is $got, pinned $want" >&2; exit 22; fi
+exec cat "$file"

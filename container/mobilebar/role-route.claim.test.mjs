@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import '../scratch-home.mjs';
 import { ownerOnlyRefused, OWNER_ONLY_BODY, RELAYED_NO_CALLER, requestIsOwner, requestRole, READ_ONLY_BODY } from './owner-guard.mjs';
 import { createRoleRoute } from './role-route.mjs';
 import { isOwnerOnly, classify, methodAllowed, CALLER, readOnlyAllowed } from './route-policy.mjs';

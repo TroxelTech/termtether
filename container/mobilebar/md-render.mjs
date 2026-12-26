@@ -11,22 +11,24 @@ export function createMdRenderer(o) {
   const waitMs = Math.max(opt.waitMs || MD_RENDER_WAIT_MS, timeoutMs);
   const poolSize = opt.poolSize || 2, maxQueue = opt.maxQueue == null ? 16 : opt.maxQueue, idleMs = opt.idleMs || 60000;
   const spin = opt.spinForTest === true || (typeof opt.spinForTest === 'string' && opt.spinForTest) || false;
+  const startDelay = opt.startDelayForTest > 0 ? Number(opt.startDelayForTest) : 0;
   const idle = [], queue = [];
   let live = 0, closed = false;
   const stats = { spawned: 0, terminated: 0, timeouts: 0 };
 
   function spawn() {
     const w = new Worker(new URL(import.meta.url), {
-      workerData: { ttMdRender: true, spin },
+      workerData: { ttMdRender: true, spin, startDelay },
       resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32 },
     });
     live++; stats.spawned++;
     w.job = null; w.idleTimer = null; w.dead = false; w.ready = false;
     w.readyP = new Promise((r) => { w.onReady = r; });
+    w.startTimer = setTimeout(() => { if (!w.ready) kill(w); }, idleMs); w.startTimer.unref();
     const gone = (reason) => {
       if (w.dead) return;
       w.dead = true; live--;
-      clearTimeout(w.idleTimer);
+      clearTimeout(w.idleTimer); clearTimeout(w.startTimer);
       w.onReady(false);
       const k = idle.indexOf(w); if (k >= 0) idle.splice(k, 1);
       const job = w.job; w.job = null;
@@ -36,9 +38,9 @@ export function createMdRenderer(o) {
     w.gone = gone;
     w.on('message', (m) => {
       if (m && m.ready) {
-        w.ready = true; w.onReady(true);
+        w.ready = true; w.onReady(true); clearTimeout(w.startTimer);
         w.unref();
-        if (w.job) startClock(w.job);
+        if (w.job) send(w);
         return;
       }
       const job = w.job;
@@ -96,9 +98,13 @@ export function createMdRenderer(o) {
       const job = queue.shift();
       if (job.done) { park(w); continue; }
       w.job = job; job.worker = w;
-      try { w.postMessage({ text: job.text }); } catch (e) { w.job = null; finish(job, { ok: false, reason: 'error' }); kill(w); continue; }
-      if (w.ready) startClock(job);
+      if (w.ready) send(w);
     }
+  }
+  function send(w) {
+    const job = w.job;
+    try { w.postMessage({ text: job.text }); } catch (e) { w.job = null; finish(job, { ok: false, reason: 'error' }); kill(w); return; }
+    startClock(job);
   }
 
   function render(text) {
@@ -111,7 +117,8 @@ export function createMdRenderer(o) {
         stats.timeouts++;
         const w = job.worker && job.worker.job === job ? job.worker : null;
         finish(job, { ok: false, reason: 'wait' });
-        if (w) kill(w);
+        if (w && w.ready) kill(w);
+        else if (w) { w.job = null; job.worker = null; park(w); pump(); }
         else { const k = queue.indexOf(job); if (k >= 0) queue.splice(k, 1); }
       }, waitMs);
       queue.push(job);
@@ -146,5 +153,6 @@ if (!isMainThread && workerData && workerData.ttMdRender) {
     try { html = renderMarkdown(m && m.text); } catch (e) { html = null; }
     parentPort.postMessage({ html });
   });
-  parentPort.postMessage({ ready: true });
+  const ready = () => parentPort.postMessage({ ready: true });
+  if (workerData.startDelay > 0) setTimeout(ready, workerData.startDelay); else ready();
 }

@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import { join } from 'node:path';
@@ -21,7 +21,9 @@ const TMUX_TOOLS = Object.freeze(['tmux_info', 'tmux_set_option']);
 const TMUX_SET = new Set(TMUX_TOOLS);
 const PEOPLE_TOOLS = Object.freeze(['list_people', 'lookup_person', 'untrust_person', 'refuse_request']);
 const PEOPLE_SET = new Set(PEOPLE_TOOLS);
-const OWNER_GATED = (n) => OWNER_SET.has(n) || STATE_SET.has(n) || TMUX_SET.has(n) || PEOPLE_SET.has(n);
+const CHAT_TOOLS = Object.freeze(['chat_read']);
+const CHAT_SET = new Set(CHAT_TOOLS);
+const OWNER_GATED = (n) => OWNER_SET.has(n) || STATE_SET.has(n) || TMUX_SET.has(n) || PEOPLE_SET.has(n) || CHAT_SET.has(n);
 
 let detector = undefined;
 
@@ -88,51 +90,6 @@ export function parseSsUnix(text) {
   return rows;
 }
 
-export function ssSafePath(path) {
-  return typeof path === 'string' && path !== '' && !/[\s\u0000-\u001f\u007f]/.test(path);
-}
-
-async function inodeOf(fd, readlink) {
-  let text = '';
-  try { text = String(await readlink(`/proc/self/fd/${fd}`)); } catch { return ''; }
-  const m = /^socket:\[(\d+)\]$/.exec(text);
-  return m ? m[1] : '';
-}
-
-async function holdsInode(pid, inode, procRoot, readdir, readlink) {
-  const id = String(pid);
-  if (!/^[1-9]\d*$/.test(id) || !/^\d+$/.test(String(inode))) return false;
-  let fds;
-  try { fds = await readdir(`${procRoot}/${id}/fd`); } catch { return false; }
-  if (!Array.isArray(fds)) return false;
-  for (const fd of fds) {
-    if (!/^\d+$/.test(String(fd))) continue;
-    try {
-      if (String(await readlink(`${procRoot}/${id}/fd/${fd}`)) === `socket:[${inode}]`) return true;
-    } catch { /* empty */ }
-  }
-  return false;
-}
-
-export async function findPeerPid({ peerInode, ssPid, hintPid, procRoot, readdir, readlink }) {
-  if (!/^\d+$/.test(String(peerInode || ''))) return null;
-  const tryPid = async (pid) => ((await holdsInode(pid, peerInode, procRoot, readdir, readlink)) ? Number(pid) : null);
-  const fromSs = await tryPid(ssPid);
-  if (fromSs) return fromSs;
-  const fromHint = hintPid !== ssPid ? await tryPid(hintPid) : null;
-  if (fromHint) return fromHint;
-  let names;
-  try { names = await readdir(procRoot); } catch { return null; }
-  if (!Array.isArray(names)) return null;
-  for (const name of names) {
-    if (!/^[1-9]\d*$/.test(String(name))) continue;
-    if (Number(name) === ssPid || Number(name) === hintPid) continue;
-    const found = await tryPid(name);
-    if (found) return found;
-  }
-  return null;
-}
-
 export const SS_MAX_BYTES = 16 * 1024 * 1024;
 export const SS_TIMEOUT_MS = 2000;
 
@@ -170,43 +127,6 @@ export function createPeerQueue({ max = PEER_QUEUE_MAX } = {}) {
   };
 }
 
-export async function linuxPeerCred({ fd, hintPid, socketPath, deps = {} } = {}) {
-  const readlink = deps.readlink || nodeFs.promises.readlink;
-  const readdir = deps.readdir || nodeFs.promises.readdir;
-  const readProc = deps.readProc || ((pid) => readProcLinux(pid, deps.procRoot || '/proc', deps.fs || nodeFs));
-  const spawn = deps.spawn || ((args) => runSsAsync(args));
-  if (!Number.isInteger(fd) || fd < 0) return { unverifiable: true, reason: 'fd' };
-  if (socketPath !== undefined && !ssSafePath(socketPath)) return { unverifiable: true, reason: 'socket-path' };
-  const inode = await inodeOf(fd, readlink);
-  if (!inode) return { unverifiable: true, reason: 'inode' };
-  let ss;
-  try { ss = await spawn(['-x', '-n', '-p', '-H']); } catch { return { unverifiable: true, reason: 'ss' }; }
-  if (!ss || ss.error || ss.status !== 0 || typeof ss.stdout !== 'string') {
-    return { unverifiable: true, reason: 'ss' };
-  }
-  const rows = parseSsUnix(ss.stdout);
-  const pair = (r) => r.netid === 'u_str' && r.state === 'ESTAB';
-  const ours = rows.filter((r) => r.local === inode);
-  if (ours.length !== 1 || !pair(ours[0]) || !/^[1-9]\d*$/.test(ours[0].peer) || ours[0].peer === inode) {
-    return { unverifiable: true, reason: 'peer' };
-  }
-  const peers = rows.filter((r) => r.local === ours[0].peer);
-  if (peers.length !== 1 || !pair(peers[0]) || peers[0].peer !== inode) return { unverifiable: true, reason: 'peer' };
-  const peerRow = peers[0];
-  const pid = await findPeerPid({
-    peerInode: peerRow.local,
-    ssPid: peerRow.pid,
-    hintPid,
-    procRoot: deps.procRoot || '/proc',
-    readdir,
-    readlink,
-  });
-  if (!pid) return { unverifiable: true, reason: 'peer' };
-  const proc = readProc(pid);
-  if (!proc || !Number.isSafeInteger(proc.uid)) return { unverifiable: true, reason: 'uid' };
-  return { pid, uid: proc.uid, realUid: Number.isSafeInteger(proc.realUid) ? proc.realUid : proc.uid };
-}
-
 const PEER_CRED_LINE = /^pid=([1-9]\d{0,9}) uid=(\d{1,10}) ruid=(\d{1,10})\n$/;
 
 export function parsePeerCred(text) {
@@ -234,29 +154,56 @@ export function peerCredHelperPath({ helper, env = process.env } = {}) {
   return fileURLToPath(new URL('./box-mcp-peercred', import.meta.url));
 }
 
-export function darwinPeerCred({ fd, helper, deps = {} } = {}) {
-  const exists = deps.existsSync || nodeFs.existsSync;
-  if (!helperOk(helper) || !exists(helper)) return { unverifiable: true, reason: 'helper' };
-  if (!Number.isInteger(fd) || fd < 0) return { unverifiable: true, reason: 'fd' };
-  const spawn = deps.spawn || ((bin, args, opt) => spawnSync(bin, args, opt));
-  let out;
-  try {
-    out = spawn(helper, ['3'], {
-      encoding: 'utf8',
-      timeout: 2000,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe', fd],
-      windowsHide: true,
+export function peerCredHelperState(helper, fs = nodeFs) {
+  if (!helperOk(helper)) return 'missing';
+  let st;
+  try { st = fs.statSync(helper); } catch { return 'missing'; }
+  if (!st.isFile()) return 'not-executable';
+  try { fs.accessSync(helper, nodeFs.constants.X_OK); } catch { return 'not-executable'; }
+  return 'ok';
+}
+
+export function peerCredHelperPresent(helper, fs = nodeFs) {
+  return peerCredHelperState(helper, fs) === 'ok';
+}
+
+export const PEERCRED_TIMEOUT_MS = 2000;
+const PEERCRED_MAX_OUT = 256;
+
+export function helperPeerCred({ sock, helper, deps = {} } = {}) {
+  const fail = Object.freeze({ unverifiable: true, reason: 'helper' });
+  if (!peerCredHelperPresent(helper, deps.fs)) return Promise.resolve(fail);
+  if (!sock || typeof sock.isPaused !== 'function' || sock.destroyed) return Promise.resolve({ unverifiable: true, reason: 'closed' });
+  const run = deps.spawn || spawn;
+  const timeoutMs = Number.isSafeInteger(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : PEERCRED_TIMEOUT_MS;
+  const wasFlowing = !sock.isPaused();
+  return new Promise((resolve) => {
+    let child = null;
+    let timer = null;
+    let out = '';
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (wasFlowing && !sock.destroyed) sock.resume();
+      resolve(result);
+    };
+    try {
+      child = run(helper, ['3'], { stdio: ['ignore', 'pipe', 'ignore', sock], shell: false, windowsHide: true });
+    } catch {
+      finish(fail);
+      return;
+    }
+    timer = setTimeout(() => { child.kill('SIGKILL'); finish(fail); }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (out.length > PEERCRED_MAX_OUT) { child.kill('SIGKILL'); finish(fail); }
     });
-  } catch {
-    return { unverifiable: true, reason: 'helper' };
-  }
-  if (!out || out.error || out.status !== 0 || typeof out.stdout !== 'string') {
-    return { unverifiable: true, reason: 'helper' };
-  }
-  const parsed = parsePeerCred(out.stdout);
-  if (!parsed) return { unverifiable: true, reason: 'helper' };
-  return parsed;
+    child.on('error', () => finish(fail));
+    child.on('close', (code) => finish(code === 0 ? (parsePeerCred(out) || fail) : fail));
+  });
 }
 
 const PS_PROC_LINE = /^(\d+)\s+(\d+)\s+(\d+)$/;
@@ -293,22 +240,15 @@ export function readProcDarwin(pid, deps = {}) {
   return parsePsProc(out.stdout);
 }
 
-export function peerOfSocket(sock, opt = {}) {
+export async function peerOfSocket(sock, opt = {}) {
   if (typeof opt.peerCred === 'function') {
-    try { return opt.peerCred(sock) || { unverifiable: true, reason: 'peer' }; }
+    try { return (await opt.peerCred(sock)) || { unverifiable: true, reason: 'peer' }; }
     catch { return { unverifiable: true, reason: 'peer' }; }
   }
   const platform = opt.platform || process.platform;
-  const fd = sock && sock._handle ? sock._handle.fd : null;
-  if (platform === 'linux') {
-    const hintPid = Number.isSafeInteger(opt.hintPid) ? opt.hintPid : null;
-    return linuxPeerCred({ fd, hintPid, socketPath: opt.socketPath, deps: opt.deps });
-  }
-  if (platform === 'darwin') {
-    const helper = peerCredHelperPath({ helper: opt.helper, env: opt.env });
-    return darwinPeerCred({ fd, helper, deps: opt.deps || {} });
-  }
-  return { unverifiable: true, reason: 'platform' };
+  if (platform !== 'linux' && platform !== 'darwin') return { unverifiable: true, reason: 'platform' };
+  const helper = peerCredHelperPath({ helper: opt.helper, env: opt.env });
+  return helperPeerCred({ sock, helper, deps: opt.deps || {} });
 }
 
 function panePidOf(v) {
@@ -358,6 +298,7 @@ function withTimeout(p, ms) {
 }
 
 const paneTableLoads = new WeakMap();
+export const PANE_TABLE_TRIES_MS = Object.freeze([1500, 3000]);
 
 async function loadPaneTableOnce(opt) {
   try {
@@ -368,15 +309,15 @@ async function loadPaneTableOnce(opt) {
   let token = '';
   try { token = typeof opt.readToken === 'function' ? String(opt.readToken() || '') : ''; } catch { token = ''; }
   if (!token || !opt.proxy || typeof opt.proxy.call !== 'function') return { known: false, panes: [] };
-  try {
-    const result = await withTimeout(opt.proxy.call('GET', '/__termtether/panes'), 1500);
-    if (!result || result.status !== 200 || !result.json || !Array.isArray(result.json.panes)) {
-      return { known: false, panes: [] };
-    }
-    return { known: true, panes: normalizePanes(result.json.panes) };
-  } catch {
-    return { known: false, panes: [] };
+  for (const ms of PANE_TABLE_TRIES_MS) {
+    try {
+      const result = await withTimeout(opt.proxy.call('GET', '/__termtether/panes?lite=1'), ms);
+      if (result && result.status === 200 && result.json && Array.isArray(result.json.panes)) {
+        return { known: true, panes: normalizePanes(result.json.panes) };
+      }
+    } catch { /* empty */ }
   }
+  return { known: false, panes: [] };
 }
 
 export function loadPaneTable(opt = {}) {
@@ -529,6 +470,7 @@ export function attachCodexCaller(caller, info, detect) {
     agent: agent.agent,
     agentKnown: agent.known,
     reason: '',
+    viaDaemon: true,
   };
 }
 
@@ -740,6 +682,7 @@ export function gatedTools(scope) {
   for (const name of STATE_TOOLS) if (mayRequest(scope, name)) out.push(name);
   for (const name of TMUX_TOOLS) if (mayRequest(scope, name)) out.push(name);
   for (const name of PEOPLE_TOOLS) if (mayRequest(scope, name)) out.push(name);
+  for (const name of CHAT_TOOLS) if (mayRequest(scope, name)) out.push(name);
   return out;
 }
 

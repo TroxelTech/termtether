@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, mkdirSync, renameSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { HOME } from './config.mjs';
 import { readJsonBody } from './http-util.mjs';
 import { SEC_HEADERS } from './bundle.mjs';
@@ -23,7 +24,7 @@ export function serveTmuxConf(req, res) {
     return j(200, { ok: true, path: '~/.tmux.conf', platform, text, hasNotify: hasNotifyHooks(text) });
   }
   if (req.method !== 'POST') return j(405, { ok: false, error: 'POST required' });
-  return readJsonBody(req, (m) => {
+  return readJsonBody(req, res, (m) => {
     const op = String((m && m.op) || '');
     const source = (cb) => tmuxRun(['source-file', file], (err) => cb(!err));
     if (op === 'reload') {
@@ -34,6 +35,12 @@ export function serveTmuxConf(req, res) {
       let plan; try { plan = restorePlan({ platform, home: HOME, notifyBin, existing, settingsBody: tmuxSettingsBody(settingsRows(), { platform }) }); }
       catch (e) { return j(500, { ok: false, error: String((e && e.message) || e) }, done); }
       try {
+        for (const f of plan.shared) {
+          mkdirSync(dirname(f.path), { recursive: true });
+          const tmp = `${f.path}.tt-${process.pid}`;
+          writeFileSync(tmp, f.text);
+          renameSync(tmp, f.path);
+        }
         if (plan.backupExisting) writeFileSync(plan.backup, existing);
         writeFileSync(plan.path, plan.text);
         try { chmodSync(plan.path, 0o644); } catch (e) {}

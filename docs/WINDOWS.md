@@ -40,9 +40,9 @@ TermTether installs as a normal user, not root, as on Linux.
 
 WSL stops its VM, and your box with it, shortly after the last Windows program using WSL exits. The Windows
 installer sets up a keep-alive task for you ([below](#keep-alive-task)). If you installed from inside the distro
-with the Linux installer, there is no task: **keep a Windows terminal open on this distro** (for example a Windows
-Terminal tab running `wsl -d <distro>`). The installer's summary notes that no keep-alive task is set up, and
-`termtether doctor` reports it too.
+with the Linux installer, there is no task. Add it with [`-Repair`](#repair-and-uninstall), or **keep a Windows
+terminal open on this distro** (for example a Windows Terminal tab running `wsl -d <distro>`). The installer's
+summary says when no keep-alive task is set up, and `termtether doctor` reports it and offers the repair.
 
 ### WSL 1
 
@@ -60,7 +60,7 @@ Inside WSL, `termtether doctor` adds a **checking WSL…** section:
 | systemd | not PID 1 | offers to add `[boot] systemd=true` to `/etc/wsl.conf`, then tells you to run `wsl --shutdown` in Windows |
 | Install location | home or install under `/mnt/<drive>` | prints the reinstall steps |
 | WSL interop | off | offers to add `[interop] enabled=true` to `/etc/wsl.conf`, then tells you to run `wsl --terminate <distro>` in Windows |
-| Keep-alive task | missing or disabled (checking needs interop) | says so, and to keep a Windows terminal open on this distro. It cannot repair the task |
+| Keep-alive task | missing or disabled (checking needs interop) | offers to run `install.ps1 -Repair` in Windows PowerShell, which registers the task again. When the task is fine, says whether it starts with Windows or at logon |
 | Clock | more than 30 s off, usually after sleep | offers `sudo hwclock -s`; or run `w32tm /resync` in Windows |
 | Networking | NAT (the default) | a note only |
 
@@ -68,7 +68,8 @@ Every fix shows the exact command and runs only after your yes.
 
 ## Known limits
 
-- **Sleep, hibernate and Windows Update restarts take the box offline.** It comes back once WSL is running again.
+- **Sleep, hibernate and Windows Update restarts take the box offline.** After a restart it comes back when you log
+  on, or when Windows starts if you chose [start at boot](#keep-alive-task).
 - **Networking**: in WSL's default NAT mode, devices on your LAN cannot reach the box directly, so connections go
   through STUN/TURN as from any NAT. Mirrored networking (Windows 11 22H2+, a global WSL setting in
   `%UserProfile%\.wslconfig`) allows direct LAN connections.
@@ -107,6 +108,25 @@ tab. Paste the line into a normal (not admin) PowerShell window. It has the form
 `install.ps1` from that channel's release. The setup ticket travels in an environment variable, never in the URL,
 and is redeemed only by the Linux installer inside WSL. The script removes it from its own process at once.
 `irm | iex` is not subject to the PowerShell execution policy, so nothing asks you to change it.
+
+PowerShell saves every line you paste to your history file (PSReadLine's `ConsoleHost_history.txt` in your
+profile) before the script starts, so a line that holds the ticket leaves it there until the ticket expires or is
+used. Where the dashboard offers it, the Windows tab gives a line with `$env:TT_ENROLL='ask'` instead, and a
+second **Copy ticket** button. The script then asks for the ticket in a hidden prompt (`Read-Host -AsSecureString`):
+paste it there and press Enter. Nothing you paste there reaches the history file, a transcript, the log or an
+error message.
+
+- The ticket gets the same format check as one given in `TT_ENROLL`. A value of the wrong shape is not shown; the
+  prompt asks again, and after three tries setup stops with nothing changed.
+- Pressing Enter on an empty prompt cancels setup with nothing changed. If a saved setup is waiting after the
+  WSL restart, it stays, and the message gives the `irm https://<base>/install.ps1 | iex` line that continues it.
+- Without an interactive console (input redirected, a scheduled job) it does not wait: it stops with a message
+  that it needs a PowerShell window.
+- `-Repair` and `-Uninstall` need no ticket and never ask.
+- A line with the ticket itself in `TT_ENROLL` keeps working as before. An `install.ps1` older than this
+  change stops on `'ask'` with "does not look like a setup ticket" and changes nothing.
+- A copied ticket can stay in Windows clipboard history (Win+V) and, if it is on, the cloud clipboard. Clear it
+  there after setup (Win+V, then Clear all), or paste it only at the hidden prompt.
 
 To verify `install.ps1`, use the `server-v<version>` GitHub Release of the public TermTether repository, the
 repository this source comes from. Each release lists `install.ps1` among its assets and in its `SHA256SUMS`:
@@ -156,19 +176,30 @@ It shows one summary of every change before applying any of it, and asks once:
 `install.ps1` carries its keep-alive code (a generated copy of `install/wsl-keepalive.ps1`), so the dashboard's
 one-line `irm … | iex` and a single downloaded file both register the task. It is:
 
-- Name: `\TermTether\KeepAlive-<distro>`, for the distro you chose.
+- Name: `\TermTether\KeepAlive-<distro>-<SID>`, for the distro you chose and your Windows account (its SID, which
+  `whoami /user` shows), because all Windows accounts on a PC share the task names. The installer never changes
+  another account's task. Older releases left the SID out; the next install or `-Repair` replaces such a task.
 - Runs: a hidden PowerShell loop. It starts System32 `wsl.exe -d <distro> --exec /bin/sleep infinity` for only
   that distro, and about a minute after that `wsl.exe` exits (`wsl --shutdown` or `wsl --terminate`) it starts it
-  again. When `wsl.exe` exits, the loop writes that exit code to a file. At logon the loop is System32
+  again. At logon the loop is System32
   `conhost.exe --headless` around System32 `powershell.exe`, so no window shows. At boot it is System32
   `powershell.exe` directly, because that task has no desktop.
-- When: at your logon. Optionally also at boot, "whether you are logged on or not" (logon type S4U, so no password
-  is stored; registering it needs admin). If `wsl.exe` exits while that loop is still running, or Windows cannot
-  keep the task running at boot, the installer registers it for logon only and tells you so.
+- When: at your logon. If you say yes to the installer's question (default No), also at boot, before anyone logs on
+  (logon type S4U, so no password is stored). Only that choice needs admin: a separate window registers the task,
+  and it never sees your ticket. That window only registers or removes the task. [`-Repair -AtBoot`](#repair-and-uninstall)
+  turns it on later and `-Repair -NoAtBoot` turns it off. The window stays open for up to a
+  minute to check the new task. If `wsl.exe` exits within 30 seconds while the admin window checks it, or Windows
+  cannot keep the task running, the installer registers it for logon only and tells you so.
+- What start at boot means for a locked or stolen PC: your signed-in devices can use the box while the PC is locked
+  or nobody is logged on. If the PC is stolen and turned on, the box starts too, without your Windows password.
+  BitLocker with a startup PIN stops the PC before that point. If you lose a PC, remove its box from your account in
+  the dashboard.
 - The loop is what brings the distro back. Task Scheduler is also asked to restart the task every minute (up to
   999 times) and to repeat the trigger every minute, but a clean `wsl.exe` exit is not a failure it restarts, and
   the repetition does not run until the logon or boot trigger itself has fired. The task has no time limit and
   keeps running on battery.
+- One exception at boot: if the first `wsl.exe` exits within 30 seconds, the task ends, and the trigger's one-minute
+  repetition starts it again.
 - It holds no ticket, token or password.
 
 ### Repair and uninstall
@@ -183,9 +214,15 @@ Run these in PowerShell; neither needs a ticket:
 - **`-Repair`** re-runs every step that is safe to repeat on the distro the installer recorded (WSL features,
   its `wsl.conf` keys, the keep-alive task, its `.wslconfig` line), then runs
   `termtether doctor` in the distro. It needs no ticket, never enrolls a new box, and never converts WSL 1. Add
-  `-Mirrored` to turn on mirrored networking.
-- **`-Uninstall`** asks first, then removes the keep-alive task, runs TermTether's uninstall inside the distro,
-  and reverts only the `.wslconfig` line it added. It leaves systemd on in the distro, because other things there
+  `-Mirrored` to turn on mirrored networking, or `-AtBoot` / `-NoAtBoot` to start the box with Windows or only when
+  you log on. Without either, the task keeps the start it has; one that starts with Windows asks for admin again.
+  With TermTether in more than one distro, add `-Distro <name>` to say which one; `termtether doctor` gives you the
+  command with its own distro's name.
+- **`-Uninstall`** asks first, then removes the keep-alive task (with an admin prompt if it starts with Windows), runs
+  TermTether's uninstall inside the distro, and reverts only the `.wslconfig` line it added. It leaves systemd on in the distro, because other things there
   may depend on it, unless you ask (`-RevertSystemd`, or a default-No question offered only when TermTether turned
   systemd on). Removing the distro itself is a separate question, offered only for a distro TermTether
-  created. The WSL features stay on.
+  created. The WSL features, the log `%LOCALAPPDATA%\TermTether\install-ps1.log` and the Task Scheduler folder
+  `\TermTether` stay. If you ran the Linux installer yourself and added the task with `-Repair`, it
+  offers to remove only that task: run `termtether uninstall` in the distro for the rest. If another distro's task is
+  left, it says so; run it again to remove that one.

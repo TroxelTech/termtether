@@ -228,7 +228,19 @@ export function validatePerson(id, rec) {
   const github = validateGithub({ id: Number(id), login: rec.login, logins_seen: rec.logins_seen });
   if (!github) return null;
   if (typeof rec.added !== 'string' || !ISO_RE.test(rec.added)) return null;
-  return { login: github.login, logins_seen: github.logins_seen, added: rec.added };
+  const pin = chainPin(rec);
+  if (pin === null) return null;
+  return { login: github.login, logins_seen: github.logins_seen, added: rec.added, ...pin };
+}
+
+const PERSON_CHAIN_RE = /^[A-Za-z0-9_-]{43}$/;
+function chainPin(rec) {
+  const any = rec.chain != null || rec.seq != null || rec.hash != null;
+  if (!any) return {};
+  if (typeof rec.chain !== 'string' || !PERSON_CHAIN_RE.test(rec.chain)) return null;
+  if (typeof rec.hash !== 'string' || !PERSON_CHAIN_RE.test(rec.hash)) return null;
+  if (!Number.isSafeInteger(rec.seq) || rec.seq < 1) return null;
+  return { chain: rec.chain, seq: rec.seq, hash: rec.hash };
 }
 
 export function validatePeople(raw) {
@@ -848,15 +860,15 @@ export async function verifyAids(file, opts = {}) {
 
 export function collabUsage(cliName = 'termtether') {
   return [
-    `usage: ${cliName} collab setup`,
+    `usage: ${cliName} collab on`,
     `       ${cliName} collab off`,
     `       ${cliName} collab peers`,
     `       ${cliName} collab trust <handle> SHA256:<fp>`,
     `       ${cliName} collab forget <handle>`,
     `       ${cliName} collab trust-person <github-login>`,
-    `       ${cliName} collab untrust-person <github-login|id>`,
+    `       ${cliName} collab untrust-person <github-login|id|identity-id>`,
     `       ${cliName} collab refuse <handle>`,
-    `       ${cliName} collab unblock <github-login|id>`,
+    `       ${cliName} collab unblock <github-login|id|identity-id>`,
     `       ${cliName} collab ls`,
     `       ${cliName} collab show <rid|handle> [--follow]`,
     `       ${cliName} collab watch [<rid|handle>]`,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  OPTIONS_START, OPTIONS_END, extractOptionsBlock, optionsBlockBody, applyOptionsBlock,
+  OPTIONS_START, OPTIONS_END, extractOptionsBlock, optionsBlockBody, applyOptionsBlock, hasSourceLine,
 } from './tmux-conf.mjs';
 import {
   TMUX_OPTIONS, optionSpec, normalizeValue, confLines, parseManaged, renderManaged, CONTINUUM_SAVE_RE,
@@ -16,6 +16,7 @@ export const HOOK_MARK = 'TTCONTINUUMHOOK';
 const MARK_LINE = `set -gF status-right '${HOOK_MARK}#{status-right}'`;
 const RUN_CONTINUUM_RE = /^[ \t]*run(?:-shell)?[ \t][^\n]*\/tmux-continuum\/continuum\.tmux/;
 const RUN_TPM_RE = /^[ \t]*run(?:-shell)?[ \t][^\n]*\/tpm\/tpm\b/;
+const SOURCE_SHARED_RE = /^[ \t]*source-file\b[^\n]*\.tmux\/termtether\.conf\b/;
 const TPM_CONTINUUM_RE = /^[ \t]*set(?:-option)?[ \t]+-g[ \t]+@plugin[ \t]+['"]?tmux-plugins\/tmux-continuum['"]?[ \t]*$/m;
 const BLANK = /[ \t]/;
 const atWordStart = (s, j) => j === 0 || BLANK.test(s[j - 1]) || ';{}'.includes(s[j - 1]);
@@ -369,14 +370,15 @@ export function unsplitLines(text) {
 
 export function loadsContinuum(text) {
   const lines = String(text ?? '').split('\n');
-  return lines.some((l) => RUN_CONTINUUM_RE.test(l)) || (TPM_CONTINUUM_RE.test(String(text ?? '')) && lines.some((l) => RUN_TPM_RE.test(l)));
+  return hasSourceLine(text) || lines.some((l) => RUN_CONTINUUM_RE.test(l))
+    || (TPM_CONTINUUM_RE.test(String(text ?? '')) && lines.some((l) => RUN_TPM_RE.test(l)));
 }
 
 export function checkCopy(text) {
   const src = String(text ?? '').replace(/\r\n/g, '\n');
   const tpm = TPM_CONTINUUM_RE.test(src);
   return logicalLines(src).map(({ text: l, opaque }) => {
-    if (RUN_CONTINUUM_RE.test(l) || (tpm && RUN_TPM_RE.test(l))) return MARK_LINE;
+    if (RUN_CONTINUUM_RE.test(l) || SOURCE_SHARED_RE.test(l) || (tpm && RUN_TPM_RE.test(l))) return MARK_LINE;
     if (opaque) return '# (not run by the check)';
     if (directive(l)) return hiddenCopy(l) ?? '# (not run by the check)';
     const r = clean(l);

@@ -8,6 +8,8 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 . "$SRC/product.sh"
 # shellcheck source=ui.sh
 . "$SRC/ui.sh"
+# shellcheck source=../notify/termtether-product-dirs.sh
+. "$SRC/../notify/termtether-product-dirs.sh"
 tt_ui_init "termtether CLI"
 trap 'tt_ui_on_exit $?' EXIT
 BASE="${RELAY_BASE_DOMAIN:-termtether.io}"
@@ -21,10 +23,22 @@ CLI_NAME="$PRODUCT"
 NODE_BIN="${NODE_BIN:-$(command -v node)}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
+if ! tt_ndc_gate "$NODE_BIN"; then
+  tt_err "this release's WebRTC library (node-datachannel $TT_NDC_VERSION) has no build for ${TT_NDC_GATE_PLATFORM}. Nothing was installed."
+  tt_hint "Browsers reach a TermTether box only over WebRTC, so this release would leave the box unreachable."
+  if [ -n "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ]; then
+    tt_hint "The update stopped. The box stays on $(cat "$DEST/VERSION" 2>/dev/null || echo 'the version it has') and keeps working."
+  fi
+  tt_hint "Supported: Linux on x86_64 or 64-bit ARM (glibc or musl), and macOS. On a Raspberry Pi, use a 64-bit OS."
+  exit 1
+fi
+tt_ndc_preflight "$INSTALL_ROOT" "$NODE_BIN" || exit 1
+
 echo "==> Installing $CLI_NAME CLI to ${DEST}"
 install -d "$DEST" "$BIN_DIR" "$UNIT_DIR" "$CONFIG_DIR"
 install -m 0644 "$SRC/termtether.mjs" "$DEST/termtether.mjs"
 install -m 0644 "$SRC/channel.mjs" "$DEST/channel.mjs"
+install -m 0644 "$SRC/channel-src.mjs" "$DEST/channel-src.mjs"
 install -m 0644 "$SRC/product.mjs" "$DEST/product.mjs"
 install -m 0644 "$SRC/helper-drift.mjs" "$DEST/helper-drift.mjs"
 install -m 0644 "$SRC/term-daemon.mjs" "$DEST/term-daemon.mjs"
@@ -54,6 +68,9 @@ install -m 0644 "$SRC/box-mcp-tools.mjs" "$DEST/box-mcp-tools.mjs"
 install -m 0644 "$SRC/box-mcp-proctree.mjs" "$DEST/box-mcp-proctree.mjs"
 install -m 0644 "$SRC/box-mcp-agent-events.mjs" "$DEST/box-mcp-agent-events.mjs"
 install -m 0644 "$SRC/box-mcp-fleet.mjs" "$DEST/box-mcp-fleet.mjs"
+install -m 0644 "$SRC/atomic-write.mjs" "$DEST/atomic-write.mjs"
+install -m 0644 "$SRC/body-reader.mjs" "$DEST/body-reader.mjs"
+install -m 0644 "$SRC/envfile.mjs" "$DEST/envfile.mjs"
 install -m 0644 "$SRC/box-mcp-fleet-bg.mjs" "$DEST/box-mcp-fleet-bg.mjs"
 install -m 0644 "$SRC/box-mcp-fleet-cli.mjs" "$DEST/box-mcp-fleet-cli.mjs"
 install -m 0644 "$SRC/box-mcp-cancel.mjs" "$DEST/box-mcp-cancel.mjs"
@@ -62,10 +79,13 @@ install -m 0644 "$SRC/box-mcp-snippets-forwards.mjs" "$DEST/box-mcp-snippets-for
 install -m 0644 "$SRC/box-mcp-tmux-tools.mjs" "$DEST/box-mcp-tmux-tools.mjs"
 install -m 0644 "$SRC/box-mcp-people.mjs" "$DEST/box-mcp-people.mjs"
 install -m 0644 "$SRC/box-mcp-channels.mjs" "$DEST/box-mcp-channels.mjs"
+install -m 0644 "$SRC/box-mcp-chat.mjs" "$DEST/box-mcp-chat.mjs"
 install -m 0644 "$SRC/box-mcp-unit.mjs" "$DEST/box-mcp-unit.mjs"
 install -m 0644 "$SRC/box-mcp-install.mjs" "$DEST/box-mcp-install.mjs"
 install -m 0644 "$SRC/box-mcp-launchd.mjs" "$DEST/box-mcp-launchd.mjs"
 install -m 0644 "$SRC/box-mcp-register.mjs" "$DEST/box-mcp-register.mjs"
+PEERCRED_MSG="$("$NODE_BIN" "$SRC/peercred-install.mjs" "$SRC" "$DEST")" || PEERCRED_MSG="ERROR: box-mcp-peercred was not installed (peercred-install.mjs failed); the box MCP needs it to attest socket callers to their panes"
+[ -z "$PEERCRED_MSG" ] || tt_warn "$PEERCRED_MSG"
 install -m 0644 "$SRC/node-shim.sh" "$DEST/node-shim.sh"
 NODE_SHIM="$(tt_node_shim_install "$INSTALL_ROOT" "$NODE_BIN" "$SRC/node-shim.sh")"
 for v in "$SRC/VERSION" "$SRC/../SERVER_VERSION"; do
@@ -92,7 +112,7 @@ echo "==> connector + cert-renew retired; box reaches browsers via broker-less W
 
 enroll_prompt() {
   local relay="$1" cli="$BIN_DIR/$CLI_NAME" h="${TT_HANDLE:-}" base
-  base="${RELAY_BASE_DOMAIN:-$(sed -n 's/^RELAY_BASE_DOMAIN=//p' "$relay" 2>/dev/null | head -1)}"
+  base="${RELAY_BASE_DOMAIN:-$(tt_env_get "$relay" RELAY_BASE_DOMAIN)}"
   [ -n "$base" ] || base=termtether.io
   grep -q '^TT_CONNECTOR_CRED=' "$relay" 2>/dev/null && { tt_ok "already enrolled — skipping login"; return 0; }
   if ! { exec 3<>/dev/tty; } 2>/dev/null; then

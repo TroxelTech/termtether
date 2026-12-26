@@ -1,4 +1,4 @@
-import { isTestTierBase } from './test-tier.mjs';
+import { tierPolicy } from './tier-policy.mjs';
 import { createHash, createHmac } from 'node:crypto';
 import { OWNER_TAG_RE } from './client-owner.mjs';
 
@@ -116,7 +116,7 @@ export function createTurnLedger({ now = () => Date.now(), store = null, maxCall
 }
 
 export function createCfTurn({ base = '', fetchImpl = (...a) => fetch(...a), now = () => Date.now(), maxSlots = MAX_SLOTS, log = (m) => console.error(m), ledger = createTurnLedger({ now }) } = {}) {
-  const offline = isTestTierBase(base);
+  const offline = tierPolicy(base).turn === 'static';
   const slots = new Map();
   let creds = null;
 

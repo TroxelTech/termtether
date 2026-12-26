@@ -1,5 +1,8 @@
 
-import { readdirSync, readFileSync, statSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdir as readdirP, readFile as readFileP, stat as statP } from 'node:fs/promises';
+import { writeFileAtomicWith } from './http-util.mjs';
 
 export const RESTORE_LATE_S = 300;
 export const RESTORE_STUCK_S = 600;
@@ -16,38 +19,105 @@ function runsScript(path, args) {
   const base = String(a[0] || '').split('/').pop();
   return (base === 'bash' || base === 'sh') && hit(a[1]);
 }
-const isRestore = (args) => runsScript('/tmux-resurrect/scripts/restore.sh', args);
+export const isRestoreScript = (args) => runsScript('/tmux-resurrect/scripts/restore.sh', args);
 const isContinuumRestore = (args) => runsScript('/tmux-continuum/scripts/continuum_restore.sh', args);
 
 const statFields = (stat) => stat.slice(stat.lastIndexOf(')') + 2).split(' ');
 const HZ = 100;
 
+export function foregroundJob(pid, { procDir = '/proc' } = {}) {
+  try {
+    const stat = (p) => statFields(readFileSync(`${procDir}/${p}/stat`, 'utf8'));
+    const leader = Number(stat(pid)[5]);
+    const boot = readFileSync(`${procDir}/sys/kernel/random/boot_id`, 'utf8').trim();
+    const start = leader > 0 ? stat(leader)[19] : '';
+    return boot && start ? `${boot} ${leader} ${start}` : '';
+  } catch { return ''; }
+}
+
+export function recordedProcRuns(record, panePid, { procDir = '/proc' } = {}) {
+  const m = /^([0-9a-f-]{36}) ([1-9]\d*) (\d+)$/.exec(String(record || ''));
+  if (!m || !(panePid > 1)) return false;
+  try {
+    const stat = (p) => statFields(readFileSync(`${procDir}/${p}/stat`, 'utf8'));
+    if (readFileSync(`${procDir}/sys/kernel/random/boot_id`, 'utf8').trim() !== m[1]) return false;
+    const own = stat(m[2]);
+    if (own[19] !== m[3] || !/^[RSDI]$/.test(own[0])) return false;
+    for (let p = Number(m[2]), n = 0; p > 1 && n < 64; p = Number(stat(p)[1]), n++) if (p === panePid) return true;
+  } catch { /* empty */ }
+  return false;
+}
+
 export function readUserProcs({ procDir = '/proc', uptimeText, uid } = {}) {
   let ids;
   try { ids = readdirSync(procDir); } catch { return []; }
   const me = uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
-  let up = NaN;
-  if (uptimeText == null) {
-    try { up = Number(statFields(readFileSync(`${procDir}/self/stat`, 'utf8'))[19]) / HZ + process.uptime(); } catch { /* empty */ }
-  }
-  if (!Number.isFinite(up)) {
-    try { up = parseFloat(String(uptimeText ?? readFileSync(`${procDir}/uptime`, 'utf8')).split(/\s+/)[0]); } catch { /* empty */ }
-  }
+  const up = uptimeOf(procDir, uptimeText, (f) => readFileSync(f, 'utf8'));
   const out = [];
   for (const id of ids) {
     if (!/^\d+$/.test(id)) continue;
     try {
       if (me >= 0 && statSync(`${procDir}/${id}`).uid !== me) continue;
-      const rest = statFields(readFileSync(`${procDir}/${id}/stat`, 'utf8'));
-      const ppid = Number(rest[1]);
-      const start = Number(rest[19]);
-      const ageS = Number.isFinite(up) && Number.isFinite(start) ? Math.max(0, Math.floor(up - start / HZ)) : 0;
-      const args = readFileSync(`${procDir}/${id}/cmdline`).toString('utf8').split('\0');
-      if (args.length && args[args.length - 1] === '') args.pop();
-      out.push({ pid: Number(id), ppid, ageS, args });
+      out.push(procOf(id, readFileSync(`${procDir}/${id}/stat`, 'utf8'), readFileSync(`${procDir}/${id}/cmdline`), up));
     } catch { /* empty */ }
   }
   return out;
+}
+
+export const PROC_BATCH = 64;
+export async function readUserProcsAsync({ procDir = '/proc', uptimeText, uid, batch = PROC_BATCH } = {}) {
+  let ids;
+  try { ids = (await readdirP(procDir)).filter((id) => /^\d+$/.test(id)); } catch { return []; }
+  const me = uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
+  let up = NaN;
+  try { up = uptimeOf(procDir, uptimeText, (f) => readFileSync(f, 'utf8')); } catch { /* empty */ }
+  const one = async (id) => {
+    try {
+      if (me >= 0 && (await statP(`${procDir}/${id}`)).uid !== me) return null;
+      const [stat, cmd] = await Promise.all([readFileP(`${procDir}/${id}/stat`, 'utf8'), readFileP(`${procDir}/${id}/cmdline`)]);
+      return procOf(id, stat, cmd, up);
+    } catch { return null; }
+  };
+  const out = [];
+  for (let i = 0; i < ids.length; i += batch) for (const r of await Promise.all(ids.slice(i, i + batch).map(one))) if (r) out.push(r);
+  return out;
+}
+
+export async function readRestoreProcsAsync({ procDir = '/proc', batch = PROC_BATCH, full = readUserProcsAsync, ...opts } = {}) {
+  let ids;
+  try { ids = (await readdirP(procDir)).filter((id) => /^\d+$/.test(id)); } catch { return []; }
+  const runsRestore = (buf) => {
+    if (!buf) return false;
+    const a = Buffer.from(buf).toString('utf8').split('\0');
+    if (a.length && a[a.length - 1] === '') a.pop();
+    return isRestoreScript(a);
+  };
+  for (let i = 0; i < ids.length; i += batch) {
+    const cmds = await Promise.all(ids.slice(i, i + batch).map((id) => readFileP(`${procDir}/${id}/cmdline`).catch(() => null)));
+    if (cmds.some(runsRestore)) return full({ procDir, batch, ...opts });
+  }
+  return [];
+}
+
+function uptimeOf(procDir, uptimeText, read) {
+  let up = NaN;
+  if (uptimeText == null) {
+    try { up = Number(statFields(read(`${procDir}/self/stat`))[19]) / HZ + process.uptime(); } catch { /* empty */ }
+  }
+  if (!Number.isFinite(up)) {
+    try { up = parseFloat(String(uptimeText ?? read(`${procDir}/uptime`)).split(/\s+/)[0]); } catch { /* empty */ }
+  }
+  return up;
+}
+
+function procOf(id, statText, cmdline, up) {
+  const rest = statFields(statText);
+  const ppid = Number(rest[1]);
+  const start = Number(rest[19]);
+  const ageS = Number.isFinite(up) && Number.isFinite(start) ? Math.max(0, Math.floor(up - start / HZ)) : 0;
+  const args = Buffer.from(cmdline).toString('utf8').split('\0');
+  if (args.length && args[args.length - 1] === '') args.pop();
+  return { pid: Number(id), ppid, ageS, args };
 }
 
 export function findStuckRestores(procs, { maxAgeS = RESTORE_STUCK_S } = {}) {
@@ -63,13 +133,13 @@ export function findStuckRestores(procs, { maxAgeS = RESTORE_STUCK_S } = {}) {
     const seen = new Set();
     for (let q = byPid.get(Number(p.ppid)); q && !seen.has(q.pid); q = byPid.get(Number(q.ppid))) {
       seen.add(q.pid);
-      if (isRestore(q.args)) return true;
+      if (isRestoreScript(q.args)) return true;
     }
     return false;
   };
   const out = [];
   for (const p of list) {
-    if (!isRestore(p.args) || !(Number(p.ageS) > maxAgeS) || underRestore(p)) continue;
+    if (!isRestoreScript(p.args) || !(Number(p.ageS) > maxAgeS) || underRestore(p)) continue;
     const kill = new Set([Number(p.pid)]);
     const todo = [Number(p.pid)];
     while (todo.length) {
@@ -116,7 +186,7 @@ export function stuckRestoreRecord({ at, mapText, ageS }) {
 
 export function reapStuckRestores({
   procs, maxAgeS = RESTORE_STUCK_S, kill, dir, now = () => new Date(), log = console,
-  fsx = { readFileSync, writeFileSync, renameSync, appendFileSync },
+  fsx = nodeFs,
 } = {}) {
   const say = (m) => { try { log.error(m); } catch { /* empty */ } };
   const out = [];
@@ -133,9 +203,7 @@ export function reapStuckRestores({
       try { mapText = fsx.readFileSync(`${dir}/${MAP_FILE}`, 'utf8'); } catch { /* empty */ }
       const line = stuckRestoreRecord({ at: now().toISOString().replace(/\.\d{3}Z$/, 'Z'), mapText, ageS: s.ageS });
       try {
-        const tmp = `${dir}/${OUTCOME_FILE}.tmp.${process.pid}`;
-        fsx.writeFileSync(tmp, line + '\n');
-        fsx.renameSync(tmp, `${dir}/${OUTCOME_FILE}`);
+        writeFileAtomicWith(fsx, `${dir}/${OUTCOME_FILE}`, line + '\n');
         fsx.appendFileSync(`${dir}/${HISTORY_FILE}`, line + '\n');
         recorded = true;
       } catch (e) { say(`[termtether/restore] could not record the stuck restore in ${dir} (${e.message})`); }
@@ -144,4 +212,15 @@ export function reapStuckRestores({
     out.push({ ...s, killed, recorded });
   }
   return out;
+}
+
+export function makeRestoreWatchdogTick({ read = readRestoreProcsAsync, reap, log = console } = {}) {
+  let reaping = false;
+  return async () => {
+    if (reaping) return;
+    reaping = true;
+    try { reap(await read()); } catch (e) {
+      try { log.error(`[termtether/restore] stuck-restore check failed: ${e.message}`); } catch { /* empty */ }
+    } finally { reaping = false; }
+  };
 }

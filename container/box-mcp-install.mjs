@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { defaultHttpPort, unitNames, socketPaths, proxySocketPaths, checkProxySocketDir } from './box-mcp-path.mjs';
 import { systemdUnit, launchdPlist } from './box-mcp-unit.mjs';
 import { AUDIT_FILE } from './box-mcp-audit.mjs';
+import { peerCredHelperPath, peerCredHelperState } from './box-mcp-identity.mjs';
 import { parseEnvFile } from './box-mcp-bind.mjs';
 import { createSocketFetch } from './box-mcp-listener.mjs';
 import { loadedDomain, chooseDomain, bootstrapOrder, sessionTypeFor, serviceState, guiDomain } from './box-mcp-launchd.mjs';
@@ -206,6 +207,10 @@ function startLaunchd({ target, run, fs, uid }) {
       lines.push(`loaded ${target.name} into ${d}${why}`);
       return { ok: true, lines };
     }
+    if (loadedDomain(run, uid, target.name) === d) {
+      lines.push(`${target.name} is already loaded in ${d}`);
+      return { ok: true, lines };
+    }
     errors.push(`${d}: ${(r.stderr || r.error || `exit ${r.status}`).trim()}`);
   }
   writeIfChanged(fs, target.file, first);
@@ -248,6 +253,9 @@ export async function installBoxMcp(opt = {}) {
         code: INSTALL_EXIT.failed,
         lines: ['box MCP not enabled on this run; the next install or update tries again:', ...gate.failures.map((f) => `  - ${f}`)],
       };
+    }
+    if (offSwitch({ configDir: opt.configDir, fs, siteText: opt.siteText })) {
+      return { status: 'off', code: INSTALL_EXIT.off, lines: ['box MCP was switched off meanwhile; not enabling it'] };
     }
     const r = startUnit({ target, run, fs, uid: opt.uid });
     return { status: r.ok ? 'enabled' : 'failed', code: r.ok ? INSTALL_EXIT.enabled : INSTALL_EXIT.failed, lines: r.lines };
@@ -325,6 +333,20 @@ function proxySocketLine({ configDir, uid, fs, platform }) {
     : `    proxy control socket: ${paths.socket} is missing; restart the proxy (one that does not open a control socket)`;
 }
 
+function peerCredLine({ platform, helper, env, fs }) {
+  if (platform !== 'linux' && platform !== 'darwin') return null;
+  const path = peerCredHelperPath({ helper, env });
+  const state = peerCredHelperState(path, fs);
+  if (state === 'ok') return { ok: true, line: `    caller identity: ${path}` };
+  const fix = platform === 'darwin'
+    ? 'install the command line tools (xcode-select --install), then update'
+    : 'update, which reinstalls it from the signed release';
+  return {
+    ok: false,
+    line: `  ⚠ box MCP caller identity: ${path} is ${state === 'missing' ? 'MISSING' : 'NOT EXECUTABLE'}, so every agent is declared: no sends into its own pane, no cross-agent sends, no owner-only tools. Fix: ${fix}`,
+  };
+}
+
 function modeOf(fs, p) {
   try { return fs.lstatSync(p).mode & 0o777; } catch { return null; }
 }
@@ -362,6 +384,8 @@ export function boxMcpStatus(opt = {}) {
   }
   if (!off && installed) lines.push(proxySocketLine({ configDir: opt.configDir, uid: opt.uid, fs, platform: opt.platform }));
   lines.push(`    audit log: ${audit.file} ${audit.ok ? 'writable' : `NOT writable (${audit.why})`}`);
+  const peerCred = off ? null : peerCredLine({ platform: opt.platform || process.platform, helper: opt.peerCredHelper, env: opt.env, fs });
+  if (peerCred) lines.push(peerCred.line);
   const regs = Array.isArray(opt.registrations) ? opt.registrations : [];
   const reg = regs.filter((r) => r.state === 'registered').map((r) => r.cli);
   const more = reg.length < regs.filter((r) => r.installed).length ? `. ${reg.length ? `Add the rest: ${cli} box-mcp register` : registerHint(cli)}` : '';
@@ -370,5 +394,5 @@ export function boxMcpStatus(opt = {}) {
     if (r.state === 'different') lines.push(`    ${r.cli}: has a different "${r.name}" entry in ${r.file}; left alone`);
     if (r.state === 'unreadable') lines.push(`    ${r.cli}: ${r.file} could not be read (${r.why})`);
   }
-  return { lines, state: { off, installed, active, domain: svc ? svc.domain : '', sockMode, dirMode, audit: audit.ok, registered: reg } };
+  return { lines, state: { off, installed, active, domain: svc ? svc.domain : '', sockMode, dirMode, audit: audit.ok, peerCred: peerCred ? peerCred.ok : null, registered: reg } };
 }

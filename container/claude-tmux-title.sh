@@ -5,60 +5,6 @@ payload="$(cat)"
 [ -z "${TMUX:-}" ] && exit 0   # only meaningful inside tmux
 pane="${TMUX_PANE:-}"
 [ -z "$pane" ] && exit 0
-tt_outer_agent() {
-  local stop="$1" mode="${2:-up}" out
-  case "$stop" in ''|*[!0-9]*) stop=0 ;; esac
-  out="$(ps -ax -o pid= -o ppid= -o args= 2>/dev/null)" || { printf '?'; return 0; }
-  [ -n "$out" ] || { printf '?'; return 0; }
-  printf '%s\n' "$out" | awk -v start="$PPID" -v stop="$stop" -v mode="$mode" '
-    function who(a,   n, w, b, i, t) {
-      n = split(a, w, " ")
-      if (n < 1) return ""
-      if (w[1] ~ /\/claude\/versions\/[^\/]+$/ || w[1] ~ /@anthropic-ai\/claude-code\/bin\/claude(\.exe)?$/) return "claude"
-      b = w[1]; sub(/.*\//, "", b); sub(/^-/, "", b); sub(/\.exe$/, "", b)
-      if (b == "claude" || b == "codex" || b == "grok") return b
-      if (b ~ /^tmux/) return "|"
-      # A script run by a shell (a `claude` wrapper script), not a `sh -c` command line.
-      if (b == "sh" || b == "bash" || b == "dash" || b == "zsh") { if (w[2] ~ /^-/) return "" }
-      else if (b != "node" && b != "nodejs" && b != "bun" && b != "deno" && b != "npx" && b != "bunx") return ""
-      for (i = 2; i <= n; i++) if (w[i] !~ /^-/) break
-      if (i > n) return ""
-      t = w[i]
-      if (t ~ /@anthropic-ai\/claude-code(\/|$)/) return "claude"
-      if (t ~ /@openai\/codex(\/|$)/) return "codex"
-      sub(/.*\//, "", t); sub(/\.(m|c)?js$/, "", t); sub(/\.exe$/, "", t)
-      if (t == "claude" || t == "codex" || t == "grok") return t
-      return ""
-    }
-    { p = $1; pp[p] = $2; kids[$2] = kids[$2] " " p; $1 = ""; $2 = ""; args[p] = $0 }
-    END {
-      found = ""
-      if (mode == "pane") {
-        # Breadth first from the pane process: the first agent found is the shallowest.
-        if (!(stop in args)) { print ""; exit }
-        q[1] = stop; head = 1; tail = 1
-        while (head <= tail && tail < 4096) {
-          p = q[head]; head++
-          if (seen[p]++) continue
-          w = who(args[p])
-          if (w != "" && w != "|") { found = w; break }
-          if (w == "|") continue
-          m = split(kids[p], c, " ")
-          for (j = 1; j <= m; j++) { tail++; q[tail] = c[j] }
-        }
-        print found; exit
-      }
-      p = start; hops = 0
-      while (p != "" && p + 0 > 1 && (p in args) && hops < 64) {
-        w = who(args[p])
-        if (w == "|") break
-        if (w != "") found = w
-        if (p + 0 == stop + 0) break
-        p = pp[p]; hops++
-      }
-      print found
-    }' 2>/dev/null || true
-}
 sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9._:-' | cut -c1-64 || true)"
 if [ -n "${TT_AGENT_OPTION:-}" ] && [ -x "${TT_AGENT_OPTION}" ]; then
   "${TT_AGENT_OPTION}" set claude "$sid" >/dev/null 2>&1 || true
@@ -66,10 +12,6 @@ elif [ -x "${HOME}/.local/bin/termtether-agent-option" ]; then
   "${HOME}/.local/bin/termtether-agent-option" set claude "$sid" >/dev/null 2>&1 || true
 elif [ -x /usr/local/bin/termtether-agent-option ]; then
   /usr/local/bin/termtether-agent-option set claude "$sid" >/dev/null 2>&1 || true
-elif [ -z "${GROK_HOOK_EVENT:-}" ]; then
-  case "$(tt_outer_agent "$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)")" in
-    claude|'?') tmux set-option -p -t "$pane" @tt_agent claude >/dev/null 2>&1 || true ;;
-  esac
 fi
 tr="$(printf '%s' "$payload" | jq -r '.transcript_path // empty')"
 [ -z "$tr" ] && exit 0

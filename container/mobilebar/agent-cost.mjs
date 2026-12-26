@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { json } from './http-util.mjs';
 import { HOME, CONFIG_DIR } from './config.mjs';
-import { tmuxP } from './tmux.mjs';
+import { tmuxOut } from './tmux.mjs';
 import { AGENT_FIELDS_FMT, AGENT_FIELDS_N, parseAgentFields } from './agent-state.mjs';
 import { SCOPE_PRODUCT, settingsFile, readStore, effectiveSettings } from './settings.mjs';
 import { registerRoutes } from './route-registry.mjs';
@@ -58,7 +58,12 @@ function runWorker(sessions) {
 let cache = { ts: 0, body: null };
 let running = null;
 async function refresh() {
-  const panes = agentPanes(await tmuxP(['list-panes', '-a', '-F', PANE_FMT]));
+  let listed;
+  try { listed = await tmuxOut(['list-panes', '-a', '-F', PANE_FMT]); } catch (e) {
+    if (e && e.code === 'no-server') listed = '';
+    else { console.warn('[termtether/agent-cost] list-panes failed: ' + (e && e.message)); return null; }
+  }
+  const panes = agentPanes(listed);
   if (!panes.length) fileState = {};
   const usage = panes.length ? await runWorker(panes.map(({ harness, session }) => ({ harness, session }))) : {};
   if (!usage) return null;

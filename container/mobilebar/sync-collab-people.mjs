@@ -208,7 +208,14 @@ function projectOne(doc, change) {
   if (!val || !peopleValueOk(val)) return null;
   if (val.state === 'trusted') {
     delete blocked[id];
-    people[id] = { login: val.login, logins_seen: val.logins_seen.slice(), added: val.added };
+    const prev = people[id];
+    const next = { login: val.login, logins_seen: val.logins_seen.slice(), added: val.added };
+    if (prev && typeof prev.chain === 'string' && Number.isSafeInteger(prev.seq) && prev.seq >= 1 && typeof prev.hash === 'string') {
+      next.chain = prev.chain;
+      next.seq = prev.seq;
+      next.hash = prev.hash;
+    }
+    people[id] = next;
     return { ...doc, people, blocked };
   }
   delete people[id];

@@ -1,11 +1,8 @@
 
 import { shellQuote, updateEnvPrefix, attendedUpdateEnvPrefix, UPDATE_FAILED_MARK } from './autoupdate.mjs';
 
-export function updateWindowCommand(cli, env = {}) {
-  return 'clear; echo "==> Updating termtether server…"; echo; ' + attendedUpdateEnvPrefix(env)
-    + shellQuote(cli) + ' update; ec=$?; echo; '
-    + 'if [ "$ec" = 0 ]; then echo "✓ Update complete — press Enter to close this window."; '
-    + 'else echo "✗ Update exited with code $ec — press Enter to close this window."; fi; read _';
+export function updateJobCommand(cli, env = {}) {
+  return attendedUpdateEnvPrefix(env) + shellQuote(cli) + ' update';
 }
 
 export function autoUpdateCommand({ cli, floor = '', env = {} } = {}) {

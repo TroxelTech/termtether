@@ -23,12 +23,12 @@ export const DEPS = [
     id: 'ttyd',
     label: 'ttyd',
     floor: '1.7.7',
-    reason: 'The version the project pins and verifies for its own Linux fallback (TTYD_PIN_VERSION in container/setup.sh). '
-      + 'A host ttyd below it is older than the binary we would have installed.',
+    reason: 'The version the project pins and verifies for its own Linux terminal (TTYD_PIN_VERSION in container/ttyd-pin.sh). '
+      + 'A ttyd below it is older than the binary we run ourselves.',
     guidance: {
-      linux: 'Your distro package is below the version the project pins. Upgrade it through your package '
-        + 'manager, or re-run the installer\'s terminal step and say yes when it offers the pinned, '
-        + 'SHA256-verified static binary (it never fetches one without asking).',
+      linux: 'The terminal is not on the ttyd the project pins. `termtether update` (or re-running the '
+        + 'installer) installs the pinned, SHA256-verified static binary that ships with termtether and moves '
+        + 'the terminal onto it; on a machine the project has no pinned build for, upgrade ttyd yourself.',
       mac: 'Homebrew\'s ttyd is unpinned here: brew upgrade ttyd.',
     },
   },

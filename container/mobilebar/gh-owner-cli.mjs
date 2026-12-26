@@ -1,9 +1,11 @@
+import { dirname } from 'node:path';
 import { createGhApi, OWNER_CLIENT_ID, OWNER_SCOPE, scopeCoversEmails } from './gh-api.mjs';
 import { runDeviceFlow, DeviceFlowError } from './gh-device-flow.mjs';
 import { linkRecord, ownerReport, verifiedSubs } from './gh-owner.mjs';
 import { readOwnerRecord, inspectOwnerFile, writeOwnerRecord, removeOwnerRecord, ownerFileStat, OWNER_FILE_NAME } from './gh-owner-store.mjs';
 import { createOwnerSync } from './gh-owner-sync.mjs';
 import { foldIdentity } from './ident-fold.mjs';
+import { withConfigLock, COMMAND_WAIT_MS } from './config-lock.mjs';
 
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -31,7 +33,7 @@ export function pinMatch(pinned, rec) {
   return { ok: false, why: `the pinned owner ${pin} is not a GitHub id or email, so it cannot be matched to ${rec.login}` };
 }
 
-export async function ownerLink({ file, cliName, pinned = '', force = false, fromLogin = false, api = createGhApi(), sleep = realSleep, now = Date.now, out = console }) {
+export async function ownerLink({ file, cliName, pinned = '', pinnedNow = null, force = false, fromLogin = false, base, api = createGhApi({ base }), sleep = realSleep, now = Date.now, out = console }) {
   out.log('\n  Link this box to your GitHub account, so every VERIFIED email on it counts as the owner.');
   out.log('  This talks to github.com directly — TermTether never sees the token.');
   let got;
@@ -70,12 +72,20 @@ export async function ownerLink({ file, cliName, pinned = '', force = false, fro
     else out.error(`  Wrong account? Sign in to github.com as the right one and re-run. Deliberately linking a different account: \`${cliName} owner link --force\`.`);
     return 1;
   }
-  const prev = readOwnerRecord(file);
-  if (prev && prev.github_id !== rec.github_id) {
-    out.log(`  ! replacing the link to ${prev.login} (id ${prev.github_id}) with ${rec.login} (id ${rec.github_id})`);
+  try {
+    const moved = withConfigLock(dirname(file), () => {
+      // SAFETY: the approval takes minutes. If this box got another owner meanwhile, the account checked above is not checked against that one, so it is not linked.
+      if (pinnedNow && pinnedNow() !== pinned) return true;
+      const prev = readOwnerRecord(file);
+      if (prev && prev.github_id !== rec.github_id) {
+        out.log(`  ! replacing the link to ${prev.login} (id ${prev.github_id}) with ${rec.login} (id ${rec.github_id})`);
+      }
+      writeOwnerRecord(file, rec);
+      return false;
+    }, { waitMs: COMMAND_WAIT_MS });
+    if (moved) { out.error(`\n  owner link failed: this box's owner changed while you were approving. Nothing was saved. Run \`${cliName} owner link\` again.`); return 1; }
   }
-  try { writeOwnerRecord(file, rec); }
-  catch (e) { out.error(`\n  owner link failed: could not save ${file}: ${e.code || e.message}`); return 1; }
+  catch (e) { out.error(`\n  owner link failed: ${e.configLock ? e.message : `could not save ${file}: ${e.code || e.message}`}`); return 1; }
   const n = verifiedSubs(rec).size;
   out.log(`\n  ✓ linked to GitHub ${rec.login} (id ${rec.github_id}) — ${n} verified email(s) now count as the owner.`);
   if (!match.ok) out.log(`  ! --force: ${match.why}; linked anyway. The pinned owner still counts too.`);
@@ -84,7 +94,7 @@ export async function ownerLink({ file, cliName, pinned = '', force = false, fro
   return 0;
 }
 
-export async function ownerRefresh({ file, cliName, api = createGhApi(), out = console }) {
+export async function ownerRefresh({ file, cliName, base, api = createGhApi({ base }), out = console }) {
   if (!readOwnerRecord(file)) { out.error(`  not linked — run \`${cliName} owner link\` first.`); return 1; }
   const sync = createOwnerSync({ file, api, log: out });
   const { event } = await sync.refresh({ force: true });
@@ -94,7 +104,9 @@ export async function ownerRefresh({ file, cliName, api = createGhApi(), out = c
 
 export function ownerUnlink({ file, cliName, out = console }) {
   const prev = readOwnerRecord(file);
-  const removed = removeOwnerRecord(file);
+  let removed;
+  try { removed = withConfigLock(dirname(file), () => removeOwnerRecord(file), { waitMs: COMMAND_WAIT_MS }); }
+  catch (e) { out.error(`  owner unlink failed: ${e.configLock ? e.message : `could not remove ${file}: ${e.code || e.message}`}`); return 1; }
   if (!removed) { out.log('  not linked — nothing to do.'); return 0; }
   out.log(`  ✓ unlinked${prev ? ` GitHub ${prev.login} (id ${prev.github_id})` : ''}; the owner is the pinned TT_OWNER only again.`);
   out.log('  The running proxy drops the GitHub-verified emails within seconds and re-checks open sessions.');

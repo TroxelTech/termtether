@@ -1,5 +1,8 @@
-import { writeFileSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, basename, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { writeFileAtomic } from './http-util.mjs';
+import { envLines } from './envfile.mjs';
+import { withConfigLock } from './config-lock.mjs';
 
 export const KEY_OK = /^[A-Z_][A-Z0-9_]*$/;
 
@@ -29,14 +32,10 @@ export function set(text, key, val) {
 
 export function parse(text) {
   const out = {};
-  const lines = String(text).split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
-    const m = line.match(/^([A-Z_][A-Z0-9_]*)=(.*)$/);
-    if (!m) throw new Error(`relay.env: line ${i + 1} is not KEY=value`);
-    if (Object.hasOwn(out, m[1])) throw new Error(`relay.env: duplicate key ${m[1]} (line ${i + 1}) — refusing to guess which one is meant`);
-    out[m[1]] = m[2].trim();
+  for (const l of envLines(text)) {
+    if (l.bad || !l.bare || !KEY_OK.test(l.key)) throw new Error(`relay.env: line ${l.line} is not KEY=value`);
+    if (Object.hasOwn(out, l.key)) throw new Error(`relay.env: duplicate key ${l.key} (line ${l.line}) — refusing to guess which one is meant`);
+    out[l.key] = l.value;
   }
   return out;
 }
@@ -55,12 +54,13 @@ export function unset(text, key) {
 export function write(path, text) {
   const t = String(text);
   parse(t);
-  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
-  try {
-    writeFileSync(tmp, t, { mode: 0o600 });
-    renameSync(tmp, path);
-  } catch (e) {
-    try { unlinkSync(tmp); } catch { /* empty */ }
-    throw e;
-  }
+  writeFileAtomic(path, t, { mode: 0o600 });
+}
+
+export function update(path, mutate, opts) {
+  return withConfigLock(dirname(path), () => {
+    let cur = '';
+    try { cur = readFileSync(path, 'utf8'); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+    write(path, mutate(cur));
+  }, opts);
 }

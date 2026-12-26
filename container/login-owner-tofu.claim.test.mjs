@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import './scratch-home.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, 'termtether.mjs');
@@ -186,7 +187,7 @@ test('accept-new-owner on a linked box fails closed when the old link cannot be 
   try {
     const r = login(cfg, { ownerEmail: 'new@x.io', flags: ['--accept-new-owner'], relayEnvPath });
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /could not remove the previous owner's GitHub link.*nothing was changed/);
+    assert.match(r.stderr, /could not save the new enrollment: EACCES.*nothing was changed/);
     assert.equal(r.env, PINNED, 'the new pin was NOT written');
     assert.ok(existsSync(join(cfg, 'github-owner.json')));
   } finally { chmodSync(cfg, 0o700); }

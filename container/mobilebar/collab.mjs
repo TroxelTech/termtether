@@ -1,13 +1,15 @@
 
 import { EventEmitter } from 'node:events';
-import { randomBytes as cryptoRandom } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { createHash, randomBytes as cryptoRandom } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { checkHello, buildHello } from './collab-hello.mjs';
+import { checkHelloV2, buildHelloV2, decideChain, ownerHoldNotice, peerHoldSentence } from './collab-hello.mjs';
 import {
   parseFrame, checkOutboundText, createInboundMeter, msgFrame, heldFrame, ackFrame, byeFrame, pingFrame, pongFrame,
-  fileFrame, ulid, utf8Bytes, REJECTS_TO_CLOSE,
+  fileFrame, ulid, utf8Bytes, REJECTS_TO_CLOSE, chainFrames, takeChainPart, CHAIN_PARTS_MAX, CHAIN_TOTAL_MAX,
 } from './collab-wire.mjs';
+import { chooseCopy, verifyChain } from './chain-core.mjs';
 import { connectLink, newRvId } from './collab-link.mjs';
 import { CAP_READ, READ_RECEIPTS_KEY, capsFrame, readFrame, parseCapsFrame, maxCursor, acceptRead } from './collab-receipts.mjs';
 import { createCollabStore, collabStateBases, isRelayRow } from './collab-store.mjs';
@@ -15,11 +17,14 @@ import { effectiveSettings, readStore, settingsFile, SCOPE_PRODUCT } from './set
 import { createTransfers, TRANSFERS_MAX } from './collab-transfers.mjs';
 import { openSource, closeSource } from './collab-file-source.mjs';
 import { saveQuarantined, saveRoots } from './collab-save.mjs';
-import {
-  decidePeer, readPeerFile, writePeerFile, withPeers, isTrustedPerson, isBlockedId, upgradePins, peersPath, keyChangedWarning, ownerChangedWarning, stalePinHint, spendStalePin,
-} from './collab-peers.mjs';
-import { createPeopleStore, peoplePath } from './collab-people.mjs';
-import { showUntrusted } from './untrusted-text.mjs';
+import { isTrustedPerson, isBlockedId, peersPath } from './collab-peers.mjs';
+import { CHAIN_ID_RE, advanceChainPin, createPeopleStore, peoplePath, liftedChainsIn } from './collab-people.mjs';
+
+const hasOwn = (o, k) => !!o && typeof o === 'object' && typeof k === 'string' && Object.prototype.hasOwnProperty.call(o, k);
+import { socialDir, readChain, readState, CHAIN_FILE, STATE_FILE } from './social-store.mjs';
+import { createSyncStore, syncPath } from './sync-store.mjs';
+import { flaggedTrusts, revokedKeyFps } from './trust-review.mjs';
+import { boxOwnFingerprint } from './identity.mjs';
 
 export const COLLAB_MAX = 8;
 export const RELAY_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
@@ -40,8 +45,9 @@ export const PING_MS = 30_000;
 export const RECHECK_MS = 5_000;
 export const PERSON_RETRY_MS = 5 * 60 * 1000;
 export const OPENER_REJECTS_MAX = 5;
-export const PERSON_ALTS_MAX = 4;
 const PERSON_SLOT = Symbol('person-slot');
+const CHAIN_SLOT = Symbol('chain-slot');
+const FINAL_REFUSALS = new Set(['bad-chain']);
 export const PACE_MSGS_PER_S = 8;
 export const PACE_BYTES_PER_MIN = 896 * 1024;
 export const SEND_QUEUE_MAX = 64;
@@ -73,17 +79,24 @@ class CollabError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 
+const proofAttempts = new Map();
+export function proofAttempt(fp) {
+  return typeof fp === 'string' ? (proofAttempts.get(fp) || null) : null;
+}
+
 export function createCollabEngine(deps) {
   const {
     host, cred, ownHandle,
-    ownGist = () => null, ownGithubId = () => null,
-    gist, sign, peersFile = peersPath(), store = createCollabStore(), people: peopleStore = createPeopleStore({ file: peoplePath(peersFile) }),
+    collabOn = () => false, ownGist = () => null, ownGithubId = () => null,
+    proof, sign, peersFile = peersPath(), store = createCollabStore(), people: peopleStore = createPeopleStore({ file: peoplePath(peersFile) }),
+    ownChain = () => [], readChainCache = () => [], writeChainCache = () => {}, ownFp = () => null,
     link: linkFactory = connectLink, WS, ndc,
     now = Date.now, randomBytes = cryptoRandom, setTimer = setTimeout, clearTimer = clearTimeout,
-    max = collabMax(), log = () => {}, cliName = 'termtether',
+    max = collabMax(), log = () => {},
     fileLimits = {}, saveRoots: rootsFn = saveRoots, saveDeny = [], relay = '', readReceipts = () => false,
   } = deps;
   const relayName = typeof relay === 'string' && RELAY_RE.test(relay) ? relay.toLowerCase() : '';
+  let selfFp = null;
   if (typeof relay === 'string' && relay !== '' && !relayName) {
     log(`[termtether/collab] RELAY_BASE ${JSON.stringify(relay.slice(0, 253))} is malformed; this engine has no relay and resumes legacy rows`);
   }
@@ -94,6 +107,7 @@ export function createCollabEngine(deps) {
   const glareTries = glareSaved ? glareSaved.tries.filter((x) => x > now() - HOUR_MS).map((x) => Math.min(x, now())) : [];
   let glarePausedUntil = glareSaved ? Math.min(glareSaved.pausedUntil, now() + HOUR_MS) : 0;
   let openPausedUntil = glareSaved ? Math.min(glareSaved.openPausedUntil, now() + HOUR_MS) : 0;
+  let relayHasChainSlots = true;
   const saveGlare = () => {
     if (typeof store.writeGlare === 'function') store.writeGlare({ tries: glareTries, pausedUntil: glarePausedUntil, openPausedUntil });
   };
@@ -156,7 +170,7 @@ export function createCollabEngine(deps) {
       cursors: ch.cursors || {}, last_ack: ch.lastAck || 0, ...(ch.note ? { note: ch.note } : {}),
       ...(ch.supersededBy ? { superseded_by: ch.supersededBy } : {}),
       read_receipts: !!ch.readReceipts, peer_read: ch.peerRead || 0,
-      ...(ch.to ? { to: { github_id: ch.to.id, login: ch.to.login } } : {}),
+      ...(ch.to ? { to: { github_id: ch.to.id, login: ch.to.login, ...(ch.to.chain ? { chain: ch.to.chain } : {}) } } : {}),
       ...(ch.reconnectSince != null ? { reconnecting_since: iso(ch.reconnectSince) } : {}),
       ...(relayName ? { relay: relayName } : {}),
       ...transfers.rowFields(ch),
@@ -206,13 +220,61 @@ export function createCollabEngine(deps) {
     }
   }
 
+  const TRUST_REVIEW_WARNING = 'This person\'s trust was written by a revoked box. Keep or remove it in Social.';
+
+  function suspendedNow() {
+    if (typeof deps.suspendedIds !== 'function') return [];
+    try {
+      const ids = deps.suspendedIds();
+      if (!Array.isArray(ids)) return [];
+      const seen = new Set();
+      for (const id of ids) {
+        const s = String(id);
+        if (/^[1-9][0-9]{0,15}$/.test(s)) seen.add(s);
+      }
+      return [...seen].sort();
+    } catch { return []; }
+  }
+
+  function suspendedChainsNow() {
+    if (typeof deps.suspendedIds !== 'function') return [];
+    try {
+      const ids = deps.suspendedIds();
+      return Array.isArray(ids) ? [...new Set(ids.map(String).filter((s) => CHAIN_ID_RE.test(s)))].sort() : [];
+    } catch { return []; }
+  }
+
+  function trustForDecision() {
+    const trust = trustState();
+    if (!trust.ok || !trust.people) return trust;
+    const drop = suspendedNow();
+    const dropChains = suspendedChainsNow();
+    if (!drop.length && !dropChains.length) return trust;
+    const people = { ...trust.people };
+    for (const id of drop) delete people[id];
+    const chains = { ...trust.chains };
+    for (const c of dropChains) delete chains[c];
+    const blockedChains = { ...trust.blockedChains };
+    for (const c of dropChains) if (hasOwn(trust.liftedChains, c)) blockedChains[c] = trust.liftedChains[c];
+    return { ...trust, people, chains, blockedChains };
+  }
+
+  function ownNow(ch) {
+    return ch.state === 'open' && !ch.trustReview && typeof ch.ownVerifiedFp === 'string' && ch.ownVerifiedFp !== ''
+      && !!ch.identity && ch.identity.keyFp === ch.ownVerifiedFp;
+  }
+
   function view(ch) {
+    const reviewing = !!ch.trustReview && !FINAL.has(ch.state);
     return {
-      channel_id: ch.rid, role: ch.role, peer: ch.peer, state: ch.state, reason: ch.reason || null,
+      channel_id: ch.rid, role: ch.role, peer: ch.peer, state: reviewing ? 'held' : ch.state, reason: reviewing ? 'trust-review' : (ch.reason || null),
       opened: iso(ch.created), last_ack: ch.lastAck || 0, seq_in: ch.seqIn, seq_out: ch.seqOut,
       read_receipts: !!ch.readReceipts, peer_read: ch.peerRead || 0,
-      waiting_on: ch.waitOn || null, expires_at: ch.expiresAt ? iso(ch.expiresAt) : null, deadline: iso(ch.deadline),
-      warning: ch.warning || null, prompt: ch.prompt || null, superseded_by: ch.supersededBy || null,
+      waiting_on: reviewing ? 'self' : (ch.waitOn || null), expires_at: ch.expiresAt ? iso(ch.expiresAt) : null, deadline: iso(ch.deadline),
+      join_until: ch.role === 'open' && !ch.everVerified && ch.expiresAt && !FINAL.has(ch.state) ? iso(ch.expiresAt) : null,
+      own_account: ownNow(ch),
+      max_life_s: ch.lifeS, idle_s: ch.idleS, idle_until: ch.idleAt && !FINAL.has(ch.state) ? iso(ch.idleAt) : null,
+      warning: reviewing ? TRUST_REVIEW_WARNING : (ch.warning || null), prompt: ch.prompt || null, superseded_by: ch.supersededBy || null,
       peer_github: ch.identity ? ch.identity.githubId : null, peer_key: ch.identity ? ch.identity.keyFp : null,
       strikes: ch.rejects, queued: ch.pending.length, unacked: ch.outbox.length,
       transfers: transfers.view(ch),
@@ -221,139 +283,73 @@ export function createCollabEngine(deps) {
     };
   }
 
-  function pinnedFor(handle, keyFp) {
-    const loaded = readPeerFile(peersFile);
-    const rec = loaded.ok ? loaded.doc.peers[handle] : null;
-    if (!rec || !rec.github || !Array.isArray(rec.keys)) return null;
-    const key = rec.keys.find((k) => k.fp === keyFp);
-    if (key && key.via === 'person' && !isTrustedPerson(trustState().people, rec.github.id)) return null;
-    return key ? { keyFp, githubId: rec.github.id, login: rec.github.login, gistId: key.gist, ...stalePinHint(key) } : null;
-  }
-
-  function spendPin(handle, keyFp) {
-    const loaded = readPeerFile(peersFile);
-    const rec = loaded.ok ? loaded.doc.peers[handle] : null;
-    const next = rec ? spendStalePin(rec, keyFp) : null;
-    if (next) writePeerFile(peersFile, withPeers(loaded.doc, { ...loaded.doc.peers, [handle]: next }));
-  }
-
   function trustState() {
     const r = peopleStore.read();
-    return r.ok ? { ok: true, people: r.doc.people, blocked: r.doc.blocked } : { ok: false, reason: r.reason, people: null, blocked: null };
-  }
-
-  function personNotices(record, input, decision) {
-    const own = decision.via === 'same-owner';
-    if ((decision.via !== 'person' && !own) || !decision.write || !record || !record.github) return [];
-    const h = showUntrusted(input.handle);
-    const who = `GitHub @${showUntrusted(input.githubLogin)} (id ${input.githubId})`;
-    const whose = own ? 'your own GitHub account' : 'a person you trust';
-    const out = [];
-    if (record.github.id !== input.githubId) {
-      out.push({ kind: 'person-replaced', text: `Handle ${h} now belongs to ${who}, ${whose}. It was pinned to GitHub @${showUntrusted(record.github.login)} (id ${record.github.id}); channels to ${h} now reach ${who}.` });
-    }
-    const held = record.held;
-    if (held && held.reason === 'owner-changed' && held.new_github_id !== input.githubId) {
-      out.push({ kind: 'hold-cleared', text: `The OWNER CHANGED hold on handle ${h} (presented by GitHub @${showUntrusted(held.new_login)}, id ${held.new_github_id}) was cleared because ${who}, ${whose}, connected on it. @${showUntrusted(held.new_login)} is not trusted.` });
-    }
-    return out;
-  }
-
-  let migration = 'pending';
-  function migrateOnce() {
-    if (migration !== 'pending') return;
-    const own = ownGithubId();
-    if (!Number.isSafeInteger(own) || own <= 0) return;
-    migration = 'done';
-    const ppl = peopleStore.read();
-    if (!ppl.ok || ppl.doc.migrated) return;
-    const pins = readPeerFile(peersFile);
-    if (!pins.ok) return;
-    const at = new Date(now());
-    const up = upgradePins(pins.doc, { people: ppl.doc.people, blocked: ppl.doc.blocked, ownGithubId: own, now: at });
-    const w = peopleStore.update((doc) => ({ ...doc, people: { ...up.people, ...doc.people }, migrated: at.toISOString() }));
-    if (!w.ok) { log(`[termtether/collab] pin migration skipped: people store ${w.reason}`); return; }
-    const changed = Object.keys(up.peers).some((h) => up.peers[h] !== pins.doc.peers[h]);
-    if (changed && !writePeerFile(peersFile, withPeers(pins.doc, up.peers)).ok) {
-      log('[termtether/collab] pin migration: pin store not written; those boxes stay pinned per box');
-      return;
-    }
-    if (up.upgraded.length) log(`[termtether/collab] pin migration: ${up.upgraded.length} GitHub account(s) now trusted as people (per-box pins upgraded)`);
-  }
-
-  function decideFor(ch, input) {
-    if (ch.to && input.githubId !== ch.to.id) return { outcome: 'refused', reason: 'person-mismatch' };
-    migrateOnce();
-    const loaded = readPeerFile(peersFile);
-    if (!loaded.ok) return { outcome: 'refused', reason: `pin-store-${loaded.reason}` };
-    const trust = trustState();
-    if (!trust.ok) return { outcome: 'refused', reason: `people-store-${trust.reason}` };
-    const record = loaded.doc.peers[input.handle] || null;
-    let decision = decidePeer({ ...input, record, ownGithubId: ownGithubId(), people: trust.people, blocked: trust.blocked, now: new Date(now()), cliName });
-    const personCleared = (decision.via === 'person' || (decision.via === 'same-owner' && input.live === true))
-      && decision.write && !!decision.next && !decision.next.held;
-    if (decision.outcome === 'ok' && record && record.held && !personCleared) {
-      const h = record.held;
-      const warning = h.reason === 'key-changed'
-        ? keyChangedWarning({ handle: input.handle, login: h.new_login, githubId: h.new_github_id, oldFp: h.old_fp, newFp: h.new_fp, cliName })
-        : ownerChangedWarning({ handle: input.handle, oldLogin: h.old_login, oldId: h.old_github_id, newLogin: h.new_login, newId: h.new_github_id, oldFp: h.old_fp, newFp: h.new_fp, cliName });
-      decision = { ...decision, outcome: h.reason, write: false, warning };
-    }
-    if (ch.everVerified) {
-      const same = !!ch.identity && ch.identity.githubId === input.githubId && ch.identity.keyFp === input.keyFp;
-      if (decision.pinnedNow && !(same && decision.via === 'person')) return { outcome: 'refused', reason: 'reconnect-pin' };
-      if (decision.outcome === 'confirming' && !same) return { outcome: 'refused', reason: 'peer-changed' };
-      if (decision.outcome === 'ok' && ch.identity && !same) return { outcome: 'refused', reason: 'peer-changed' };
-    }
-    const notices = personNotices(record, input, decision);
-    if (decision.write) {
-      const doc = withPeers(loaded.doc, { ...loaded.doc.peers, [decision.handle]: decision.next });
-      if (!writePeerFile(peersFile, doc).ok) return { outcome: 'refused', reason: 'pin-store-write' };
-    }
-    for (const n of notices) {
-      log(`[termtether/collab] notice ${n.kind} handle=${input.handle}`);
-      if (ch.rid) sys(ch, 'notice', n.text);
-      events.emit('notice', { kind: n.kind, handle: input.handle, channel_id: ch.rid || null, text: n.text });
-    }
-    return decision;
+    return r.ok
+      ? { ok: true, people: r.doc.people, blocked: r.doc.blocked, chains: r.doc.chains || {}, blockedChains: r.doc.blocked_chains || {}, liftedChains: r.doc.lifted_chains || {} }
+      : { ok: false, reason: r.reason, people: null, blocked: null, chains: null, blockedChains: null };
   }
 
   function clearedNow(ch) {
-    if (!ch.identity) return null;
-    const loaded = readPeerFile(peersFile);
-    const rec = loaded.ok ? loaded.doc.peers[ch.peer] : null;
-    if (rec && !rec.held && rec.github && rec.github.id === ch.identity.githubId
-      && Array.isArray(rec.keys) && rec.keys.some((k) => k.fp === ch.identity.keyFp)) return 'pin';
-    if (!loaded.ok || ch.identity.githubId === ownGithubId()) return null;
-    const { people } = trustState();
-    if (!isTrustedPerson(people, ch.identity.githubId)) return null;
+    if (!ch.identity || ch.identity.githubId === ownGithubId()) return null;
+    const trust = trustForDecision();
+    if (!trust.ok) return null;
+    const person = trust.people ? trust.people[String(ch.identity.githubId)] : null;
+    if (ch.reason === 'chain-reset') {
+      if (person && person.chain) return null;
+    }
+    if (!isTrustedPerson(trust.people, ch.identity.githubId)) return null;
     const t = ch.personTried;
-    const added = people[String(ch.identity.githubId)].added;
+    const added = person && person.added;
     if (!t || t.added !== added || now() - t.at >= PERSON_RETRY_MS) return 'person';
     return null;
   }
 
   let peopleSeen = null;
   function sweepTrust() {
-    const v = peopleStore.version();
-    if (v === peopleSeen) return;
-    peopleSeen = v;
     const trust = trustState();
+    const suspended = suspendedNow();
+    const suspendedChains = suspendedChainsNow();
+    const mark = (trust.ok ? String(peopleStore.version()) : 'bad') + '\n' + suspended.join(',') + '\n' + suspendedChains.join(',');
+    if (mark === peopleSeen) return;
+    peopleSeen = mark;
     if (!trust.ok) return;
     const own = ownGithubId();
-    let pins = null;
+    const held = new Set(suspended);
     for (const ch of [...channels.values()]) {
       if (FINAL.has(ch.state) || !ch.identity) continue;
+      if (ch.via === 'chain') {
+        const c = ch.identity.chain;
+        if (hasOwn(trust.blockedChains, c) || isBlockedId(trust.blocked, ch.identity.eldestId)) {
+          ch.trustReview = false;
+          finish(ch, 'closed', 'blocked');
+        } else if (!hasOwn(trust.chains, c)) finish(ch, 'closed', 'untrusted');
+        else if (suspendedChains.includes(c)) ch.trustReview = true;
+        else if (ch.trustReview) {
+          ch.trustReview = false;
+          if (ch.state === 'open') reconnect(ch, 'trust-review');
+        }
+        continue;
+      }
       const id = ch.identity.githubId;
       if (id !== own && isBlockedId(trust.blocked, id)) {
+        ch.trustReview = false;
         finish(ch, 'closed', 'blocked');
         continue;
       }
+      const suspend = ch.via === 'person' && held.has(String(id)) && isTrustedPerson(trust.people, id);
+      if (suspend) {
+        ch.trustReview = true;
+        continue;
+      }
+      if (ch.trustReview) {
+        ch.trustReview = false;
+        if (ch.via === 'person' && isTrustedPerson(trust.people, id) && ch.state === 'open') {
+          reconnect(ch, 'trust-review');
+          continue;
+        }
+      }
       if (ch.via !== 'person' || isTrustedPerson(trust.people, id)) continue;
-      if (!pins) { const l = readPeerFile(peersFile); pins = l.ok ? l.doc.peers : {}; }
-      const rec = pins[ch.peer];
-      const other = rec && rec.github && rec.github.id === id && rec.keys.some((k) => k.fp === ch.identity.keyFp && k.via !== 'person');
-      if (other) continue;
       finish(ch, 'closed', 'untrusted');
     }
   }
@@ -418,6 +414,7 @@ export function createCollabEngine(deps) {
     });
   }
   function armIdle(ch) {
+    ch.idleAt = now() + ch.idleS * 1000;
     timer(ch, 'idle', ch.idleS * 1000, () => {
       const bye = canBye(ch) && sendFrame(ch, byeFrame('idle'));
       finish(ch, 'closed', 'idle', { linger: bye });
@@ -439,12 +436,13 @@ export function createCollabEngine(deps) {
     let rrOn = false;
     try { rrOn = readReceipts() === true; } catch { rrOn = false; }
     const slot = slotOf(ch);
-    if (slot === PERSON_SLOT) ch.peer = null;
-    else if (slot) ch.peer = slot;
+    const bySlot = slot === PERSON_SLOT || slot === CHAIN_SLOT;
+    if (bySlot) ch.peer = null;
     let l;
     try {
       l = linkFactory({
-        host, cred, handle: ownHandle, ...(slot === PERSON_SLOT ? { person: ch.to.id } : { peer: ch.peer }),
+        host, cred, handle: ownHandle,
+        ...(slot === CHAIN_SLOT ? { chain: ch.to.chain } : slot === PERSON_SLOT ? { person: ch.to.id } : { peer: ch.peer }),
         role: ch.role, rid: ch.rid, nO, ttl, caps: rrOn,
         WS, ndc, randomBytes, setTimer, clearTimer,
       });
@@ -459,9 +457,9 @@ export function createCollabEngine(deps) {
       sys(ch, 'waiting', 'redial');
     }));
     l.on('paired', mine((p) => {
-      if (slot === PERSON_SLOT) ch.peer = p.peer;
+      if (bySlot) ch.peer = p.peer;
       if (ch.role === 'join' && !ch.rid) adoptJoin(ch, p.rid);
-      if (slot === PERSON_SLOT) sys(ch, 'answered', p.peer);
+      if (bySlot) sys(ch, 'answered', p.peer);
       if (!ch.everVerified) setState(ch, 'connecting');
     }));
     l.on('open', mine((info) => startHandshake(ch, info)));
@@ -473,9 +471,25 @@ export function createCollabEngine(deps) {
       if (ch.everVerified) finish(ch, 'closed', 'max-life');
       else finish(ch, 'expired', 'join-window');
     }));
-    l.on('nochannel', mine(() => { ch.link = null; if (nextAlt(ch)) { dial(ch); return; } retryOrFail(ch, 'no-channel'); }));
-    l.on('refused', mine((status, afterS) => {
-      if (slot === PERSON_SLOT && (status === 400 || status === 409)) { ch.link = null; personRefused(ch, status); return; }
+    l.on('nochannel', mine(() => { ch.link = null; if (nextForm(ch)) { dial(ch); return; } retryOrFail(ch, 'no-channel'); }));
+    l.on('refused', mine((status, afterS, body) => {
+      if (slot === CHAIN_SLOT && status === 400 && body === 'bad handle') {
+        ch.link = null;
+        relayHasChainSlots = false;
+        ch.formAt = 0;
+        if (ch.rid) sys(ch, 'waiting', 'relay-without-chain-slots');
+        dial(ch);
+        return;
+      }
+      if (slot === CHAIN_SLOT && status === 400 && body === 'bad chain') { ch.link = null; personRefused(ch, 'bad-chain'); return; }
+      if (slot === CHAIN_SLOT && (status === 400 || (status === 403 && body === 'no box key'))) {
+        ch.link = null;
+        ch.noChainSlot = true;
+        ch.formAt = 0;
+        dial(ch);
+        return;
+      }
+      if (bySlot && (status === 400 || status === 409)) { ch.link = null; personRefused(ch, status === 400 ? 'person-unsupported' : 'slot-busy'); return; }
       if (status === 429) {
         const until = now() + (afterS ? afterS * 1000 : GLARE_RATE_LIMITED_MS);
         if (ch.role === 'join') glarePausedUntil = Math.max(glarePausedUntil, until);
@@ -497,21 +511,27 @@ export function createCollabEngine(deps) {
 
   function slotOf(ch) {
     if (!ch.to || ch.everVerified) return null;
-    if (ch.role === 'open') return PERSON_SLOT;
-    if (ch.rid || !ch.alts || !ch.alts.length) return ch.rid ? null : PERSON_SLOT;
-    return ch.alts[ch.altAt % ch.alts.length];
+    if (ch.role === 'join' && ch.rid) return null;
+    const forms = personForms(ch);
+    return forms[(ch.formAt || 0) % forms.length];
   }
 
-  function nextAlt(ch) {
-    if (ch.role !== 'join' || ch.rid || !ch.to || !ch.alts || ch.alts.length < 2) return false;
-    ch.altAt = (ch.altAt + 1) % ch.alts.length;
-    return ch.altAt !== 0;
+  function personForms(ch) {
+    if (typeof ch.to.chain !== 'string' || !relayHasChainSlots || ch.role === 'open' || ch.noChainSlot) return [PERSON_SLOT];
+    return [CHAIN_SLOT, PERSON_SLOT];
   }
 
-  function personRefused(ch, status) {
-    const reason = status === 400 ? 'person-unsupported' : 'slot-busy';
+  function nextForm(ch) {
+    if (ch.role !== 'join' || ch.rid || !ch.to) return false;
+    const n = personForms(ch).length;
+    if (n < 2) return false;
+    ch.formAt = ((ch.formAt || 0) + 1) % n;
+    return ch.formAt !== 0;
+  }
+
+  function personRefused(ch, reason) {
     if (ch.role === 'join' && !ch.rid) {
-      if (status === 409 && nextAlt(ch)) { dial(ch); return; }
+      if (reason === 'slot-busy' && nextForm(ch)) { dial(ch); return; }
       failJoin(ch, reason);
       return;
     }
@@ -595,7 +615,10 @@ export function createCollabEngine(deps) {
     if (ch.reconnectSince == null) ch.reconnectSince = t;
     if (t - ch.reconnectSince >= RECONNECT_MAX_MS) { peerGone(ch); return; }
     untimer(ch, 'idle');
+    ch.idleAt = null;
     dropLink(ch);
+    ch.openChainAcc = null;
+    ch.chainPace = null;
     ch.waitOn = null;
     ch.warning = null;
     ch.prompt = null;
@@ -617,6 +640,7 @@ export function createCollabEngine(deps) {
 
   function fail(ch, reason) {
     if (FINAL.has(ch.state)) return;
+    ch.ownVerifiedFp = null;
     if (ch.rid) sys(ch, 'rejected', reason);
     if (FINAL.has(ch.state)) return;
     dropLink(ch);
@@ -636,21 +660,55 @@ export function createCollabEngine(deps) {
     ch.att = {
       nO: info.nO, nJ: info.nJ, localDtls: info.localDtls, remoteDtls: info.remoteDtls,
       peerHello: false, decided: null, peerSignal: null,
+      peerChain: Array.isArray(info.peerChain) ? info.peerChain : [],
+      chainAcc: null, chainLines: null, peerHelloFrame: null, sentHello: false,
     };
     timer(ch, 'handshake', HANDSHAKE_MS, () => fail(ch, 'handshake-timeout'));
     if (ch.role === 'join' && !sendHello(ch)) fail(ch, 'no-hello');
   }
 
+  let ownCached = null;
+  let ownKey = '';
+  function currentChain() {
+    let lines = [];
+    try { lines = ownChain(); } catch { lines = []; }
+    if (!Array.isArray(lines)) return { ok: false, lines: [] };
+    const key = chainKey(lines);
+    if (ownCached && ownKey === key) return ownCached;
+    const verified = verifyChain(lines);
+    ownCached = verified.ok ? { ...verified, lines } : { ok: false, lines };
+    ownKey = key;
+    return ownCached;
+  }
+
+  function chainKey(lines) {
+    const h = createHash('sha256');
+    h.update(String(lines.length));
+    for (const line of lines) h.update('\n').update(line);
+    return h.digest('base64url');
+  }
+
   function sendHello(ch) {
     const a = ch.att;
+    const mine = currentChain();
+    if (!mine.ok) return false;
     const gistId = ownGist();
-    const hello = buildHello({
+    const hello = buildHelloV2({
       rid: ch.rid, role: ch.role, handle: ownHandle, peerHandle: ch.peer,
-      dtlsSelf: a.localDtls, dtlsPeer: a.remoteDtls, nO: a.nO, nJ: a.nJ, gist: gistId, sign,
+      dtlsSelf: a.localDtls, dtlsPeer: a.remoteDtls, nO: a.nO, nJ: a.nJ,
+      gist: gistId, chain: mine.chain, seq: mine.seq, head: mine.head, sign,
     });
-    if (!hello) return false;
+    if (!hello || !mine.active.includes(hello.fp)) return false;
+    selfFp = hello.fp;
     if (!record(ch, { dir: 'out', hello: helloRec(hello) })) return false;
-    return sendFrame(ch, hello);
+    if (!sendFrame(ch, hello)) return false;
+    const parts = chainFrames(mine.lines);
+    if (!parts) return false;
+    for (const frame of parts) {
+      if (!sendFrame(ch, frame)) return false;
+    }
+    a.sentHello = true;
+    return true;
   }
 
   const helloRec = (h) => ({
@@ -671,7 +729,11 @@ export function createCollabEngine(deps) {
     }
     const f = p.frame;
     if (f.t === 'hello') { await onHello(ch, l, f); return; }
-    if (!a.peerHello) { fail(ch, `frame:before-hello:${f.t}`); return; }
+    if (!a.peerHello) {
+      if (f.t === 'chain' && ch.state !== 'open' && !a.chainLines) { await onChainFrame(ch, l, f); return; }
+      fail(ch, `frame:before-hello:${f.t}`);
+      return;
+    }
     switch (f.t) {
       case 'held':
         if (a.peerSignal) { reject(ch, 'out-of-order'); return; }
@@ -705,6 +767,9 @@ export function createCollabEngine(deps) {
       case 'bye':
         finish(ch, 'closed', `closed-by-peer:${f.reason}`);
         return;
+      case 'chain':
+        await onChainFrame(ch, l, f);
+        return;
       default:
         reject(ch, 'unknown-type');
     }
@@ -726,40 +791,266 @@ export function createCollabEngine(deps) {
       rid: ch.rid, role: ch.role, ownHandle, peerHandle: ch.peer, nO: a.nO, nJ: a.nJ,
       remoteDtls: a.remoteDtls, localDtls: a.localDtls,
     };
-    const live = ch.liveCheck === true;
-    ch.liveCheck = false;
-    const r = await checkHello(f, ctx, { gist, pinnedFor: live ? () => null : pinnedFor, onMismatch: spendPin, decide: (input) => decideFor(ch, input) });
+    const r = checkHelloV2(f, ctx);
     if (ch.link !== l || ch.att !== a || FINAL.has(ch.state)) return;
     if (!r.ok) { fail(ch, `${r.name}:${r.reason}`); return; }
     a.peerHello = true;
-    const reconnecting = ch.everVerified;
-    ch.identity = { githubId: r.identity.githubId, keyFp: r.identity.keyFp, login: r.identity.githubLogin };
-    ch.everVerified = true;
-    const d = r.decision;
-    ch.via = d.outcome === 'ok' ? d.via : null;
-    if (!record(ch, { dir: 'in', peer: ch.peer, peer_github: ch.identity.githubId, peer_key: ch.identity.keyFp, hello: helloRec(f) })) return;
-    sys(ch, 'verified', `${d.via || d.outcome}${reconnecting ? ' (reconnect)' : ''}`);
+    a.peerHelloFrame = f;
+    if (!record(ch, { dir: 'in', peer: ch.peer, peer_key: r.fp, hello: helloRec(f) })) return;
     if (FINAL.has(ch.state)) return;
-    if (ch.role === 'open' && !sendHello(ch)) { fail(ch, 'no-hello'); return; }
-    if (d.outcome === 'ok') {
-      a.decided = 'ok';
-      ch.warning = null;
-      ch.prompt = null;
-      sendFrame(ch, ackFrame(ch.seqIn));
-      evaluate(ch);
+    if (ch.role === 'open' && !a.sentHello && !sendHello(ch)) { fail(ch, 'no-hello'); return; }
+    if (a.chainLines) await finishChain(ch, l);
+  }
+
+  async function onChainFrame(ch, l, f) {
+    const a = ch.att;
+    if (!a || ch.link !== l) return;
+    const handshake = ch.state !== 'open';
+    const firstOfHandshake = handshake && !a.chainAssembly;
+    const start = firstOfHandshake || (f.part === 1 && (!handshake || !!a.chainLines));
+    if (firstOfHandshake) a.chainAssembly = true;
+    const over = admitChain(ch, f, { force: firstOfHandshake, start });
+    if (over) {
+      if (ch.state !== 'open') fail(ch, over);
+      else reject(ch, over);
       return;
     }
-    a.decided = d.outcome;
-    untimer(ch, 'handshake');
-    sendFrame(ch, heldFrame(d.outcome));
+    if (!handshake) { await onOpenChain(ch, f); return; }
+    if (start) a.chainAcc = null;
+    const got = takeChainPart(a.chainAcc, f);
+    if (!got.ok) { a.chainAcc = null; ch.chainPace = null; fail(ch, got.reason); return; }
+    a.chainAcc = got.acc;
+    if (!got.done) return;
+    a.chainLines = got.lines;
+    if (a.peerHello) await finishChain(ch, l);
+  }
+
+  function cacheLines(chainId) {
+    try {
+      const lines = readChainCache(chainId);
+      return Array.isArray(lines) ? lines : [];
+    } catch { return []; }
+  }
+
+  function rememberChain(lines, chainId) {
+    try { writeChainCache(chainId, lines); } catch { /* empty */ }
+  }
+
+  function admitChain(ch, frame, { force = false, start = frame.part === 1 } = {}) {
+    const bytes = utf8Bytes(JSON.stringify(frame));
+    if (start) {
+      const t = now();
+      ch.chainStarts = (ch.chainStarts || []).filter((at) => t - at < 60_000);
+      if (ch.chainStarts.length >= 4 && !force) return 'chain-rate';
+      ch.chainStarts.push(t);
+      ch.chainPace = { parts: 0, bytes: 0 };
+    }
+    const pace = ch.chainPace || { parts: 0, bytes: 0 };
+    if (pace.parts >= CHAIN_PARTS_MAX || pace.bytes + bytes > CHAIN_TOTAL_MAX) return 'chain-rate';
+    pace.parts += 1;
+    pace.bytes += bytes;
+    ch.chainPace = pace;
+    return null;
+  }
+
+  function writeChainPin(pin) {
+    let conflict = false;
+    const wrote = peopleStore.update((doc) => {
+      if (!doc.chains || !hasOwn(doc.chains, pin.chain)) { conflict = true; return null; }
+      return advanceChainPin(doc, pin);
+    });
+    if (!wrote.ok || conflict) return { ok: false, reason: conflict ? 'pin-conflict' : wrote.reason };
+    return wrote;
+  }
+
+  function writePersonPin(githubId, pin) {
+    const key = String(githubId);
+    let conflict = false;
+    const wrote = peopleStore.update((doc) => {
+      const rec = doc.people[key];
+      if (!rec) { conflict = true; return null; }
+      const seq = Number.isSafeInteger(rec.seq) ? rec.seq : 0;
+      if (rec.chain && (rec.chain !== pin.chain || seq > pin.seq)) { conflict = true; return null; }
+      const inChains = !!(doc.chains && hasOwn(doc.chains, pin.chain));
+      if (rec.chain === pin.chain && seq === pin.seq && rec.hash === pin.hash && !inChains) return null;
+      const chains = { ...(doc.chains || {}) };
+      delete chains[pin.chain];
+      return { ...doc, people: { ...doc.people, [key]: { ...rec, chain: pin.chain, seq: pin.seq, hash: pin.hash } }, chains };
+    });
+    if (!wrote.ok || conflict) return { ok: false, reason: conflict ? 'pin-conflict' : wrote.reason };
+    return wrote;
+  }
+
+  function closeForChain(ch, reason) {
+    const bye = canBye(ch) && sendFrame(ch, byeFrame(reason));
+    finish(ch, 'closed', reason, { linger: !!bye });
+  }
+
+  function sweepInactive(chainId, active, except) {
+    if (!chainId || !Array.isArray(active)) return;
+    for (const ch of [...channels.values()]) {
+      if (ch === except || FINAL.has(ch.state) || !ch.identity) continue;
+      if (ch.identity.chain !== chainId) continue;
+      if (!active.includes(ch.identity.keyFp)) closeForChain(ch, 'peer-revoked');
+    }
+  }
+
+  const CHAIN_HOLDS = new Set(['chain-rollback', 'chain-fork', 'chain-reset']);
+
+  function emitChainHold(ch, reason) {
+    const bare = String(reason || '').startsWith('peer:') ? String(reason).slice(5) : String(reason || '');
+    if (!CHAIN_HOLDS.has(bare) || typeof ch.warning !== 'string' || !ch.warning) return;
+    events.emit('notice', { text: ch.warning, reason, peer: ch.peer });
+  }
+
+  function holdChannel(ch, reason) {
+    ch.ownVerifiedFp = null;
     ch.waitOn = 'self';
-    ch.warning = d.warning || null;
-    ch.prompt = d.prompt || null;
-    sys(ch, d.outcome === 'confirming' ? 'confirming' : 'held', d.outcome);
+    ch.warning = ownerHoldNotice(reason);
+    ch.prompt = null;
+    sendFrame(ch, heldFrame(reason));
+    sys(ch, 'held', reason);
     if (FINAL.has(ch.state)) return;
-    setState(ch, d.outcome === 'confirming' ? 'confirming' : 'held', { reason: d.outcome });
+    setState(ch, 'held', { reason });
+    emitChainHold(ch, reason);
     startPing(ch);
     syncRecheck();
+  }
+
+  async function finishChain(ch, l) {
+    const a = ch.att;
+    if (!a || a.decided || !a.peerHelloFrame || !a.chainLines) return;
+    const hello = a.peerHelloFrame;
+    const trust = trustForDecision();
+    if (!trust.ok) { fail(ch, `people-store-${trust.reason}`); return; }
+    const mine = currentChain();
+    const reconnecting = !!(ch.everVerified && ch.identity && (ch.identity.githubId != null || ch.via === 'chain'));
+    if (typeof hello.fp === 'string') proofAttempts.set(hello.fp, a);
+    let result;
+    try {
+      result = await decideChain({
+        hello,
+        copies: { peer: a.chainLines, rv: a.peerChain, cache: cacheLines(hello.chain) },
+        own: mine.ok ? { chain: mine.chain, seq: mine.seq, head: mine.head, lines: mine.lines } : null,
+        people: trust.people,
+        blocked: trust.blocked,
+        chains: trust.chains,
+        blockedChains: trust.blockedChains,
+        proof,
+        toId: ch.to ? ch.to.id : (reconnecting && ch.via === 'person' ? ch.identity.githubId : null),
+      });
+    } finally {
+      if (typeof hello.fp === 'string' && proofAttempts.get(hello.fp) === a) proofAttempts.delete(hello.fp);
+    }
+    if (ch.link !== l || ch.att !== a || FINAL.has(ch.state) || a.decided) return;
+    if (ch.to && (result.via === 'chain' || (result.githubId != null && result.githubId !== ch.to.id))) { fail(ch, 'person-mismatch'); return; }
+    if (result.outcome === 'held') {
+      a.decided = result.reason;
+      ch.identity = {
+        githubId: result.githubId || null, keyFp: hello.fp, login: '', chain: hello.chain,
+        ...(result.via === 'chain' ? { eldestId: result.eldestId != null ? result.eldestId : null } : {}),
+      };
+      ch.via = mine.ok && hello.chain === mine.chain ? 'own' : (result.via === 'chain' ? 'chain' : 'person');
+      ch.ownVerifiedFp = null;
+      ch.everVerified = true;
+      untimer(ch, 'handshake');
+      holdChannel(ch, result.reason);
+      return;
+    }
+    if (!result.ok) { ch.ownVerifiedFp = null; fail(ch, result.reason); return; }
+    if (reconnecting && (result.githubId !== ch.identity.githubId || (result.via === 'chain') !== (ch.via === 'chain')
+      || (ch.identity.chain && result.chain !== ch.identity.chain))) {
+      fail(ch, 'peer-changed');
+      return;
+    }
+    if (result.pin) {
+      const wrote = result.via === 'chain' ? writeChainPin(result) : writePersonPin(result.githubId, result);
+      if (!wrote.ok) { fail(ch, wrote.reason === 'pin-conflict' ? 'pin-conflict' : 'people-store-write'); return; }
+      sweepInactive(result.chain, result.active, ch);
+    }
+    if (result.lines) rememberChain(result.lines, result.chain);
+    ch.identity = {
+      githubId: result.githubId, keyFp: result.keyFp, login: result.githubLogin || '', chain: result.chain,
+      ...(result.via === 'chain' ? { eldestId: result.eldestId == null ? null : result.eldestId } : {}),
+    };
+    ch.everVerified = true;
+    ch.via = result.via === 'own' ? 'own' : (result.via === 'chain' ? 'chain' : 'person');
+    ch.ownVerifiedFp = result.ok === true && result.via === 'own' && typeof result.keyFp === 'string' ? result.keyFp : null;
+    sys(ch, 'verified', `${result.via}${reconnecting ? ' (reconnect)' : ''}`);
+    if (FINAL.has(ch.state)) return;
+    a.decided = 'ok';
+    ch.warning = null;
+    ch.prompt = null;
+    sendFrame(ch, ackFrame(ch.seqIn));
+    evaluate(ch);
+  }
+
+  async function onOpenChain(ch, f) {
+    if (f.part === 1) ch.openChainAcc = null;
+    const got = takeChainPart(ch.openChainAcc, f);
+    if (!got.ok) {
+      ch.openChainAcc = null;
+      ch.chainPace = null;
+      reject(ch, 'chain-part');
+      return;
+    }
+    ch.openChainAcc = got.acc;
+    if (!got.done) return;
+    ch.openChainAcc = null;
+    ch.chainPace = null;
+    if (!verifyChain(got.lines).ok) { reject(ch, 'chain-part'); return; }
+    const hello = ch.att && ch.att.peerHelloFrame;
+    if (!hello || !ch.identity) return;
+    if (ch.trustReview) return;
+    const mine = currentChain();
+    const trust = trustForDecision();
+    const person = trust.ok && trust.people ? trust.people[String(ch.identity.githubId)] : null;
+    const copies = [got.lines];
+    let pin = null;
+    if (ch.via === 'own' && mine.ok && hello.chain === mine.chain) {
+      copies.push(mine.lines);
+      pin = { chain: mine.chain, seq: mine.seq, hash: mine.head };
+    } else if (ch.via === 'chain') {
+      const rec = trust.ok && trust.chains ? trust.chains[ch.identity.chain] : null;
+      if (!rec) { closeForChain(ch, 'untrusted'); return; }
+      pin = Number.isSafeInteger(rec.seq) ? { chain: ch.identity.chain, seq: rec.seq, hash: rec.hash } : null;
+    } else if (person && person.chain) {
+      pin = { chain: person.chain, seq: person.seq, hash: person.hash };
+    }
+    const cached = cacheLines(hello.chain);
+    if (cached.length) copies.push(cached);
+    const picked = chooseCopy(copies, pin, hello.chain);
+    if (!picked.ok) {
+      if (picked.rule === 'chain-fork' || picked.rule === 'chain-rollback' || picked.rule === 'chain-reset') {
+        holdChannel(ch, picked.rule);
+        return;
+      }
+      reject(ch, 'chain-part');
+      return;
+    }
+    const fp = selfFp || ownFp();
+    if (ch.via === 'own' && fp && !picked.active.includes(fp)) {
+      for (const other of [...channels.values()]) {
+        if (!FINAL.has(other.state)) closeForChain(other, 'revoked');
+      }
+      return;
+    }
+    if (!picked.active.includes(ch.identity.keyFp) || !picked.active.includes(hello.fp)) {
+      closeForChain(ch, 'peer-revoked');
+      return;
+    }
+    if (ch.via === 'person') {
+      const wrote = writePersonPin(ch.identity.githubId, { chain: picked.chain, seq: picked.seq, hash: picked.head });
+      if (!wrote.ok && wrote.reason !== 'pin-conflict') { closeForChain(ch, 'untrusted'); return; }
+      if (wrote.ok) sweepInactive(picked.chain, picked.active, ch);
+    } else if (ch.via === 'chain') {
+      const wrote = writeChainPin({ chain: picked.chain, seq: picked.seq, hash: picked.head });
+      if (!wrote.ok && wrote.reason !== 'pin-conflict') { closeForChain(ch, 'untrusted'); return; }
+      if (wrote.ok) sweepInactive(picked.chain, picked.active, ch);
+    } else if (ch.via === 'own') {
+      sweepInactive(picked.chain, picked.active, ch);
+    }
+    rememberChain(picked.lines, picked.chain);
   }
 
   function onPeerHeld(ch, reason) {
@@ -769,6 +1060,7 @@ export function createCollabEngine(deps) {
     if (FINAL.has(ch.state)) return;
     if (a.decided && a.decided !== 'ok') return;
     ch.waitOn = 'peer';
+    ch.warning = peerHoldSentence(reason);
     setState(ch, reason === 'confirming' ? 'confirming' : 'held', { reason: `peer:${reason}` });
     startPing(ch);
   }
@@ -848,7 +1140,7 @@ export function createCollabEngine(deps) {
 
   function pump(ch) {
     untimer(ch, 'pace');
-    if (ch.state !== 'open' || !ch.link) return;
+    if (ch.trustReview || ch.state !== 'open' || !ch.link) return;
     while (ch.pending.length) {
       const f = ch.pending[0];
       const bytes = f.t === 'msg' ? utf8Bytes(f.text) : 0;
@@ -863,6 +1155,7 @@ export function createCollabEngine(deps) {
   }
 
   function openForPeer(ch, t) {
+    if (ch.trustReview) return false;
     if (ch.state === 'open') return true;
     if (inHandshake(ch.att)) fail(ch, `frame:${t}-before-open`);
     else reject(ch, 'not-open');
@@ -905,7 +1198,7 @@ export function createCollabEngine(deps) {
       const cleared = clearedNow(ch);
       if (!cleared) continue;
       if (cleared === 'person') {
-        const ppl = trustState().people;
+        const ppl = trustForDecision().people;
         ch.personTried = { added: ppl && ppl[String(ch.identity.githubId)] ? ppl[String(ch.identity.githubId)].added : '', at: now() };
         ch.liveCheck = true;
         reconnect(ch, 'person-trusted');
@@ -931,19 +1224,16 @@ export function createCollabEngine(deps) {
   function checkPeer(peer) {
     if (typeof peer !== 'string' || !HANDLE_RE.test(peer)) throw new CollabError('bad-handle');
     if (peer === ownHandle) throw new CollabError('self');
-    const g = ownGist();
-    if (!g) throw new CollabError('no-gist');
+    if (!collabOn()) throw new CollabError('collab-off');
   }
 
   function checkTo(to) {
     if (!to || typeof to !== 'object' || !Number.isSafeInteger(to.id) || to.id <= 0 || typeof to.login !== 'string') throw new CollabError('bad-person');
+    if (to.chain != null && (typeof to.chain !== 'string' || !CHAIN_ID_RE.test(to.chain))) throw new CollabError('bad-person');
     if (to.id === ownGithubId()) throw new CollabError('self');
-    const g = ownGist();
-    if (!g) throw new CollabError('no-gist');
+    if (!collabOn()) throw new CollabError('collab-off');
   }
-  const cleanTo = (to) => ({ id: to.id, login: String(to.login).slice(0, 39) });
-  const cleanAlts = (alts) => [...new Set((Array.isArray(alts) ? alts : [])
-    .filter((h) => typeof h === 'string' && HANDLE_RE.test(h) && h !== ownHandle))].slice(0, PERSON_ALTS_MAX);
+  const cleanTo = (to) => ({ id: to.id, login: String(to.login).slice(0, 39), ...(typeof to.chain === 'string' ? { chain: to.chain } : {}) });
   const withPerson = (c, id) => (c.to && c.to.id === id) || (c.identity && c.identity.githubId === id);
   function liveWithPerson(id) {
     const live = [...channels.values()].filter((c) => c.rid && withPerson(c, id) && !FINAL.has(c.state))
@@ -972,8 +1262,8 @@ export function createCollabEngine(deps) {
     return startJoin({ peer, waitMs: 0, lifeS, idleS }).then((r) => r, () => null);
   }
 
-  function open({ peer, to, alts, ttl_s: ttlS, max_life_s: lifeS, idle_s: idleS, note, force = false } = {}) {
-    if (to !== undefined) return openPerson({ to, alts, ttlS, lifeS, idleS, note, force });
+  function open({ peer, to, ttl_s: ttlS, max_life_s: lifeS, idle_s: idleS, note, force = false } = {}) {
+    if (to !== undefined) return openPerson({ to, ttlS, lifeS, idleS, note, force });
     try { checkPeer(peer); } catch (e) { return Promise.reject(e); }
     const have = force ? slotHolder(peer) : liveWith(peer);
     if (have) return Promise.resolve(existing(have));
@@ -988,7 +1278,7 @@ export function createCollabEngine(deps) {
     });
   }
 
-  function openPerson({ to, alts, ttlS, lifeS, idleS, note, force }) {
+  function openPerson({ to, ttlS, lifeS, idleS, note, force }) {
     try { checkTo(to); } catch (e) { return Promise.reject(e); }
     const who = cleanTo(to);
     const have = force ? personSlotHolder(who.id) : liveWithPerson(who.id);
@@ -997,9 +1287,10 @@ export function createCollabEngine(deps) {
     let probe = Promise.resolve(null);
     if (glareWait({ open: true }) === 0) {
       spendGlare();
-      probe = startJoin({ to: who, alts, waitMs: 0, lifeS, idleS }).then((r) => r, () => null);
+      probe = startJoin({ to: who, waitMs: 0, lifeS, idleS }).then((r) => r, (e) => (e && FINAL_REFUSALS.has(e.code) ? { refused: e } : null));
     }
     return probe.then((j) => {
+      if (j && j.refused) throw j.refused;
       if (j) return { channel_id: j.channel_id, state: j.state, expires_at: null, joined: true };
       const again = force ? personSlotHolder(who.id) : liveWithPerson(who.id);
       if (again) return existing(again);
@@ -1075,7 +1366,7 @@ export function createCollabEngine(deps) {
     const busy = [...channels.values()].some((c) => c !== ch && same(c) && !FINAL.has(c.state));
     if (busy || active() >= max) { next(step()); return; }
     spendGlare();
-    const target = ch.to ? { to: ch.to, alts: [] } : { peer: ch.peer };
+    const target = ch.to ? { to: ch.to } : { peer: ch.peer };
     startJoin({ ...target, waitMs: 0, lifeS: ch.lifeS, idleS: ch.idleS }).then((j) => {
       if (FINAL.has(ch.state) || ch.state === 'open') { try { close(j.channel_id, 'superseded'); } catch { /* empty */ } return; }
       ch.glareJoin = j.channel_id;
@@ -1083,24 +1374,24 @@ export function createCollabEngine(deps) {
     }, () => { next(step()); });
   }
 
-  function join({ peer, to, alts, wait_s: waitS, max_life_s: lifeS, idle_s: idleS } = {}) {
+  function join({ peer, to, wait_s: waitS, max_life_s: lifeS, idle_s: idleS } = {}) {
     const waitMs = clampInt(waitS, 1, 600, JOIN_WAIT_DEFAULT_S) * 1000;
     if (to !== undefined) {
       try { checkTo(to); } catch (e) { return Promise.reject(e); }
-      return startJoin({ to: cleanTo(to), alts, waitMs, lifeS, idleS });
+      return startJoin({ to: cleanTo(to), waitMs, lifeS, idleS });
     }
     try { checkPeer(peer); } catch (e) { return Promise.reject(e); }
     return startJoin({ peer, waitMs, lifeS, idleS });
   }
 
-  function startJoin({ peer = null, to = null, alts, waitMs, lifeS, idleS }) {
+  function startJoin({ peer = null, to = null, waitMs, lifeS, idleS }) {
     if (active() >= max) return Promise.reject(new CollabError('too-many-channels'));
     const t = now();
     const ch = newChannel({
       rid: null, role: 'join', peer: to ? null : peer, to, created: t,
       lifeS: clampInt(lifeS, JOIN_TTL_MIN_S, LIFE_MAX_S, LIFE_DEFAULT_S), idleS: clampInt(idleS, 60, LIFE_MAX_S, IDLE_DEFAULT_S),
     });
-    if (to) { ch.alts = [PERSON_SLOT, ...cleanAlts(alts)]; ch.altAt = 0; }
+    if (to) ch.formAt = 0;
     ch.waitUntil = t + waitMs;
     ch.pendingSlot = true;
     pendingJoins += 1;
@@ -1120,7 +1411,13 @@ export function createCollabEngine(deps) {
   function send(rid, { text, reply_to: replyTo, by } = {}) {
     const ch = channels.get(rid);
     if (!ch) throw new CollabError('no-channel');
-    if (ch.state !== 'open') throw Object.assign(new CollabError('not-open'), { state: ch.state, warning: ch.warning || null });
+    if (ch.trustReview || ch.state !== 'open') {
+      throw Object.assign(new CollabError('not-open'), {
+        state: ch.trustReview ? 'held' : ch.state,
+        reason: ch.trustReview ? 'trust-review' : (ch.reason || null),
+        warning: ch.trustReview ? TRUST_REVIEW_WARNING : (ch.warning || null),
+      });
+    }
     const bad = checkOutboundText(text);
     if (bad) throw new CollabError(bad);
     if (replyTo != null && !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(String(replyTo))) throw new CollabError('bad-reply-to');
@@ -1142,7 +1439,13 @@ export function createCollabEngine(deps) {
   async function sendFile(rid, { path, reply_to: replyTo, by } = {}) {
     const ch = channels.get(rid);
     if (!ch) throw new CollabError('no-channel');
-    if (ch.state !== 'open') throw Object.assign(new CollabError('not-open'), { state: ch.state, warning: ch.warning || null });
+    if (ch.trustReview || ch.state !== 'open') {
+      throw Object.assign(new CollabError('not-open'), {
+        state: ch.trustReview ? 'held' : ch.state,
+        reason: ch.trustReview ? 'trust-review' : (ch.reason || null),
+        warning: ch.trustReview ? TRUST_REVIEW_WARNING : (ch.warning || null),
+      });
+    }
     if (replyTo != null && !ULID_RE.test(String(replyTo))) throw new CollabError('bad-reply-to');
     if (transfers.inFlightOut(ch) >= TRANSFERS_MAX) throw new CollabError('too-many-transfers');
     if (ch.pending.length + ch.outbox.length >= SEND_QUEUE_MAX) throw new CollabError('backlog');
@@ -1155,7 +1458,7 @@ export function createCollabEngine(deps) {
     } finally {
       ch.preparing -= 1;
     }
-    const again = ch.state !== 'open' ? 'not-open'
+    const again = (ch.trustReview || ch.state !== 'open') ? 'not-open'
       : transfers.inFlightOut(ch) >= TRANSFERS_MAX ? 'too-many-transfers'
         : ch.pending.length + ch.outbox.length >= SEND_QUEUE_MAX ? 'backlog' : null;
     if (again) { closeSource(src.fd); throw new CollabError(again); }
@@ -1202,7 +1505,6 @@ export function createCollabEngine(deps) {
   }
 
   function resume() {
-    migrateOnce();
     const t = now();
     const rows = store.readChannels();
     const out = [];
@@ -1213,7 +1515,10 @@ export function createCollabEngine(deps) {
       const deadline = Date.parse(r.deadline);
       const expiresAt = r.expires_at ? Date.parse(r.expires_at) : null;
       const to = r.to && typeof r.to === 'object' && Number.isSafeInteger(r.to.github_id) && r.to.github_id > 0
-        && typeof r.to.login === 'string' ? { id: r.to.github_id, login: r.to.login.slice(0, 39) } : null;
+        && typeof r.to.login === 'string' ? {
+          id: r.to.github_id, login: r.to.login.slice(0, 39),
+          ...(typeof r.to.chain === 'string' && CHAIN_ID_RE.test(r.to.chain) ? { chain: r.to.chain } : {}),
+        } : null;
       const handleOk = typeof r.peer === 'string' && HANDLE_RE.test(r.peer);
       const peerOk = handleOk || (to && r.peer == null && r.role === 'open' && !LIVE_AFTER_VERIFY.has(r.state));
       if ((r.role !== 'open' && r.role !== 'join') || !peerOk || !Number.isFinite(created) || !Number.isFinite(deadline)) continue;
@@ -1299,7 +1604,7 @@ export function createCollabEngine(deps) {
   }
 
   function sendRead(ch) {
-    if (!negotiated(ch) || ch.state !== 'open') return;
+    if (ch.trustReview || !negotiated(ch) || ch.state !== 'open') return;
     const high = Math.max(ch.readHigh || 0, maxCursor(ch.cursors));
     ch.readHigh = high;
     if (high <= ch.rr.sent) return;
@@ -1316,10 +1621,16 @@ export function createCollabEngine(deps) {
       rr.capsSeen = true;
       rr.peer = f.caps.includes(CAP_READ);
       if (ch.state === 'open') { setReceipts(ch, negotiated(ch)); sendRead(ch); }
+      if (rr.earlyRead != null) { const seq = rr.earlyRead; rr.earlyRead = null; takeRead(ch, seq); }
       return;
     }
+    if (!rr.capsSeen) { rr.earlyRead = Math.max(rr.earlyRead || 0, f.seq); return; }
+    takeRead(ch, f.seq);
+  }
+
+  function takeRead(ch, seq) {
     if (ch.state !== 'open') return;
-    const next = acceptRead(f.seq, { negotiated: negotiated(ch), seqOut: ch.seqOut, peerRead: ch.peerRead });
+    const next = acceptRead(seq, { negotiated: negotiated(ch), seqOut: ch.seqOut, peerRead: ch.peerRead });
     if (next == null) return;
     ch.peerRead = next;
     persist(ch);
@@ -1335,7 +1646,28 @@ export function createCollabEngine(deps) {
     }
   }
 
-  migrateOnce();
+  function announceChain(lines) {
+    if (!Array.isArray(lines)) return;
+    const verified = verifyChain(lines);
+    if (!verified.ok) return;
+    ownCached = { ...verified, lines };
+    ownKey = chainKey(lines);
+    const parts = chainFrames(lines);
+    const fp = selfFp || ownFp();
+    const selfGone = !!(fp && !verified.active.includes(fp));
+    for (const ch of [...channels.values()]) {
+      if (FINAL.has(ch.state)) continue;
+      if (parts && ch.state === 'open' && ch.link && !ch.trustReview) {
+        for (const frame of parts) {
+          if (!sendFrame(ch, frame)) break;
+        }
+      }
+      if (selfGone) { closeForChain(ch, 'revoked'); continue; }
+      if (ch.via === 'own' && ch.identity && !verified.active.includes(ch.identity.keyFp)) {
+        closeForChain(ch, 'peer-revoked');
+      }
+    }
+  }
 
   return {
     events,
@@ -1348,6 +1680,7 @@ export function createCollabEngine(deps) {
     resume,
     recheck,
     cursor,
+    announceChain,
     shutdown,
     list: () => [...channels.values()].filter((c) => c.rid).map(view),
     get: (rid) => (channels.has(rid) ? view(channels.get(rid)) : null),
@@ -1365,6 +1698,60 @@ export function readReceiptsSetting({ configDir, env = process.env } = {}) {
   return row ? row.value === true : true;
 }
 
+const SUSPEND_READ_SELF = 'SHA256:' + 'A'.repeat(43);
+
+function fileStamp(file) {
+  try {
+    const st = statSync(file);
+    return st.mtimeMs + ':' + st.size;
+  } catch {
+    return 'missing';
+  }
+}
+
+export function suspendedIdsForBox(configDir) {
+  let cache = null;
+  let seen = '';
+  return () => {
+    try {
+      const dir = socialDir(configDir);
+      const file = syncPath(configDir);
+      const peopleFile = peoplePath(peersPath(configDir));
+      const mark = fileStamp(join(dir, CHAIN_FILE)) + '|' + fileStamp(join(dir, STATE_FILE)) + '|' + fileStamp(file) + '|' + fileStamp(peopleFile);
+      if (cache && seen === mark) return cache;
+      seen = mark;
+      cache = [];
+      if (!existsSync(file)) return cache;
+      const lines = readChain(dir);
+      const verified = verifyChain(lines);
+      if (!verified || verified.ok !== true) return cache;
+      const st = readState(dir);
+      if (st && st.chain && st.chain !== verified.chain) return cache;
+      const sync = createSyncStore({ file, self: SUSPEND_READ_SELF, unsigned: true });
+      const doc = sync.read();
+      cache = flaggedTrusts(doc, {
+        active: verified.active,
+        revoked: revokedKeyFps(lines, verified.active),
+        priorActive: st.priorActive,
+        self: boxOwnFingerprint(configDir),
+        lifted: liftedChainsIn(peopleFile),
+      }).map((row) => (row.githubId != null ? row.githubId : row.chain));
+      return cache;
+    } catch {
+      cache = [];
+      return cache;
+    }
+  };
+}
+
+export function collabEngineDeps(configDir, opts) {
+  return { ...(opts || {}), suspendedIds: suspendedIdsForBox(configDir) };
+}
+
+export function collabChannelRouteDeps(configDir, opts) {
+  return { ...(opts || {}), suspendedIds: suspendedIdsForBox(configDir) };
+}
+
 let _engine = null;
 export const collabEngine = () => _engine;
 
@@ -1374,19 +1761,27 @@ export async function startCollabEngine({ SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFI
   const ndcMod = await import('node-datachannel').catch(() => null);
   const ndc = ndcMod && (ndcMod.default || ndcMod);
   if (!WS || !ndc) { log('[termtether/collab] ws or node-datachannel unavailable: collaboration channels off'); return null; }
-  const { boxIdentity, signCollab } = await import('./identity.mjs');
-  const { verifyGist } = await import('./gist-verify.mjs');
+  const { boxIdentity, signCollabV2 } = await import('./identity.mjs');
+  const { chainProof } = await import('./chain-proof.mjs');
+  const { collabSwitchOn } = await import('./collab-switch.mjs');
   const { collabGistId, githubIdForBox } = await import('./github-identity.mjs');
+  const { readPeer, writePeer, socialStateDir } = await import('./social-store.mjs');
   const configDir = CONFIG_DIR || process.env.TT_CONFIG_DIR || join(homedir(), '.config', 'termtether');
-  _engine = createCollabEngine({
+  const peerDir = socialStateDir(process.env, homedir());
+  _engine = createCollabEngine(collabEngineDeps(configDir, {
     host: SIGNAL_HOST, cred: TT_CRED, ownHandle: TT_HANDLE, WS, ndc,
+    collabOn: () => collabSwitchOn({ configDir }),
     ownGist: () => {
       const id = boxIdentity();
       return collabGistId({ configDir, boxGist: id && id.gist && id.gist.id });
     },
     ownGithubId: () => githubIdForBox({ configDir }),
-    gist: (args) => verifyGist(args),
-    sign: signCollab,
+    proof: chainProof({ base: RELAY_BASE }),
+    sign: signCollabV2,
+    ownChain: () => { try { return readChain(socialDir(configDir)); } catch { return []; } },
+    readChainCache: (id) => readPeer(peerDir, id),
+    writeChainCache: (id, lines) => { try { writePeer(peerDir, id, lines); } catch { /* empty */ } },
+    ownFp: () => { const id = boxIdentity(); return id && id.fp; },
     peersFile: peersPath(configDir),
     ...(STATE_DIR ? { store: createCollabStore({ dir: STATE_DIR }) } : {}),
     relay: RELAY_BASE,
@@ -1394,7 +1789,14 @@ export async function startCollabEngine({ SIGNAL_HOST, TT_HANDLE, TT_CRED, CONFI
     readReceipts: () => readReceiptsSetting({ configDir, env: process.env }),
     ...(typeof link === 'function' ? { link } : {}),
     log,
-  });
+  }));
   _engine.resume();
   return _engine;
+}
+
+export function stopCollabEngine() {
+  if (_engine && typeof _engine.shutdown === 'function') {
+    try { _engine.shutdown(); } catch { /* empty */ }
+  }
+  _engine = null;
 }

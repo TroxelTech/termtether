@@ -6,6 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import '../scratch-home.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'tt-local-rtc-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });

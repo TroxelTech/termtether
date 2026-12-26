@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import '../scratch-home.mjs';
 import { ownerOnlyRefused, requestIsOwner, OWNER_ONLY_BODY, requestRole, READ_ONLY_BODY } from './owner-guard.mjs';
 import { ownerOnlyRoutes, classify, methodAllowed, readOnlyAllowed } from './route-policy.mjs';
 import { ownerTag, OWNER_TAG_RE } from './client-owner.mjs';
@@ -12,6 +13,7 @@ import {
   createMcpClassLimiter, mcpOwnerOnlyExceptions,
 } from './mcp-token.mjs';
 import { boxSrc } from './box-src.mjs';
+import { sendMcpPush, sendQuestionPush } from './push-quiet.mjs';
 
 const T = '/__termtether';
 const PROXY = readFileSync(new URL('./proxy.mjs', import.meta.url), 'utf8');
@@ -147,11 +149,13 @@ const SERVE_PUSH = (() => {
   const at = src.indexOf('function servePush(');
   return src.slice(at, src.indexOf('\n}\n', at) + 2);
 })();
-function push({ mcp = false, token = '', body, enabled = true, allow = () => true }) {
+function push({ mcp = false, token = '', body, enabled = true, allow = () => true, inView = () => false }) {
   const sent = [];
-  const serve = new Function('PUSH_ENABLED', 'PUSH_TOKEN', 'safeEqual', 'JSON_HEADERS', 'readJsonBody', 'broadcastPush', 'mcpPushMessage', 'TT_HANDLE', 'mcpClassPushAllowed',
-    `${SERVE_PUSH}\nreturn servePush;`)(enabled, PUSH_TOKEN, safeEqual, JSON_HEADERS, (_r, cb) => cb(body),
-    (m, cb) => { sent.push(m); cb({ sent: 1 }); }, mcpPushMessage, 'box1', allow);
+  const serve = new Function('PUSH_ENABLED', 'PUSH_TOKEN', 'safeEqual', 'JSON_HEADERS', 'readJsonBody', 'broadcastPush', 'mcpPushMessage', 'TT_HANDLE', 'mcpClassPushAllowed', 'sendMcpPush', 'sendQuestionPush',
+    `${SERVE_PUSH}\nreturn servePush;`)(enabled, PUSH_TOKEN, safeEqual, JSON_HEADERS, (_r, _s, cb) => cb(body),
+    (m, cb) => { sent.push(m); cb({ sent: 1 }); }, mcpPushMessage, 'box1', allow,
+    (built, send, reply) => sendMcpPush(built, send, reply, (b, cb) => cb(inView(b.win))),
+    (m, send, reply) => sendQuestionPush(m, send, reply, (b, cb) => cb(inView(b.win))));
   const req = { method: 'POST', headers: token ? { 'x-termtether-token': token } : {}, ...(mcp ? { _ttMcp: true } : {}) };
   const res = { status: 0, body: '', writeHead(s) { this.status = s; }, end(b) { this.body = b || ''; } };
   serve(req, res);
@@ -171,6 +175,22 @@ test('(d) an MCP push reaches broadcastPush with key stripped and the title forc
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0], { title: 'Agent: claude in main:3', body: 'allow?', win: 'main:3', urgent: true, tag: 'termtether-mcp:box1:main:3' });
   assert.ok(!('key' in sent[0]), 'no key, so broadcastPush mints no Approve nonce (it needs win && key)');
+});
+
+test('an MCP push for a window the person has open is held for later, an urgent one goes, and a hook push is not held', () => {
+  const mine = { ...HOOKISH, urgent: false, pane: '%3' };
+  const held = push({ mcp: true, body: mine, inView: (w) => w === 'main:3' });
+  assert.equal(held.status, 200);
+  assert.deepEqual(held.sent, []);
+  assert.deepEqual(JSON.parse(held.body), { ok: true, sent: 0, suppressed: 'visible', later: true });
+  assert.equal(push({ mcp: true, body: mine, inView: (w) => w === 'main:4' }).sent[0].pane, '%3', 'another window: sent');
+  assert.ok(!('pane' in push({ mcp: true, body: { ...mine, pane: '%3;x' }, inView: () => false }).sent[0]), 'only a pane id');
+  assert.equal(push({ mcp: true, body: HOOKISH, inView: () => true }).sent.length, 1, 'urgent: at once');
+  assert.equal(push({ token: PUSH_TOKEN, body: mine, inView: () => true }).sent.length, 1, 'the hook\'s own push keeps its rules');
+  const ask = { ...HOOKISH, question: { pane: '%3', id: 'p1-2' } };
+  assert.equal(push({ token: PUSH_TOKEN, body: ask, inView: () => true }).sent.length, 0);
+  assert.equal(push({ token: PUSH_TOKEN, body: ask, inView: () => false }).sent[0].urgent, true);
+  assert.equal(push({ mcp: true, body: ask, inView: () => true }).sent.length, 1);
 });
 
 test('(d) a PUSH_TOKEN push (the notify hook) still goes through untouched', () => {

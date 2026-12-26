@@ -1,4 +1,5 @@
 import * as nodeFs from 'node:fs';
+import { maskIdentityLinks } from './identity-link-mask.mjs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { safeEqual } from './http-util.mjs';
@@ -56,6 +57,7 @@ const MCP_ROUTES = Object.freeze([
   ['POST', '/__termtether/collab/channels'],
   ['POST', '/__termtether/collab/close'],
   ['POST', '/__termtether/collab/people'],
+  ['POST', '/__termtether/chat-read'],
   ['GET', '/__termtether/share'],
   ['POST', '/__termtether/share'],
   ['POST', '/__termtether/revoke-all'],
@@ -70,6 +72,7 @@ const MCP_ROUTES = Object.freeze([
 export function mcpRoutes() { return MCP_ROUTES.map((r) => ({ ...r })); }
 
 const OWNER_ONLY_EXCEPTIONS = Object.freeze([
+  'POST /__termtether/chat-read',
   'GET /__termtether/notifs',
   'POST /__termtether/summary',
   'GET /__termtether/status',
@@ -148,9 +151,10 @@ export function mcpPushMessage(m, handle) {
   m = (m && typeof m === 'object') ? m : {};
   const win = (typeof m.win === 'string' && WIN_RE.test(m.win)) ? m.win : '';
   const agent = (typeof m.agent === 'string' && AGENT_RE.test(m.agent)) ? m.agent : '';
-  const body = [...(typeof m.body === 'string' ? m.body : '').replace(CONTROLS, ' ').trim()].slice(0, MCP_PUSH_TEXT_MAX).join('');
+  const body = [...maskIdentityLinks(typeof m.body === 'string' ? m.body : '').replace(CONTROLS, ' ').trim()].slice(0, MCP_PUSH_TEXT_MAX).join('');
   const tag = ['termtether-mcp', String(handle || ''), win].filter(Boolean).join(':');
-  return { title: mcpPushTitle(agent, win), body, win, urgent: m.urgent === true, tag };
+  const pane = (typeof m.pane === 'string' && /^%\d{1,6}$/.test(m.pane)) ? { pane: m.pane } : {};
+  return { title: mcpPushTitle(agent, win), body, win, urgent: m.urgent === true, tag, ...pane };
 }
 
 const MCP_PUSH_WINDOW_MS = 10 * 60 * 1000;

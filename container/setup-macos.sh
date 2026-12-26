@@ -9,8 +9,12 @@ BASE="${RELAY_BASE_DOMAIN:-termtether.io}"
 
 # shellcheck source=product.sh
 . "$(cd "$(dirname "$0")" && pwd)/product.sh"
+# shellcheck source=install-slot.sh
+. "$(cd "$(dirname "$0")" && pwd)/install-slot.sh"
 # shellcheck source=ui.sh
 . "$(cd "$(dirname "$0")" && pwd)/ui.sh"
+# shellcheck source=../notify/termtether-product-dirs.sh
+. "$(cd "$(dirname "$0")" && pwd)/../notify/termtether-product-dirs.sh"
 # shellcheck source=ttyd-socket.sh
 . "$(cd "$(dirname "$0")" && pwd)/ttyd-socket.sh"
 # shellcheck source=consent.sh
@@ -82,14 +86,10 @@ tt_acq_pkg() {
   tt_consent_pkgs "Run it now?" || { echo "    ttyd: brew $verb declined"; return 1; }
   "$BREW_PREFIX/bin/brew" "$verb" ttyd || { tt_warn "brew $verb ttyd failed (see the log: $TT_INSTALL_LOG)."; return 1; }
 }
-tt_acq_offer() { return 1; }   # nothing to fetch on a Mac: see above
-tt_acq_fetch() { return 1; }
 tt_acq_manual() {
   tt_hint "Upgrade: brew update && brew upgrade ttyd"
   tt_hint "Or install ttyd >= ${TT_TTYD_FLOOR} another way (MacPorts: sudo port install ttyd; or build it from https://github.com/tsl0922/ttyd), then re-run this installer."
 }
-# shellcheck disable=SC2034  # read by tt_ttyd_acquire (ttyd-acquire.sh)
-TT_ACQ_RERUN="the installer"
 if ! tt_ttyd_acquire; then
   tt_err "no ttyd on this Mac can serve the terminal (need >= ${TT_TTYD_SOCKET_MIN} with Unix-socket support; ${TT_TTYD_FLOOR} or newer is supported)."
   tt_acq_manual
@@ -136,17 +136,15 @@ sudo -v
 
 enroll_prompt() {   # $1=relay.env
   local relay="$1" cli="$BIN_DIR/$CLI_NAME" h="${TT_HANDLE:-}"
-  grep -q '^TT_CONNECTOR_CRED=' "$relay" 2>/dev/null && { tt_ok "already enrolled — skipping login"; return 0; }
+  local reenroll=""
+  if [ -n "${TT_STALE_CRED:-}" ] || { [ -n "${TT_MOVE_FROM:-}" ] && [ "${TT_ENROLL_MODE:-}" = session ]; }; then reenroll=1; fi
+  if [ -z "$reenroll" ] && grep -q '^TT_CONNECTOR_CRED=' "$relay" 2>/dev/null; then tt_ok "already enrolled — skipping login"; return 0; fi
   if [ "${TT_ENROLL_MODE:-}" = session ]; then
     if ! { exec 3<>/dev/tty; } 2>/dev/null; then
       tt_say "  No interactive terminal — enroll with:  $CLI_NAME enroll --session"; return 0
     fi
-    _ohint=""
-    if tt_owner_hint_show "${h:-}"; then IFS= read -r _ohint <&3 || _ohint=""; fi
-    if tt_owner_hint_take "$_ohint"; then
-      "$cli" enroll --session ${TT_OWNER_ARG:+--owner "$TT_OWNER_ARG"} <&3 >&4 2>&4
-      tt_ok "open:  https://sh.$BASE/$h"
-    else tt_say "  Skipped. Enroll later:  $CLI_NAME enroll --session"; fi
+    "$cli" enroll --session <&3 >&4 2>&4
+    if [ "$(tt_env_get "$relay" TT_HANDLE)" = "$h" ]; then tt_ok "open:  https://sh.$BASE/$h"; fi
     exec 3<&- 3>&-
     return 0
   fi
@@ -168,35 +166,7 @@ install -d "$CONN_DIR" "$BAR_DIR" "$BIN_DIR" "$LOG_DIR" "$CONFIG_DIR"
 tt_harden_config "$CONFIG_DIR"
 chmod 700 "$LOG_DIR"   # proxy/ttyd stdout: session titles, handles, errors — the owner's business only
 
-migrate_keyed_slot() {
-  local old_slug old_dir f src
-  old_slug="$(printf '%s' "$BASE" | tr '[:upper:]' '[:lower:]' | tr '.' '-')"
-  old_dir="$TT_HOME/.config/termtether/$old_slug"
-  [ -f "$old_dir/relay.env" ] || return 0
-  if [ -f "$RELAY_ENV" ] && grep -q '^TT_HANDLE=' "$RELAY_ENV" 2>/dev/null; then
-    echo "==> keyed leftover $old_dir (product $PRODUCT already has $RELAY_ENV — leaving it)"
-    return 0
-  fi
-  echo "==> migrating keyed '$old_slug' -> product '$PRODUCT' ($CONFIG_DIR)"
-  for f in relay.env site.env webpush.env notify.env; do
-    [ -e "$old_dir/$f" ] || continue
-    [ -e "$CONFIG_DIR/$f" ] && continue
-    if [ -L "$old_dir/$f" ]; then
-      src="$(readlink "$old_dir/$f" 2>/dev/null || true)"
-      case "$src" in ''|/*) ;; *) src="$(dirname "$old_dir/$f")/$src" ;; esac
-      if [ -n "$src" ] && [ -f "$src" ]; then cp -a "$src" "$CONFIG_DIR/$f"
-      else cp -a "$old_dir/$f" "$CONFIG_DIR/$f"
-      fi
-    else
-      mv "$old_dir/$f" "$CONFIG_DIR/$f"
-    fi
-  done
-  if [ -d "$old_dir/tls" ] && [ ! -e "$CONFIG_DIR/tls" ]; then mv "$old_dir/tls" "$CONFIG_DIR/tls"; fi
-  rmdir "$old_dir" 2>/dev/null || true
-  echo "  ✓ config now at $RELAY_ENV"
-  return 0
-}
-migrate_keyed_slot
+tt_migrate_keyed_slot "$BASE" "$TT_HOME" "$CONFIG_DIR" "$PRODUCT"
 
 if [ "$PRODUCT" != termtether ] && [ -f "$TT_HOME/.config/termtether/auto-update.off" ] && [ ! -f "$CONFIG_DIR/auto-update.off" ]; then
   cp -a "$TT_HOME/.config/termtether/auto-update.off" "$CONFIG_DIR/auto-update.off"
@@ -206,8 +176,10 @@ tt_harden_config "$CONFIG_DIR"
 
 
 echo "==> deploying agent code"
+TT_INSTALL_ROOT="$INSTALL_ROOT" tt_vendor_require "$SRC_DIR/mobilebar" || exit 1
 install -m 0644 "$SRC_DIR/termtether.mjs"   "$CONN_DIR/termtether.mjs"
 install -m 0644 "$SRC_DIR/channel.mjs"      "$CONN_DIR/channel.mjs"
+install -m 0644 "$SRC_DIR/channel-src.mjs"  "$CONN_DIR/channel-src.mjs"
 install -m 0644 "$SRC_DIR/product.mjs"      "$CONN_DIR/product.mjs"
 install -m 0644 "$SRC_DIR/helper-drift.mjs" "$CONN_DIR/helper-drift.mjs"
 install -m 0644 "$SRC_DIR/term-daemon.mjs" "$CONN_DIR/term-daemon.mjs"
@@ -237,6 +209,9 @@ install -m 0644 "$SRC_DIR/box-mcp-tools.mjs" "$CONN_DIR/box-mcp-tools.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-proctree.mjs" "$CONN_DIR/box-mcp-proctree.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-agent-events.mjs" "$CONN_DIR/box-mcp-agent-events.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-fleet.mjs" "$CONN_DIR/box-mcp-fleet.mjs"
+install -m 0644 "$SRC_DIR/atomic-write.mjs" "$CONN_DIR/atomic-write.mjs"
+install -m 0644 "$SRC_DIR/body-reader.mjs" "$CONN_DIR/body-reader.mjs"
+install -m 0644 "$SRC_DIR/envfile.mjs" "$CONN_DIR/envfile.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-fleet-bg.mjs" "$CONN_DIR/box-mcp-fleet-bg.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-fleet-cli.mjs" "$CONN_DIR/box-mcp-fleet-cli.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-cancel.mjs" "$CONN_DIR/box-mcp-cancel.mjs"
@@ -245,6 +220,7 @@ install -m 0644 "$SRC_DIR/box-mcp-snippets-forwards.mjs" "$CONN_DIR/box-mcp-snip
 install -m 0644 "$SRC_DIR/box-mcp-tmux-tools.mjs" "$CONN_DIR/box-mcp-tmux-tools.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-people.mjs" "$CONN_DIR/box-mcp-people.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-channels.mjs" "$CONN_DIR/box-mcp-channels.mjs"
+install -m 0644 "$SRC_DIR/box-mcp-chat.mjs" "$CONN_DIR/box-mcp-chat.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-unit.mjs" "$CONN_DIR/box-mcp-unit.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-install.mjs" "$CONN_DIR/box-mcp-install.mjs"
 install -m 0644 "$SRC_DIR/box-mcp-launchd.mjs" "$CONN_DIR/box-mcp-launchd.mjs"
@@ -258,9 +234,8 @@ tt_prune_stale "$BAR_DIR" "$SRC_DIR/mobilebar"
 [ -f "$SRC_DIR/../install/source-signing.pub" ] && install -m 0644 "$SRC_DIR/../install/source-signing.pub" "$BAR_DIR/source-signing.pub" || true
 rm -f "$CONN_DIR/connector.mjs"   # remove a stale connector from a pre-Phase-5 install (user-owned now)
 
-echo "==> proxy deps"
-( cd "$BAR_DIR" && "$NODE_BIN" "$BREW_PREFIX/bin/npm" ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 ) \
-  || tt_warn "npm ci failed — Web Push disabled until deps are present"
+echo "==> proxy deps (vendored in this release; no npm)"
+TT_INSTALL_ROOT="$INSTALL_ROOT" tt_vendor_install "$SRC_DIR/mobilebar" "$BAR_DIR" || exit 1
 tt_ndc_install "$BAR_DIR" "$NODE_BIN"
 
 echo "==> Web Push VAPID ($CONFIG_DIR/webpush.env)"
@@ -314,114 +289,21 @@ for repo in tmux-resurrect tmux-continuum; do
   fi
 done
 tt_outside_plugins_note "$TT_OUTSIDE_LEDGER" "$TT_PLUGIN_NEW" "$TT_PLUGIN_FAIL"
-write_stock_tmux() {
-cat > "$TT_HOME/.tmux.conf" <<TMUX
-# termtether-tmux-conf 3
-# Run panes as a LOGIN shell so the user's ~/.zprofile (which puts ~/.local/bin — where the \`termtether\`
-# CLI wrapper lives — on PATH) is sourced; otherwise the web terminal's non-login shell can't find it.
-# single-quoted so tmux does NOT try to expand \${SHELL:-...} itself (its env expansion rejects the
-# shell ':-' default syntax → "invalid environment variable"); the login shell expands it at spawn.
-set -g default-command 'exec \${SHELL:-/bin/zsh} -l'
-set -g mouse on
-# drop tmux's right-click menu (the web terminal swallows button 2, so the menu would only double up)
-unbind -n MouseDown3Pane
-set -g history-limit 100000
-set -g status-style bg=colour234,fg=colour252
-# Give window names room. tmux otherwise shrinks #W to an ellipsis once more than a handful of
-# windows compete with status-left/right (the unreadably-short names on a busy box).
-set -g status-left-length 40
-set -g status-right-length 24
-set -g status-right '#[fg=colour245]%H:%M'
-setw -g window-status-format ' #I:#W '
-setw -g window-status-current-format ' #I:#W* '
-setw -g window-status-current-style 'fg=yellow,bold'
-setw -g aggressive-resize on
-
-# forward copies/yanks to the host clipboard via OSC 52 (the browser terminal relays it)
-set -g set-clipboard on
-set -as terminal-features ',*:clipboard'
-# OSC 8 hyperlinks: Claude Code's links are a label with the URL in the escape. tmux drops
-# the escape unless the attached client's terminal has the hyperlinks feature; ttyd's is xterm-256color.
-set -as terminal-features ',xterm*:hyperlinks'
-
-# middle-click: don't paste tmux's buffer (the browser already pastes the primary selection)
-unbind -n MouseDown2Pane
-bind -n MouseDown2Pane select-pane -t = \\; if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send-keys -M"
-
-# --- session persistence: survive reboot/power loss (resurrect + continuum) ---
-# Restores window/pane layout, window names, each pane's cwd, and an on-screen snapshot.
-# (The Linux build also auto-resumes each claude pane's own conversation; that hook relies on
-# /proc and is Linux-only, so on macOS layout/snapshot restore is what you get — resume manually.)
-# Per tmux SERVER. This file is read by EVERY tmux server on the box, so the dir has to be
-# computed by the server that loads it rather than baked in here: -F expands the format, #{socket_path}
-# is server-level, and the DEFAULT server keeps the legacy path so an existing box's saves stay put.
-set -gF @resurrect-dir '#{?#{==:#{s|.*/||:socket_path},default},$TT_HOME/.local/share/tmux/resurrect,$TT_HOME/.local/share/tmux/resurrect/by-socket/#{s|.*/||:socket_path}}'
-set -g @resurrect-capture-pane-contents 'on'
-set -g @continuum-restore 'on'
-set -g @continuum-save-interval '15'
-run-shell "'$TT_HOME/.tmux/plugins/tmux-resurrect/resurrect.tmux'"
-run-shell "'$TT_HOME/.tmux/plugins/tmux-continuum/continuum.tmux'"
-TMUX
-}
 . "$SRC_DIR/tmux-conf-safety.sh"
-TMUX_HOME_PROBLEM="$(tt_conf_home_problem "$TT_HOME")"
-TMUX_CONF_DID=kept
-if [ -n "$TMUX_HOME_PROBLEM" ]; then
-  echo "==> NOT writing ~/.tmux.conf: ${TMUX_HOME_PROBLEM}."
-  echo "    tmux would run a broken or hijacked command from it. tmux keeps its own defaults (no session persistence)."
-  TMUX_CONF_DID=refused
-elif [ -f "$TT_HOME/.tmux.conf" ]; then
-  if grep -q '^# termtether-tmux-conf 3$' "$TT_HOME/.tmux.conf"; then
-    echo "==> keeping existing $TT_HOME/.tmux.conf (stock v3)"
-  elif grep -q '^# termtether-tmux-conf ' "$TT_HOME/.tmux.conf" \
-    || { grep -q "setw -g window-status-current-style 'fg=yellow,bold'" "$TT_HOME/.tmux.conf" \
-         && grep -q '%H:%M %d-%b' "$TT_HOME/.tmux.conf" \
-         && ! grep -q 'window-status-format' "$TT_HOME/.tmux.conf"; }; then
-    echo "==> upgrading stock $TT_HOME/.tmux.conf to v3 (per-server resurrect dir)"
-    [ -f "$TT_HOME/.tmux.conf.pre-termtether" ] || cp -a "$TT_HOME/.tmux.conf" "$TT_HOME/.tmux.conf.pre-termtether"
-    notify_tail="$(awk '/# --- termtether notifications ---/,/# --- end termtether ---/' "$TT_HOME/.tmux.conf" || true)"
-    write_stock_tmux
-    [ -n "$notify_tail" ] && printf '\n%s\n' "$notify_tail" >> "$TT_HOME/.tmux.conf"
-    TMUX_CONF_DID=upgraded
-  else
-    echo "==> keeping existing $TT_HOME/.tmux.conf (customized)"
-    [ -f "$TT_HOME/.tmux.conf.pre-termtether" ] || cp -a "$TT_HOME/.tmux.conf" "$TT_HOME/.tmux.conf.pre-termtether"
-    TMUX_CONF_DID=kept-custom
-  fi
-else
-  write_stock_tmux
-  TMUX_CONF_DID=wrote
-fi
-tt_outside_tmux_note "$TT_OUTSIDE_LEDGER" "$TMUX_CONF_DID" "$TT_HOME/.tmux.conf"
+# shellcheck source=tmux-conf-step.sh
+. "$SRC_DIR/tmux-conf-step.sh"
+tt_tmux_conf_step darwin "$TT_HOME" "$TT_OUTSIDE_LEDGER" "$NODE_BIN" "$SRC_DIR/mobilebar"
 
 echo "==> relay config $RELAY_ENV (product $PRODUCT — identity is per-product in $CONFIG_DIR)"
-used_ports() {
-  local f
-  if [ -z "${LD_DIR:-}" ] || [ ! -d "$LD_DIR" ] || [ ! -r "$LD_DIR" ]; then
-    echo "used_ports: LD_DIR missing or unreadable: ${LD_DIR-unset}" >&2
-    return 1
-  fi
-  for f in "$LD_DIR"/io.termtether*.mobilebar.plist "$LD_DIR"/io.termtether*.term*.plist; do
-    [ -f "$f" ] || continue
-    tr -s '[:space:]' ' ' < "$f" | grep -oE '<key>(LISTEN_PORT|TTYD_PORT)</key> *<string>[0-9]+|<string>--port</string> *<string>[0-9]+' || true
-  done | grep -oE '[0-9]+$' | sort -un || true
-}
-pick_port() {
-  local p="$1" used; shift
-  used="$( { used_ports || exit 1; [ "$#" -eq 0 ] || printf '%s\n' "$@"; } )" || return 1
-  while grep -qx -- "$p" <<<"$used"; do p=$((p + 1)); done
-  printf '%s' "$p"
-}
-pick_listen_port() { pick_port 4020 4021; }
 if [ ! -f "$RELAY_ENV" ]; then
-  [ -n "${TT_LISTEN_PORT:-}" ] || LISTEN_PORT="$(pick_listen_port)"
+  [ -n "${TT_LISTEN_PORT:-}" ] || LISTEN_PORT="$(tt_pick_listen_port macos "$LD_DIR")"
   seed_args=( "RELAY_BASE_DOMAIN=$BASE" "TT_BROKER_HOST=$BROKER_HOST" "TT_LISTEN_PORT=$LISTEN_PORT" )
   [ -n "${TT_CHANNEL:-}" ] && seed_args+=( "TT_CHANNEL=$TT_CHANNEL" )
   ( umask 077; tt_relay_seed "$RELAY_ENV" "${seed_args[@]}" )
 elif ! grep -q '^TT_LISTEN_PORT=' "$RELAY_ENV" 2>/dev/null; then
   tt_relay_set "$RELAY_ENV" TT_LISTEN_PORT "$LISTEN_PORT"
 fi
-LISTEN_PORT="$(sed -n 's/^TT_LISTEN_PORT=//p' "$RELAY_ENV" 2>/dev/null | head -1 || true)"; LISTEN_PORT="${LISTEN_PORT:-${TT_LISTEN_PORT:-4020}}"
+LISTEN_PORT="$(tt_env_get "$RELAY_ENV" TT_LISTEN_PORT)"; LISTEN_PORT="${LISTEN_PORT:-${TT_LISTEN_PORT:-4020}}"
 chmod 600 "$RELAY_ENV"
 
 if ! grep -q '^TT_BROKER_HOST=' "$RELAY_ENV" 2>/dev/null; then
@@ -451,20 +333,7 @@ tt_lockdown_and_pin() {
     tt_hint "the relay can suspend the box but cannot add users; re-run with TT_ALLOWED=... to change"
   fi
 
-  if [ "${TT_PIN_KEYS:-1}" != "0" ] && [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ] \
-    && ! { [ -f "$RELAY_ENV" ] && grep -q '^TT_SESSION_JWKS=[^[:space:]]' "$RELAY_ENV"; }; then
-    JWKS="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 15 "https://auth.$BASE/.well-known/jwks.json" 2>/dev/null || true)"
-    if printf '%s' "$JWKS" | tr -d '[:space:]' | grep -q '"keys":\[{.*"kty"'; then
-      JWKS_ONE="$(printf '%s' "$JWKS" | tr -d '[:space:]')"
-      tt_relay_set "$RELAY_ENV" TT_SESSION_JWKS "$JWKS_ONE"
-      tt_ok "session signing key pinned (the control plane can no longer forge a session)"
-      tt_hint "rotation for installed boxes rides the signed pin set"
-    else
-      tt_warn "could not reach https://auth.$BASE — the session signing key was NOT pinned."
-      tt_hint "the box still trusts the live relay key. Re-run once auth.$BASE is reachable, or set"
-      tt_hint "TT_PIN_KEYS=0 to acknowledge and skip."
-    fi
-  fi
+  tt_session_pin_capture "$RELAY_ENV" "$BASE"
 }
 tt_lockdown_and_pin
 chmod 600 "$RELAY_ENV"
@@ -478,6 +347,7 @@ write_daemon() {  # $1=label  $2=plist-body-file
   sudo launchctl bootstrap system "$LD_DIR/$label.plist"
   sudo launchctl enable "system/$label"
 }
+
 
 TTYD_LAUNCH_XML="$(tt_ttyd_launcher | tt_xml_escape)"
 cat > "$TMP/term.plist" <<PLIST
@@ -509,6 +379,7 @@ cat > "$TMP/term.plist" <<PLIST
   </dict>
   <key>WorkingDirectory</key><string>$TT_HOME</string>
   <key>Umask</key><integer>63</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$LOG_DIR/term.log</string>
@@ -552,6 +423,7 @@ cat > "$TMP/mobilebar.plist" <<PLIST
     <key>TT_INSTALL_ROOT</key><string>$INSTALL_ROOT</string>
   </dict>
   <key>WorkingDirectory</key><string>$BAR_DIR</string>
+  <key>ProcessType</key><string>Interactive</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$LOG_DIR/mobilebar-$PRODUCT.log</string>
@@ -572,10 +444,36 @@ plist_user() {  # UserName of a LaunchDaemon plist ('' when unreadable/absent)
   fi
   { tr -s '[:space:]' ' ' < "$1"; } 2>/dev/null | sed -n 's#.*<key>UserName</key> *<string>\([^<]*\)</string>.*#\1#p' | head -1
 }
+plist_args() {
+  local n i=0 v
+  command -v plutil >/dev/null 2>&1 || return 1
+  n="$(plutil -extract ProgramArguments raw -o - "$1" 2>/dev/null)" || return 1
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  while [ "$i" -lt "$n" ]; do
+    v="$(plutil -extract "ProgramArguments.$i" raw -o - "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$v"
+    i=$((i + 1))
+  done
+}
+plist_arg_after() {
+  local args
+  args="$(plist_args "$1")" || return 1
+  printf '%s\n' "$args" | awk -v f="$2" 'p { print; exit } $0 == f { p = 1 }'
+}
 term_plist_port() {  # the legacy `--port N` a term daemon listens on ('' when it has none / cannot be read)
+  local v
+  if v="$(plist_arg_after "$1" --port)"; then
+    case "$v" in ''|*[!0-9]*) ;; *) printf '%s\n' "$v" ;; esac
+    return 0
+  fi
   { tr -s '[:space:]' ' ' < "$1"; } 2>/dev/null | grep -oE '<string>--port</string> *<string>[0-9]+' | grep -oE '[0-9]+$' | head -1 || true
 }
 term_plist_socket() {  # the `--interface <path>.sock` a term daemon serves ('' when none / unreadable)
+  local v
+  if v="$(plist_arg_after "$1" --interface)"; then
+    case "$v" in *.sock) printf '%s\n' "$v" ;; esac
+    return 0
+  fi
   { tr -s '[:space:]' ' ' < "$1"; } 2>/dev/null | grep -oE '<string>--interface</string> *<string>[^<]*\.sock</string>' \
     | sed -e 's#.*<string>\([^<]*\)</string>$#\1#' | head -1 || true
 }
@@ -673,8 +571,7 @@ write_daemon "$MB_LABEL" "$TMP/mobilebar.plist"
 
 tt_outside_pmset "$TT_OUTSIDE_LEDGER"
 
-sleep 2
-if curl -fsS -m5 -o /dev/null "http://127.0.0.1:$LISTEN_PORT/__termtether/health"; then
+if tt_http_ready "http://127.0.0.1:$LISTEN_PORT/__termtether/health"; then
   tt_ok "phone/tablet interface is up (proxy :$LISTEN_PORT → $TTYD_DESC)"
 else
   tt_notice action "the proxy is not answering on :$LISTEN_PORT yet." \
@@ -711,6 +608,10 @@ if grep -q '^TT_CONNECTOR_CRED=' "$RELAY_ENV" 2>/dev/null && [ -x "$BIN_DIR/$CLI
   tt_step "$CLI_NAME installed — checking its config and owner"
   TT_DOCTOR_STATUS=0
   TT_DOCTOR_NO_FIX=1 "$BIN_DIR/$CLI_NAME" doctor >&4 2>&4 || TT_DOCTOR_STATUS=$? || true
+  if [ -z "${TT_UPDATE:-}${TT_AUTO_UPDATE:-}" ] && declare -F tt_owner_line >/dev/null; then
+    tt_say ""
+    while IFS= read -r tt_ol; do tt_say "$tt_ol"; done < <(tt_owner_line "$RELAY_ENV" "$CLI_NAME")
+  fi
   if [ "$TT_DOCTOR_STATUS" -ne 0 ]; then
     tt_warn "$CLI_NAME is installed, but doctor exited $TT_DOCTOR_STATUS. This Mac is not healthy."
     tt_hint "The doctor output is above. Run \`$CLI_NAME doctor\` again after you fix it."

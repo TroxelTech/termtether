@@ -38,6 +38,30 @@ tt_ui_log_path() {
   printf '%s/install-%s.log' "$dir" "$(date +%Y%m%d-%H%M%S)"
 }
 
+TT_UI_LOG_KEEP=20
+TT_UI_LOG_FAILED_DAYS=30
+tt_ui_prune_logs() (
+  set +euf
+  exec </dev/null >/dev/null 2>&1
+  dir="${1%/*}"; mine="${1##*/}"
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] && cd "$dir" || exit 0
+  LC_ALL=C; export LC_ALL; unset IFS
+  d4='[0-9][0-9][0-9][0-9]'
+  logs=(); n=0
+  for f in install-${d4}${d4}-${d4}[0-9][0-9].log; do   # by name, so oldest first
+    [ "$f" != "$mine" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+    logs[n]="$f"; n=$((n + 1))
+  done
+  n=$((n - TT_UI_LOG_KEEP + 1))
+  [ "$n" -gt 0 ] || exit 0
+  [ "$n" -le 2000 ] || n=2000                      # one command line's worth; the next run takes the rest
+  ended="$(grep -lF 'full log: ' "${logs[@]:0:n}")"
+  # shellcheck disable=SC2046
+  [ -z "$ended" ] || rm -f $(grep -LF 'install failed (exit ' $ended)
+  find "${logs[@]:0:n}" -type f -mtime +"$TT_UI_LOG_FAILED_DAYS" -exec rm -f {} +
+  exit 0
+)
+
 tt_ui_init() {
   if [ -n "${TT_UI_ACTIVE:-}" ]; then
     if ! { : >&4; } 2>/dev/null; then exec 4>&1; fi
@@ -54,8 +78,10 @@ tt_ui_init() {
     TT_UI_VERBOSE=1
   fi
 
-  [ -n "${TT_INSTALL_LOG:-}" ] || TT_INSTALL_LOG="$(tt_ui_log_path)"
+  local ours=''
+  [ -n "${TT_INSTALL_LOG:-}" ] || { TT_INSTALL_LOG="$(tt_ui_log_path)"; ours=1; }
   if ! ( umask 077; : >> "$TT_INSTALL_LOG" ) 2>/dev/null; then TT_INSTALL_LOG=/dev/null; fi
+  if [ -n "$ours" ] && [ "$TT_INSTALL_LOG" != /dev/null ]; then tt_ui_prune_logs "$TT_INSTALL_LOG" || true; fi
 
   exec 4>&1
   if [ "$TT_INSTALL_LOG" != /dev/null ]; then
@@ -175,6 +201,22 @@ tt_owner_hint_take() {
   esac
 }
 
+tt_owner_line() {
+  local who h on
+  if ! type tt_env_get >/dev/null 2>&1; then
+    # shellcheck source=../notify/termtether-product-dirs.sh
+    . "$(CDPATH="" cd -- "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../notify/termtether-product-dirs.sh"
+  fi
+  who="$(tt_env_get "$1" TT_OWNER)"
+  case "$who" in email:*) who="${who#email:}" ;; *) who="" ;; esac
+  h="$(tt_env_get "$1" TT_HANDLE)"
+  case "$who" in ''|*[!A-Za-z0-9._%+@-]*) return 0 ;; esac
+  case "$who" in *@*.*) ;; *) return 0 ;; esac
+  case "$h" in ''|*[!a-z0-9-]*) on="This box" ;; *) on="$h" ;; esac
+  echo "TermTether is installed. $on is owned by the GitHub account with email $who: anyone who can sign in to that account can reach this box."
+  echo "  If that is not what you intended, run \`$2 uninstall\` to remove it."
+}
+
 tt_log() {
   if [ -n "${TT_INSTALL_LOG:-}" ] && [ "$TT_INSTALL_LOG" != /dev/null ]; then
     printf '%s\n' "$*" >> "$TT_INSTALL_LOG" 2>/dev/null || true
@@ -188,15 +230,25 @@ tt_ui_tail() {
   local n="${1:-25}" mark="${2:-}" line
   [ -n "${TT_INSTALL_LOG:-}" ] && [ -r "${TT_INSTALL_LOG:-}" ] || return 0
   if [ -n "$mark" ]; then
-    head -c "$mark" "$TT_INSTALL_LOG" 2>/dev/null | tail -n "$n" | while IFS= read -r line; do
+    head -c "$mark" "$TT_INSTALL_LOG" 2>/dev/null | tt_ui_tail_lines "$n" | while IFS= read -r line; do
       printf '    %s\n' "$line" >&4 2>/dev/null || true
     done || true
   else
-    tail -n "$n" "$TT_INSTALL_LOG" 2>/dev/null | while IFS= read -r line; do
+    tt_ui_tail_lines "$n" < "$TT_INSTALL_LOG" 2>/dev/null | while IFS= read -r line; do
       printf '    %s\n' "$line" >&4 2>/dev/null || true
     done || true
   fi
   return 0
+}
+
+tt_ui_tail_lines() {
+  local esc
+  esc="$(printf '\033')"
+  tail -c 65536 2>/dev/null \
+    | LC_ALL=C sed "s#${esc}\[[0-9;?]*[ -/]*[@-~]##g" \
+    | LC_ALL=C tr '\r\t' '\n ' \
+    | LC_ALL=C tr -d '\000-\010\013-\037\177' \
+    | LC_ALL=C grep -v '^[[:space:]]*$' | tail -n "${1:-25}" || true
 }
 
 tt_ui_on_exit() {

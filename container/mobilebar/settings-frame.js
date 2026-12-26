@@ -73,6 +73,10 @@
       '.ttsetdlg .ttsetdx{flex:none;width:44px;height:44px;border:0;border-radius:8px;background:transparent;color:var(--tttext);font:400 22px/1 system-ui,sans-serif;cursor:pointer}',
       '.ttsetdlg .ttsetpb{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 12px 16px;word-break:normal;overflow-wrap:break-word}',
       '.ttsetdlg .ttsetpb button,.ttsetdlg .ttsetpb input,.ttsetdlg .ttsetpb select,.ttsetdlg .ttsetpb textarea{font-family:inherit}',
+      '.ttsetdlg .ttsetpb .c7hd{color:var(--tthd);font-size:12px;padding:4px 4px 8px}',
+      '.ttsetdlg .ttsetpb button.c7it{display:block;width:100%;box-sizing:border-box;text-align:left;background:var(--ttkey);color:var(--ttaccent);border:1px solid var(--ttline2);border-radius:10px;padding:12px;margin:6px 0;font:inherit;cursor:pointer}',
+      '.ttsetdlg .ttsetpb button.c7close{display:block;width:100%;box-sizing:border-box;background:var(--ttkey);color:var(--tttext);border:0;border-radius:10px;padding:12px;margin-top:8px;font:600 14px system-ui,sans-serif;cursor:pointer}',
+      '.ttsetdlg .ttsetpb button.c7win.c7on{border-color:var(--ttcurline);background:var(--ttcur);color:var(--ttcurtext)}',
       '.ttsetdlg .ttsetbox.ttui .ttsetpb button.c7it{word-break:normal;overflow-wrap:break-word}',
       '.ttsetdlg .ttsetdup{display:none!important}',
       '@keyframes ttsetdlg-in{from{opacity:0}to{opacity:1}}',
@@ -108,6 +112,7 @@
       if (!el || el.disabled) continue;
       if (el.classList && el.classList.contains('ttsetdup')) continue;
       if (el.getAttribute && el.getAttribute('tabindex') === '-1') continue;
+      if (el.getClientRects && !el.getClientRects().length) continue;
       out.push(el);
     }
     return out;

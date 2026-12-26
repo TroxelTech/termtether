@@ -64,7 +64,7 @@ tt_nodesource_apt() {
     "$NODE_MAJOR" "$arch" | tt_nodesource_put 0644 /etc/apt/sources.list.d/nodesource.sources || return 1
   printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' \
     | tt_nodesource_put 0644 /etc/apt/preferences.d/nodejs || return 1
-  tt_pkg_wait_lock && tt_pkg_run "NodeSource repo: apt-get update (key $TT_NODESOURCE_DEB_FPR)" "${TT_PKG_APT[@]}" update
+  tt_pkg_run "NodeSource repo: apt-get update (key $TT_NODESOURCE_DEB_FPR)" "${TT_PKG_APT[@]}" update
 }
 
 tt_nodesource_dnf() {
@@ -92,7 +92,7 @@ tt_node_install() {
     apt-get)
       tt_pkg_apt_argv
       tt_nodesource_apt \
-        && tt_pkg_wait_lock && tt_pkg_run "apt-get install nodejs" "${TT_PKG_APT[@]}" install nodejs ;;
+        && tt_pkg_run "apt-get install nodejs" "${TT_PKG_APT[@]}" install nodejs ;;
     dnf)
       tt_pkg_run -q "dnf module reset nodejs" sudo dnf module reset -y nodejs || true
       tt_nodesource_dnf \

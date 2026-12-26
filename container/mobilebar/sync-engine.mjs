@@ -1,8 +1,11 @@
 
 import { EventEmitter } from 'node:events';
 import { randomBytes as cryptoRandom, createHash } from 'node:crypto';
+import { readFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { writeFileAtomic } from './http-util.mjs';
 import { connectLink, newRvId } from './collab-link.mjs';
-import { MEMBERS_NS, buildSyncHello, checkSyncHello, admitPeer, selfState, memberOf, tombsOf, createVerifier } from './sync-members.mjs';
+import { buildSyncHello, checkSyncHello } from './sync-members.mjs';
 import { pagesOf, digestOf, topOf } from './sync-store.mjs';
 
 const HOUR_MS = 3_600_000;
@@ -22,6 +25,7 @@ export const BUFFER_HIGH = 256 * 1024;
 export const STABLE_MS = 60_000;
 export const REPLAN_MS = 1000;
 export const HELLO_QUEUE_MAX = 4;
+export const PENDING_MAX = 1024;
 export const REWANT_MIN_MS = HOUR_MS;
 export const PUMP_QUIET_MS = 300;
 export const PUMP_MAX_MS = 2000;
@@ -32,13 +36,56 @@ export const roleFor = (own, peer) => (own < peer ? 'open' : 'join');
 
 export const logId = (handle) => createHash('sha256').update(String(handle)).digest('hex').slice(0, 8);
 
+function loadAdmitted(path) {
+  const fps = new Set();
+  const names = new Map();
+  const pending = new Set();
+  if (!path) return { fps, names, pending };
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!raw || raw.v !== 1 || !Array.isArray(raw.fps)) return { fps, names, pending };
+    for (const fp of raw.fps) if (typeof fp === 'string' && fp) fps.add(fp);
+    if (Array.isArray(raw.pending)) for (const fp of raw.pending.slice(0, PENDING_MAX)) if (fps.has(fp)) pending.add(fp);
+    if (raw.names && typeof raw.names === 'object' && !Array.isArray(raw.names)) {
+      for (const [fp, name] of Object.entries(raw.names)) {
+        if (typeof name === 'string' && name) names.set(fp, name);
+      }
+    }
+  } catch { /* empty */ }
+  return { fps, names, pending };
+}
+function saveAdmitted(path, fps, names, pending) {
+  const body = {
+    v: 1,
+    fps: [...fps].sort(),
+    pending: [...pending].filter((fp) => fps.has(fp)).sort(),
+    names: Object.fromEntries([...names.entries()].filter(([fp]) => fps.has(fp)).sort((a, b) => (a[0] < b[0] ? -1 : 1))),
+  };
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileAtomic(path, JSON.stringify(body) + '\n', { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
 export function createSyncEngine({
   host, cred, ownHandle, self, store, WS, ndc,
-  listHandles, gist, ownGithubId = () => null, ownGist = () => null, sign,
+  listHandles, ownGist = () => null, sign, activeOf = null, activeSet = null, helloGate = null, admittedPath = null,
   enabled = () => true,
+  omitRecord = null,
+  acceptNs = null,
   link: linkFactory = connectLink,
   now = Date.now, randomBytes = cryptoRandom, setTimer = setTimeout, clearTimer = clearTimeout, log = () => {},
 }) {
+  const chainGate = typeof activeOf === 'function';
+  const chainLook = (fp) => {
+    if (!chainGate) return null;
+    try { return activeOf(fp) === true ? true : false; } catch { return null; }
+  };
+  const onChain = (fp) => chainLook(fp) === true;
+  const itemGate = typeof acceptNs === 'function';
+  const nsOn = (ns) => {
+    if (!itemGate) return true;
+    try { return acceptNs(ns) === true; } catch { return false; }
+  };
   const events = new EventEmitter();
   const peers = new Map();
   let pausedUntil = 0;
@@ -48,14 +95,27 @@ export function createSyncEngine({
   let tickTimer = null;
   let recheckTimer = null;
   let lastDigest = null;
+  let mergedSince = false;
   const rewantAt = new Map();
-  const unannounced = new Set();
+  const loaded = loadAdmitted(admittedPath);
+  const unannounced = loaded.pending;
+  const admitted = loaded.fps;
+  const admittedNames = loaded.names;
+  const remember = (fp, handle) => {
+    admitted.add(fp);
+    if (typeof handle === 'string' && handle) admittedNames.set(fp, handle);
+    save();
+  };
+  function save() {
+    if (!admittedPath) return;
+    try { saveAdmitted(admittedPath, admitted, admittedNames, unannounced); } catch { /* empty */ }
+  }
 
   const peerOf = (handle) => {
     let p = peers.get(handle);
     if (!p) {
       p = { handle, online: false, link: null, state: 'idle', role: roleFor(ownHandle, handle), failures: 0, nextAt: 0,
-        fp: null, ask: null, att: null, wanted: false, sent: null, outbox: null, again: false, held: null, queued: 0, announce: false, timer: null, ping: null, lastRx: 0, queue: Promise.resolve(), upAt: 0, reason: '' };
+        fp: null, blocked: null, att: null, wanted: false, sent: null, outbox: null, again: false, held: null, queued: 0, announce: false, timer: null, ping: null, lastRx: 0, queue: Promise.resolve(), upAt: 0, reason: '' };
       peers.set(handle, p);
     }
     return p;
@@ -133,35 +193,21 @@ export function createSyncEngine({
   async function onHello(p, l, f) {
     const a = p.att;
     const ctx = { rid: a.rid, role: p.role, ownHandle, peerHandle: p.handle, nO: a.nO, nJ: a.nJ, remoteDtls: a.remoteDtls, localDtls: a.localDtls };
-    const before = typeof f.fp === 'string' ? tombsOf(store, f.fp) : [];
-    const r = await checkSyncHello(f, ctx, { gist, ownGithubId, stateOf: (fp) => memberOf(store.read(), fp).state });
+    if (typeof helloGate === 'function') { try { await helloGate(); } catch { /* empty */ } }
+    const r = await checkSyncHello(f, ctx, { activeOf: onChain });
     if (p.link !== l) return;
     if (!r.ok) { bye(p, `hello-${r.name}:${r.reason}`); return; }
     if (p.role === 'open' && !sendHello(p)) { bye(p, 'no-identity'); return; }
     const fp = r.identity.keyFp;
-    const was = memberOf(store.read(), fp).state;
-    if (was === 'unknown') {
-      p.ask = fp;
-      events.emit('request', { handle: p.handle, fp, gist: r.identity.gistId, pub: f.pub });
-      if (p.role === 'open') { say(p, 'unconfirmed'); return; }
-      bye(p, 'unconfirmed');
-      return;
-    }
-    let how;
-    try { how = admitPeer(store, { fp, handle: p.handle, gist: r.identity.gistId, pub: f.pub }, { self, now, before }); }
-    catch (e) {
-      if (!e || (e.code !== 'member-cap' && e.code !== 'too-many-keys')) throw e;
-      log(`[termtether/sync] peer=${logId(p.handle)} no-entry=${e.code}`);
-      how = was === 'member' ? 'known' : 'joined';
-    }
-    if (how === 'removed') { bye(p, 'removed'); return; }
-    if (how === 'pending') { bye(p, 'recheck', { failed: false }); return; }
     if (p.timer) { clearTimer(p.timer); p.timer = null; }
-    p.fp = fp; p.ask = null; p.failures = 0; p.nextAt = 0; p.upAt = now(); p.lastRx = now();
-    say(p, 'up');
-    known.set(fp, 'member');
-    if (how === 'joined' || how === 'readmitted') { unannounced.add(fp); if (unannounced.size > 1024) unannounced.clear(); }
+    p.fp = fp; p.failures = 0; p.nextAt = 0; p.upAt = now(); p.lastRx = now();
+    if (!admitted.has(fp)) {
+      unannounced.add(fp);
+      if (unannounced.size > PENDING_MAX) unannounced.clear();
+      remember(fp, p.handle);
+    }
     p.announce = unannounced.has(fp);
+    say(p, 'up');
     schedulePing(p);
     recheck();
     sendWant(p);
@@ -182,11 +228,24 @@ export function createSyncEngine({
 
   function pump(p, doc, preempt = false) {
     if (p.state !== 'up' || !p.wanted) return;
+    if (p.fp) {
+      const on = chainLook(p.fp);
+      if (on === false) {
+        p.blocked = p.fp;
+        bye(p, 'not-in-chain', { failed: false });
+        return;
+      }
+      if (on !== true) return;
+    }
     if (doc) {
       if (p.outbox && !preempt) p.again = true;
       else {
         const d = digestOf(doc);
-        if (d !== p.sent) { p.sent = d; p.outbox = pagesOf(doc); }
+        if (d !== p.sent) {
+          p.sent = d;
+          const omit = (typeof omitRecord === 'function' || itemGate) ? { omit: (ns, key) => !nsOn(ns) || (typeof omitRecord === 'function' && omitRecord(ns, key) === true) } : {};
+          p.outbox = pagesOf(doc, omit);
+        }
       }
     }
     while (p.outbox && p.outbox.length) {
@@ -216,11 +275,14 @@ export function createSyncEngine({
   function pumpAll({ preempt = false } = {}) {
     let doc;
     try { doc = store.read(); } catch { return; }
-    lastDigest = digestOf(doc);
+    const d = digestOf(doc);
+    if (lastDigest !== null && d !== lastDigest && !mergedSince) preempt = true;
+    lastDigest = d;
+    mergedSince = false;
     for (const p of peers.values()) pump(p, doc, preempt);
     const top = topOf(doc);
     for (const p of peers.values()) {
-      if (p.state !== 'up' || p.held === null || top === null || top < p.held) continue;
+      if (p.state !== 'up' || p.held === null || top === null || top < p.held || chainLook(p.fp) !== true) continue;
       const last = rewantAt.get(p.fp);
       if (last !== undefined && Math.abs(now() - last) < REWANT_MIN_MS) { log(`[termtether/sync] peer=${logId(p.handle)} rewant-held`); continue; }
       rewantAt.set(p.fp, now());
@@ -233,7 +295,10 @@ export function createSyncEngine({
   function onWant(p) {
     if (p.announce) {
       p.announce = false;
-      if (unannounced.delete(p.fp)) events.emit('joined', { handle: p.handle, fp: p.fp, from: ownHandle });
+      if (unannounced.delete(p.fp)) {
+        save();
+        events.emit('joined', { handle: p.handle, fp: p.fp, from: ownHandle });
+      }
     }
     p.wanted = true;
     p.sent = null;
@@ -242,38 +307,45 @@ export function createSyncEngine({
 
   function onPage(p, f) {
     let r;
-    try { r = store.merge(p.fp, { recs: f.recs }); }
+    try { r = store.merge(p.fp, { recs: f.recs }, itemGate ? { acceptNs: nsOn } : undefined); }
     catch (e) { if (e && e.code === 'bad-page') { bye(p, 'bad-page'); return; } throw e; }
     if (r.refused) log(`[termtether/sync] peer=${logId(p.handle)} refused=${r.refused}`);
-    if (r.changes.length) events.emit('changes', r.changes, { from: p.handle });
+    if (r.skipped) log(`[termtether/sync] peer=${logId(p.handle)} skipped=${r.skipped}`);
+    if (r.changes.length) { mergedSince = true; events.emit('changes', r.changes, { from: p.handle }); }
     if (removed) return;
     if (r.held !== null && p.state === 'up') p.held = p.held === null ? r.held : Math.min(p.held, r.held);
-    members(p.handle);
+    members();
     if (removed) return;
-    verify();
     pumpSoon();
   }
 
-  const known = new Map();
-  function members(from) {
-    const doc = store.read();
-    const recs = doc.ns && Object.hasOwn(doc.ns, MEMBERS_NS) ? Object.keys(doc.ns[MEMBERS_NS]) : [];
-    let grew = false;
-    for (const fp of recs) {
-      const m = memberOf(doc, fp);
-      const was = known.get(fp);
-      if (m.state === was) continue;
-      known.set(fp, m.state);
-      if (fp === self) { if (m.state === 'removed') { leave(); return false; } continue; }
-      if (m.state === 'removed') { for (const q of peers.values()) if (q.fp === fp && q.link) bye(q, 'removed'); }
-      else if (m.state === 'member') { grew = true; events.emit('joined', { handle: m.handle, fp, from }); }
-    }
-    if (known.size > 1024) known.clear();
-    if (grew) for (const q of peers.values()) if (q.state === 'up') sendWant(q);
+  let activeMark = null;
+  function releaseIfChainChanged() {
+    if (typeof activeSet !== 'function') return;
+    let ids;
+    try { ids = activeSet(); } catch { return; }
+    if (!Array.isArray(ids)) return;
+    const mark = ids.filter((fp) => typeof fp === 'string').sort().join('\n');
+    if (activeMark === null) { activeMark = mark; return; }
+    if (mark === activeMark) return;
+    activeMark = mark;
+    for (const q of peers.values()) q.blocked = null;
   }
-  const verifier = createVerifier({ store, gist, ownGithubId, self, now });
-  function verify() {
-    verifier.scan().then((got) => { if (got.length && !halted && !removed) { members('verified'); pumpAll(); } }).catch(() => { /* empty */ });
+  function members() {
+    if (!chainGate) return true;
+    const here = chainLook(self);
+    if (here === true && removed) removed = false;
+    if (here === null) return true;
+    if (!here) { leave(); return false; }
+    releaseIfChainChanged();
+    for (const q of peers.values()) {
+      if (!q.fp || !q.link) continue;
+      if (chainLook(q.fp) === false) {
+        q.blocked = q.fp;
+        bye(q, 'not-in-chain', { failed: false });
+      }
+    }
+    return true;
   }
 
   async function onFrame(p, l, raw) {
@@ -311,7 +383,7 @@ export function createSyncEngine({
     if (halted || ticking) return;
     ticking = true;
     try {
-      if (!removed && selfState(store, self) === 'removed') leave();
+      members();
       if (removed || !enabled()) {
         for (const p of peers.values()) if (p.link) bye(p, 'closed', { failed: false });
         return;
@@ -333,15 +405,14 @@ export function createSyncEngine({
         if (p.link && p.state !== 'up') drop(p, 'peer-offline', { failed: false });
       }
       const t = now();
-      let doc = null;
-      for (const p of peers.values()) {
-        if (!p.ask || p.link || t >= p.nextAt) continue;
-        try { doc = doc || store.read(); } catch { break; }
-        if (memberOf(doc, p.ask).state !== 'unknown') { p.ask = null; p.failures = 0; p.nextAt = 0; }
-      }
       for (const handle of [...online].sort()) {
         const p = peerOf(handle);
         p.online = true;
+        if (p.blocked) {
+          const back = chainLook(p.blocked);
+          if (back === true) p.blocked = null;
+          else continue;
+        }
         if (p.link || t < p.nextAt || t < pausedUntil) continue;
         if (p.role === 'open' && [...peers.values()].filter((q) => q.link && q.role === 'open' && q.state !== 'up').length >= SYNC_WAITING_MAX) continue;
         dial(p);
@@ -380,7 +451,8 @@ export function createSyncEngine({
     if (stopped || recheckTimer) return;
     recheckTimer = setTimer(() => {
       recheckTimer = null;
-      if (![...peers.values()].some((p) => p.state === 'up')) return;
+      members();
+      if (removed || ![...peers.values()].some((p) => p.state === 'up')) return;
       try { if (digestOf(store.read()) !== lastDigest) pumpAll(); } catch { /* empty */ }
       recheck();
     }, RECHECK_MS);
@@ -401,6 +473,23 @@ export function createSyncEngine({
     },
     tick,
     changed: () => pumpAll({ preempt: true }),
+    itemsChanged() {
+      if (removed) return;
+      for (const p of peers.values()) {
+        if (p.state !== 'up' || chainLook(p.fp) !== true) continue;
+        p.sent = null;
+        sendWant(p);
+      }
+      pumpAll({ preempt: true });
+    },
+    chainChanged() {
+      if (!chainGate) return;
+      if (chainLook(self) === true) {
+        for (const q of peers.values()) q.blocked = null;
+        activeMark = null;
+      }
+      members();
+    },
     status: () => ({
       enabled: !!enabled(), removed, pausedUntil,
       peers: [...peers.values()].map((p) => ({ handle: p.handle, online: p.online, role: p.role, state: p.state, reason: p.reason, fp: p.fp, failures: p.failures, nextAt: p.nextAt, upAt: p.upAt, lastRx: p.lastRx })),

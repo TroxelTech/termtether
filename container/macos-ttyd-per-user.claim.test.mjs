@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -15,22 +15,19 @@ function extract(name) {
   assert.ok(m, `could not find ${name}() in setup-macos.sh — update this extractor`);
   return m[0];
 }
-function extractOneLine(name) {
-  const re = new RegExp(`^${name}\\(\\) \\{ [^\\n]*\\}$`, 'm');
-  const m = MAC.match(re);
-  assert.ok(m, `could not find ${name}() in setup-macos.sh — update this extractor`);
-  return m[0];
-}
 
 const FNS = [
-  extract('used_ports'),
-  extract('pick_port'),
-  extractOneLine('pick_listen_port'),
+  `. ${JSON.stringify(join(HERE, 'install-slot.sh'))}`,
   extract('plist_user'),
+  extract('plist_args'),
+  extract('plist_arg_after'),
   extract('term_plist_port'),
   extract('term_plist_socket'),
   extract('term_daemon_plan'),
 ].join('\n');
+
+const PICK = 'tt_pick_listen_port macos "$LD_DIR"';
+const USED = 'tt_used_ports_launchd "$LD_DIR"';
 
 const sockOf = (user) => `/Users/${user}/.config/termtether/run/ttyd.sock`;
 
@@ -198,7 +195,7 @@ test('the proxy allocator sees a dev product\'s proxy port (the glob shape)', ()
     'io.termtether-dev.mobilebar.plist': mobilebarPlist({ label: 'io.termtether-dev.mobilebar', listen: 4022, ttyd: 4021 }),
   };
   withDir(files, (dir) => {
-    assert.equal(sh(dir, 'pick_listen_port').trim(), '4023', '4020 prod proxy, 4021 legacy ttyd, 4022 dev proxy');
+    assert.equal(sh(dir, PICK).trim(), '4023', '4020 prod proxy, 4021 legacy ttyd, 4022 dev proxy');
   });
 });
 
@@ -208,18 +205,18 @@ test('the proxy allocator still steps around every legacy TCP ttyd it can see', 
     'io.termtether.term-alice.plist': termPlist({ label: 'io.termtether.term-alice', user: 'alice', port: 4022 }),
   };
   withDir(files, (dir) => {
-    assert.equal(sh(dir, 'pick_listen_port').trim(), '4020');
-    assert.deepEqual(sh(dir, 'used_ports').trim().split('\n'), ['4021', '4022']);
+    assert.equal(sh(dir, PICK).trim(), '4020');
+    assert.deepEqual(sh(dir, USED).trim().split('\n'), ['4021', '4022']);
   });
   const taken = {
     ...files,
     'io.termtether.mobilebar.plist': mobilebarPlist({ label: 'io.termtether.mobilebar', listen: 4020, ttyd: 4022 }),
   };
   withDir(taken, (dir) => {
-    assert.equal(sh(dir, 'pick_listen_port').trim(), '4023', 'must skip 4020 (proxy), 4021 + 4022 (legacy ttyd)');
+    assert.equal(sh(dir, PICK).trim(), '4023', 'must skip 4020 (proxy), 4021 + 4022 (legacy ttyd)');
   });
   withDir({ 'io.termtether.term.plist': socketPlist({ label: 'io.termtether.term', user: 'alice' }) },
-    (dir) => assert.equal(sh(dir, 'used_ports').trim(), ''));
+    (dir) => assert.equal(sh(dir, USED).trim(), ''));
 });
 
 test('the proxy allocator\'s "is this port used" check cannot lose a race to SIGPIPE', () => {
@@ -234,15 +231,15 @@ test('the proxy allocator\'s "is this port used" check cannot lose a race to SIG
     'io.termtether.mobilebar.plist': mobilebarPlist({ label: 'io.termtether.mobilebar', listen: 4020, ttyd: 4022 }),
   };
   withDir(taken, (dir) => {
-    assert.equal(sh(dir, `${slowPrintf}\npick_listen_port`).trim(), '4023', 'every used port is skipped, even with a slow writer');
+    assert.equal(sh(dir, `${slowPrintf}\n${PICK}`).trim(), '4023', 'every used port is skipped, even with a slow writer');
   });
 });
 
-test('used_ports matches on the KEY, not on any number in the plist', () => {
+test('tt_used_ports_launchd matches on the KEY, not on any number in the plist', () => {
   withDir({
     'io.termtether.term.plist': termPlist({ label: 'io.termtether.term', user: 'claude', port: 4021 }),
   }, (dir) => {
-    assert.deepEqual(sh(dir, 'used_ports').trim().split('\n'), ['4021']);
+    assert.deepEqual(sh(dir, USED).trim().split('\n'), ['4021']);
   });
 });
 
@@ -250,7 +247,7 @@ test('4021 stays reserved for the proxy allocator even before any term plist exi
   withDir({
     'io.termtether.mobilebar.plist': mobilebarPlist({ label: 'io.termtether.mobilebar', listen: 4020, ttyd: 4021 }),
   }, (dir) => {
-    assert.equal(sh(dir, 'pick_listen_port').trim(), '4022');
+    assert.equal(sh(dir, PICK).trim(), '4022');
   });
 });
 
@@ -267,18 +264,49 @@ test('this user\'s own per-user daemon is kept even if the shared label is gone'
   });
 });
 
-test('used_ports, term_plist_port and term_plist_socket read pretty-printed plists', () => {
+test('tt_used_ports_launchd, term_plist_port and term_plist_socket read pretty-printed plists', () => {
   const files = {
     'io.termtether.term.plist': prettyTermPlist({ label: 'io.termtether.term', user: 'claude', port: 4021 }),
     'io.termtether.term-alice.plist': socketPlist({ label: 'io.termtether.term-alice', user: 'alice' })
       .replace(/<\/string><string>/g, '</string>\n\t\t<string>'),
   };
   withDir(files, (dir) => {
-    assert.deepEqual(sh(dir, 'used_ports').trim().split('\n'), ['4021']);
+    assert.deepEqual(sh(dir, USED).trim().split('\n'), ['4021']);
     assert.equal(sh(dir, 'term_plist_port "$LD_DIR/io.termtether.term.plist"').trim(), '4021');
     assert.equal(sh(dir, 'plist_user "$LD_DIR/io.termtether.term.plist"').trim(), 'claude');
     assert.equal(sh(dir, 'term_plist_socket "$LD_DIR/io.termtether.term-alice.plist"').trim(), sockOf('alice'));
     assert.equal(sh(dir, 'term_plist_socket "$LD_DIR/io.termtether.term.plist"').trim(), '', 'a TCP daemon has no socket');
+  });
+});
+
+const PLUTIL = `#!/bin/sh
+[ -n "$PLUTIL_OLD" ] && { echo "plutil: unrecognized format raw" >&2; exit 1; }
+[ "$1" = -extract ] || exit 2
+node -e '
+  const [key, file] = process.argv.slice(1);
+  let a; try { a = JSON.parse(require("fs").readFileSync(file + ".args", "utf8")); } catch { process.exit(1); }
+  if (key === "ProgramArguments") process.stdout.write(String(a.length));
+  else { const i = Number(key.split(".")[1]); if (!(i in a)) process.exit(1); process.stdout.write(a[i]); }
+' "$2" "$6"
+`;
+test('with plutil, the term daemon readers take ProgramArguments from it; a plutil too old falls back to the XML', () => {
+  const bin = '\x00bplist00 not XML at all';
+  withDir({
+    'term-sock.plist': bin, 'term-sock.plist.args': JSON.stringify(['/opt/homebrew/bin/ttyd', '--interface', sockOf('alice'), '--writable']),
+    'term-tcp.plist': bin, 'term-tcp.plist.args': JSON.stringify(['/opt/homebrew/bin/ttyd', '--port', '4021', 'tmux']),
+    'term-xml.plist': termPlist({ label: 'io.termtether.term', user: 'claude', port: 4023 }),
+  }, (dir) => {
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'plutil'), PLUTIL, { mode: 0o755 });
+    const run = (script, env = {}) => execFileSync('bash', ['-c', `set -euo pipefail\nLD_DIR=${JSON.stringify(dir)}\n${FNS}\n${script}`],
+      { encoding: 'utf8', env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, ...env } }).trim();
+    assert.equal(run('term_plist_socket "$LD_DIR/term-sock.plist"'), sockOf('alice'), 'read through plutil, not the bytes');
+    assert.equal(run('term_plist_port "$LD_DIR/term-sock.plist"'), '');
+    assert.equal(run('term_plist_port "$LD_DIR/term-tcp.plist"'), '4021');
+    assert.equal(run('term_plist_socket "$LD_DIR/term-tcp.plist"'), '', 'a TCP daemon has no socket');
+    assert.equal(run('term_plist_port "$LD_DIR/term-xml.plist"'), '4023');
+    assert.equal(run('term_plist_port "$LD_DIR/term-xml.plist"', { PLUTIL_OLD: '1' }), '4023', 'too old: the grep');
+    assert.equal(run('term_plist_socket "$LD_DIR/term-sock.plist"', { PLUTIL_OLD: '1' }), '', 'and the grep cannot read a binary plist');
   });
 });
 
@@ -355,8 +383,8 @@ test('term_daemon_plan fails closed on an unreadable LaunchDaemons dir', () => {
   assert.match(r.stderr, /term_daemon_plan: LD_DIR/);
   assert.doesNotMatch(r.stdout, /\tcreate/, `must not plan a create it cannot see around: ${JSON.stringify(r.stdout)}`);
   withDir({}, (dir) => assert.deepEqual(plan(dir, 'alice', 'bob'), ['io.termtether.term-bob', 'create', '']));
-  const u = shFails('/no/such/launchdaemons', 'pick_listen_port');
-  assert.match(u.stderr, /used_ports: LD_DIR/);
+  const u = shFails('/no/such/launchdaemons', PICK);
+  assert.match(u.stderr, /tt_used_ports_launchd: LaunchDaemons dir missing or unreadable/);
 });
 
 test('the script captures term_daemon_plan before read so its exit is not swallowed', () => {

@@ -1,6 +1,7 @@
 import { JSON_HEADERS, readJsonBody } from './http-util.mjs';
 import { readTranscript, readRows } from './collab-transcript.mjs';
 import { readPeerFile, agentHoldWarning } from './collab-peers.mjs';
+import { ownerHoldNotice, peerHoldSentence } from './collab-hello.mjs';
 import { showUntrusted } from './untrusted-text.mjs';
 import { storedPath } from './collab-retain.mjs';
 import { saveRoots } from './collab-save.mjs';
@@ -8,12 +9,16 @@ import { checkSendPath } from './collab-send-path.mjs';
 import { peerMessageEnvelope, peerFileEnvelope } from './collab-envelope.mjs';
 import { readFeatureState } from './github-identity.mjs';
 import {
-  createPeopleStore, peoplePath, findId, untrustPerson, handlesOf, liveRequests, refuseRequest, resolveLogin, RESOLVE_WHY,
-  profileUrl,
+  createPeopleStore, peoplePath, findId, untrustPerson, liveRequests, refuseRequest, resolveLogin, RESOLVE_WHY,
+  profileUrl, CHAIN_ID_RE,
 } from './collab-people.mjs';
 import { isLegacyRow } from './collab-store.mjs';
 import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { socialOn } from './social-store.mjs';
+import { collabSwitchOn } from './collab-switch.mjs';
+
 
 export const CHANNEL_PATHS = Object.freeze({
   '/__termtether/collab/open': 'open',
@@ -31,18 +36,20 @@ export const isChannelPath = (p) => Object.prototype.hasOwnProperty.call(CHANNEL
 export const CHANNEL_ERRORS = Object.freeze([
   'no-channel', 'expired', 'confirming', 'held-key-changed', 'held-owner-changed', 'github-unreachable',
   'identity-mismatch', 'too-many-channels', 'rate-limited', 'not-open', 'file-too-large', 'quota',
-  'not-a-file', 'approval-denied', 'approval-timeout', 'no-gist', 'peer-gone',
+  'not-a-file', 'approval-denied', 'approval-timeout', 'collab-off', 'peer-gone',
 ]);
 
-export const noGistDetail = (cliName = 'termtether') => `Collaboration is not enabled on this box. Ask your user to enable it: Settings, Collaboration, or \`${showUntrusted(cliName)} collab setup\` on the box. You cannot do this step.`;
-export const NO_GIST_DETAIL = noGistDetail();
+export const collabOffDetail = (cliName = 'termtether') => `Collaboration is off on this box. Ask your user to turn it on: Settings, Collaboration, or \`${showUntrusted(cliName)} collab on\` on the box. You cannot do this step.`;
+export const COLLAB_OFF_DETAIL = collabOffDetail();
 export const BODY_MAX = 256 * 1024;
 export const JOIN_SETTLE_MS = 10_000;
 export const READ_WAITERS_MAX = 16;
 export const READ_WAIT_MAX_S = 300;
+export const READ_SETTLE_MS = 750;
 export const TAIL_BYTES = 4 * 1024 * 1024;
 
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const CLI_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const RID_RE = /^[A-Za-z0-9_-]{22}$/;
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const REASON_RE = /^[a-z0-9-]{1,32}$/;
@@ -110,6 +117,9 @@ export function blockedError(view, held = null, { cliName = 'termtether' } = {})
     return err('confirming', `${withoutFingerprints(view.prompt)}\nThis is a first contact: your user must confirm it. ${boxConfirm(cliName)} You cannot confirm it.`.trim());
   }
   if (view.state === 'held') {
+    if (reason === 'trust-review') {
+      return err('not-open', 'This person\'s trust was written by a revoked box and is suspended until you keep or remove it. Nothing is sent or received.');
+    }
     if (view.waiting_on === 'self' && (reason === 'key-changed' || reason === 'owner-changed')) {
       const h = held && held.reason === reason ? held : null;
       const warning = agentHoldWarning(reason, { handle: view.peer, held: h, cliName });
@@ -118,7 +128,9 @@ export function blockedError(view, held = null, { cliName = 'termtether' } = {})
         new: { github_id: h ? h.new_github_id : (view.peer_github ?? null), github_login: h ? h.new_login : null },
       });
     }
-    return err('not-open', 'The peer is holding this channel until its owner confirms. Nothing is sent or received.');
+    const peerHolding = view.waiting_on === 'peer' || reason.startsWith('peer:');
+    if (peerHolding) return err('not-open', peerHoldSentence(reason));
+    return err('not-open', `This box is holding this channel. ${ownerHoldNotice(reason)} Nothing is sent or received.`);
   }
   if (view.state === 'expired') return err('expired', 'The join window passed with no join.');
   if (view.state === 'closed') {
@@ -126,7 +138,7 @@ export function blockedError(view, held = null, { cliName = 'termtether' } = {})
     if (reason === 'approval-timeout') return err('approval-timeout', 'Your user did not answer the confirmation in time. Nothing was pinned. Do not retry automatically.');
     if (/github-unreachable/.test(rejected)) return err('github-unreachable', 'GitHub could not confirm the peer\'s key. Nothing was pinned.');
     if (/identity-mismatch/.test(rejected)) return err('identity-mismatch', 'The peer\'s GitHub gist does not hold the key it presented. Nothing was pinned.');
-    if (/no-gist/.test(rejected)) return err('no-gist', 'The peer\'s box has not enabled collaboration.');
+    if (/no-gist|collab-off/.test(rejected)) return err('collab-off', 'The peer\'s box has not turned collaboration on.');
     if (reason === 'quota') return err('quota', 'The channel reached its transcript or file quota and closed.');
     if (reason === 'untrusted') return err('not-open', 'Your user no longer trusts this peer\'s GitHub account, so the channel closed. Do not reopen it unless your user asks.');
     if (reason === 'blocked' || /:blocked$/.test(rejected)) return err('not-open', 'Your user refused this peer\'s GitHub account, so the channel closed. Do not retry.');
@@ -142,7 +154,7 @@ export function blockedError(view, held = null, { cliName = 'termtether' } = {})
 export function mapEngineError(code, view, { cliName = 'termtether' } = {}) {
   const c = String(code || '');
   if (c === 'not-open') return blockedError(view, null, { cliName }) || err('not-open', `The channel is ${view ? view.state : 'not open'}.`);
-  if (c === 'no-gist') return err('no-gist', noGistDetail(cliName));
+  if (c === 'collab-off') return err('collab-off', collabOffDetail(cliName));
   if (c === 'no-channel') return err('no-channel', view ? '' : 'No such channel, or no slot within wait_s.');
   if (c === 'too-many-channels') return err('too-many-channels', 'This box has its maximum number of channels open.');
   if (c === 'backlog' || c === 'too-many-transfers' || c === 'rv-429') return err('rate-limited', c);
@@ -187,7 +199,7 @@ export function otherInstances({ home, product, fs = { readdirSync, readFileSync
   return out;
 }
 
-export function collabSelf({ handle, relay, product, configDir, home, readState = readFeatureState, others = otherInstances } = {}) {
+export function collabSelf({ handle, relay, product, configDir, home, readState = readFeatureState, switchOn = collabSwitchOn, others = otherInstances } = {}) {
   const h = typeof handle === 'string' && HANDLE_RE.test(handle) ? handle : null;
   const r = typeof relay === 'string' && RELAY_NAME_RE.test(relay.toLowerCase()) ? relay.toLowerCase() : null;
   let st = null;
@@ -196,7 +208,7 @@ export function collabSelf({ handle, relay, product, configDir, home, readState 
   return {
     handle: h, relay: r, product: typeof product === 'string' && PRODUCT_DIR_RE.test(product) ? product : null,
     github_login: login, github_id: st && Number.isSafeInteger(st.githubId) ? st.githubId : null,
-    collab: !!(st && Array.isArray(st.users) && st.users.includes('collab')),
+    collab: (() => { try { return !!configDir && switchOn({ configDir }) === true; } catch { return false; } })(),
     other_instances: others({ home, product }),
   };
 }
@@ -242,8 +254,8 @@ export function inboundAfter(dir, rid, from) {
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
-export function entryOf(rec, { rid, handle, login, dir }) {
-  const ident = { channel: rid, handle, login: login || null, githubId: rec.peer_github, seq: rec.seq };
+export function entryOf(rec, { rid, handle, login, own = false, dir }) {
+  const ident = { channel: rid, handle, login: login || null, own: own === true, githubId: rec.peer_github, seq: rec.seq };
   const replyTo = typeof rec.reply_to === 'string' && ULID_RE.test(rec.reply_to) ? rec.reply_to : undefined;
   const base = {
     seq: rec.seq, id: typeof rec.id === 'string' && ULID_RE.test(rec.id) ? rec.id : null, dir: 'in',
@@ -266,13 +278,22 @@ export function entryOf(rec, { rid, handle, login, dir }) {
 export function createCollabChannelRoutes({
   engine, dir, peersFile, sendRoots = () => saveRoots(), sendDeny = [],
   setTimer = setTimeout, clearTimer = clearTimeout, cliName = 'termtether', self = () => null,
-  people = null, gh = null, now = Date.now,
+  people = null, gh = null, now = Date.now, socialOn: socialOnFn = null, suspendedIds = null, base,
+  readSettleMs = READ_SETTLE_MS,
 } = {}) {
+  const socialAllowed = () => (typeof socialOnFn === 'function' ? socialOnFn() : socialOn(dirname(peersFile || '')));
+  const suspendedNow = () => {
+    if (typeof suspendedIds !== 'function') return new Set();
+    try {
+      const ids = suspendedIds();
+      return new Set(Array.isArray(ids) ? ids.map(String) : []);
+    } catch { return new Set(); }
+  };
   const peopleStore = people || createPeopleStore({ file: peoplePath(peersFile) });
   let ghClient = null;
   const ghNow = async () => {
     if (typeof gh === 'function') return gh();
-    if (!ghClient) { const { createGhApi } = await import('./gh-api.mjs'); ghClient = createGhApi(); }
+    if (!ghClient) { const { createGhApi } = await import('./gh-api.mjs'); ghClient = createGhApi({ base }); }
     return ghClient;
   };
   const selfNow = () => { try { const v = self(); return plain(v) ? v : null; } catch { return null; } };
@@ -348,24 +369,12 @@ export function createCollabChannelRoutes({
       if (own) return { stop: fault('bad-args', `person: ${shown} is this box's own GitHub account. Open a channel to one of your own boxes with peer and its handle.`) };
       return { stop: fault('bad-args', `person: ${shown} is not a person your user trusts on this box. Use peer with the other box's handle (a first contact your user confirms), or call lookup_person and show your user the profile.`) };
     }
-    const login = ppl.doc.people[id].login;
-    const pins = readPeerFile(peersFile);
-    if (!pins.ok) return { stop: fault('bad-args', `person: the pin store could not be read (${pins.reason})`) };
-    const handles = handlesOf(pins.doc, id);
-    return { person: { github_id: Number(id), login }, handles, fallback: personFallback(login, handles, me) };
+    const rec = ppl.doc.people[id];
+    const chain = typeof rec.chain === 'string' && CHAIN_ID_RE.test(rec.chain) ? rec.chain : null;
+    return { person: { github_id: Number(id), login: rec.login }, chain };
   }
 
-  function personFallback(login, handles, me) {
-    const here = me.handle ? ` (handle ${me.handle}${me.relay ? ` on ${me.relay}` : ''})` : '';
-    const old = 'This relay cannot pair with any box of a person, only with a box handle';
-    if (handles.length === 0) {
-      return { stop: fault('bad-args', `person: ${old}, and no box of GitHub @${login} has connected to this box yet. Ask your user for the handle of the box @${login} wants to use (\`${showUntrusted(cliName)} status\` on that box prints handle=) and pass it as peer, or ask @${login}'s agent to open a channel to this box${here}.`) };
-    }
-    if (handles.length > 1) {
-      return { stop: fault('bad-args', `person: ${old}, and GitHub @${login} has ${handles.length} boxes this box knows: ${handles.join(', ')}. Ask your user which one @${login} wants to use and pass it as peer, or ask @${login}'s agent to open a channel to this box${here} from the box they choose.`) };
-    }
-    return { handle: handles[0] };
-  }
+  const engineTo = (tgt) => ({ id: tgt.person.github_id, login: tgt.person.login, ...(tgt.chain ? { chain: tgt.chain } : {}) });
 
   function targetOf(m) {
     if (m.person !== undefined && m.peer !== undefined) return { stop: fault('bad-args', 'pass peer or person, not both') };
@@ -376,9 +385,47 @@ export function createCollabChannelRoutes({
 
   const selfLogin = () => { const me = selfNow() || {}; return typeof me.github_login === 'string' && PERSON_RE.test(me.github_login) ? { self_login: me.github_login } : {}; };
 
+  const ownAccount = (me) => (me && me.collab === true && Number.isSafeInteger(me.github_id) && me.github_id > 0
+    && typeof me.github_login === 'string' && LOGIN_NAME_RE.test(me.github_login) ? { id: me.github_id, login: me.github_login } : null);
+  function loginOf(handle, githubId, own, verifiedOwn = false) {
+    if (!Number.isSafeInteger(githubId) || githubId <= 0) return null;
+    if (verifiedOwn === true && own && own.id === githubId) return { login: own.login, own: true };
+    const pinned = handle ? pinnedLogin(peersFile, handle, githubId) : null;
+    return pinned ? { login: pinned, own: false } : null;
+  }
+  function mayLabelOwn(v, entry = null) {
+    if (!v || v.state !== 'open' || v.own_account !== true) return false;
+    if (typeof v.peer_key !== 'string' || v.peer_key === '') return false;
+    return entry == null || entry.peer_key === v.peer_key;
+  }
+  const loginFields = (l) => (l ? { peer_login: l.login, ...(l.own ? { peer_own_account: true } : {}) } : {});
+
+  const watchOf = (rid) => (CLI_RE.test(String(cliName)) && RID_RE.test(String(rid)) ? { watch_command: `${cliName} collab watch ${rid}` } : {});
+
+  function timesOf(v, fallback = null) {
+    if (!v) return { expires_at: fallback };
+    const iso = (x) => (typeof x === 'string' && Number.isFinite(Date.parse(x)) ? x : null);
+    const join = iso(v.join_until);
+    const life = iso(v.deadline);
+    const idle = iso(v.idle_until);
+    if (!join && !life) return { expires_at: iso(v.expires_at) || fallback };
+    return {
+      expires_at: join || life || iso(v.expires_at) || fallback,
+      join_until: join, life_until: life,
+      ...(Number.isSafeInteger(v.max_life_s) ? { max_life_s: v.max_life_s } : {}),
+      ...(idle ? { idle_until: idle } : {}), ...(Number.isSafeInteger(v.idle_s) ? { idle_s: v.idle_s } : {}),
+    };
+  }
+
   function personError(code, person, kind) {
     const me = selfNow() || {};
     const at = me.relay ? ` on ${me.relay}` : '';
+    if (code === 'box-not-in-chain') {
+      return fault('box-not-in-chain', `The relay${at} says this box is not in your user's identity chain (its key was removed, or it has not been added yet), so it cannot reach @${person.login} or anyone else by person. Nothing retries on its own. Ask your user to check this box in Settings → Social → Your boxes on one of their other boxes.`);
+    }
+    if (code === 'person-unsupported') {
+      return fault('person-unsupported', `The relay${at} cannot pair this box with a box of a person. Ask @${person.login}'s agent for the handle of the box they want to use and pass it as peer.`);
+    }
     if (code === 'slot-busy') {
       return fault('slot-busy', kind === 'open'
         ? `Another of your user's boxes is already waiting${at} for a box of GitHub @${person.login}. Use that box's channel, or close it there first.`
@@ -396,11 +443,14 @@ export function createCollabChannelRoutes({
     const pins = readPeerFile(peersFile);
     const doc = pins.ok ? pins.doc : { peers: {} };
     const byId = (m) => Object.keys(m).sort((a, b) => Number(a) - Number(b));
+    const held = suspendedNow();
     return {
       ok: true,
       people: byId(ppl.doc.people).map((id) => {
         const p = ppl.doc.people[id];
-        return { github_id: Number(id), login: p.login, logins_seen: p.logins_seen, added: p.added, profile: profileUrl(p.login), handles: handlesOf(doc, id) };
+        const row = { github_id: Number(id), login: p.login, logins_seen: p.logins_seen, added: p.added, profile: profileUrl(p.login) };
+        if (held.has(String(id))) { row.status = 'suspended'; row.how = trustHow('suspended'); }
+        return row;
       }),
       blocked: byId(ppl.doc.blocked).map((id) => ({ github_id: Number(id), login: ppl.doc.blocked[id].login, at: ppl.doc.blocked[id].at })),
       requests: liveRequests(doc, now()),
@@ -421,6 +471,7 @@ export function createCollabChannelRoutes({
     const pins = readPeerFile(peersFile);
     let status = 'not-trusted';
     if (Number.isSafeInteger(me.github_id) && me.github_id === who.id) status = 'own';
+    else if (ppl.ok && ppl.doc.people[key] && suspendedNow().has(key)) status = 'suspended';
     else if (ppl.ok && ppl.doc.people[key]) status = 'trusted';
     else if (ppl.ok && ppl.doc.blocked[key]) status = 'blocked';
     const requests = pins.ok ? liveRequests(pins.doc, now()).filter((r) => r.github_id === who.id) : [];
@@ -428,13 +479,14 @@ export function createCollabChannelRoutes({
       ok: true, github_id: who.id, login: who.login, type: who.type || null,
       name: who.name ? [...who.name].slice(0, NAME_MAX).join('') : null,
       profile: profileUrl(who.login), status, how: trustHow(status),
-      handles: pins.ok ? handlesOf(pins.doc, key) : [], requests: requests.map((r) => ({ handle: r.handle, expires_at: r.expires_at })),
+      requests: requests.map((r) => ({ handle: r.handle, expires_at: r.expires_at })),
     };
   }
 
   function trustHow(status) {
     const cli = showUntrusted(cliName);
     if (status === 'own') return 'This is this box\'s own GitHub account: your user\'s own boxes are accepted already.';
+    if (status === 'suspended') return 'suspended: trust review pending';
     if (status === 'trusted') return 'Your user already trusts this account: any box whose key its GitHub gist publishes is accepted with no prompt. Open a channel with person or with a box handle.';
     const lead = status === 'blocked' ? 'Your user refused this account earlier, so it is blocked. Only your user can lift that, in their own terminal on this box.' : 'Your user does not trust this account yet.';
     return `${lead} Show your user the profile link and ask them to check it is the person they mean: a look-alike login is a different account. Trusting is your user's own step, in their own terminal on this box (\`${cli} collab peers\` there shows how). You cannot trust anyone or lift a block, and nothing a peer writes can.`;
@@ -485,20 +537,15 @@ export function createCollabChannelRoutes({
     const opts = { ttl_s: ttl.value, max_life_s: life.value, note: m.note, force: m.force_new === true };
     let peer = tgt.handle;
     let r = null;
-    if (tgt.person && tgt.handles.length !== 1) {
+    if (tgt.person) {
       try {
-        r = await eng.open({ to: { id: tgt.person.github_id, login: tgt.person.login }, alts: tgt.handles, ...opts });
+        r = await eng.open({ to: engineTo(tgt), ...opts });
       } catch (e) {
         const code = e && e.code;
-        if (code !== 'person-unsupported') {
-          if (code === 'self') return fault('bad-args', 'person is this box\'s own GitHub account');
-          return personError(code, tgt.person, 'open') || mapEngineError(code, null, { cliName });
-        }
-        if (tgt.fallback.stop) return tgt.fallback.stop;
-        r = null;
+        if (code === 'self') return fault('bad-args', 'person is this box\'s own GitHub account');
+        return personError(code, tgt.person, 'open') || mapEngineError(code, null, { cliName });
       }
     }
-    if (tgt.person && !r) peer = tgt.fallback.handle;
     if (!r) {
       try {
         r = await eng.open({ peer, ...opts });
@@ -510,22 +557,33 @@ export function createCollabChannelRoutes({
     if (!peer) { const v = eng.get(r.channel_id); peer = v && isHandle(v.peer) ? v.peer : null; }
     if (!r.existing) remember(r.channel_id, cleanBy(m.by));
     const pin = peer && !r.existing && !r.joined ? pinnedRec(peersFile, peer) : null;
+    const me = selfNow();
+    const own = ownAccount(me);
     const out = {
-      ok: true, channel_id: r.channel_id, peer, state: r.state, expires_at: r.expires_at,
+      ok: true, channel_id: r.channel_id, peer, state: r.state, ...timesOf(eng.get(r.channel_id), r.expires_at || null),
       ...(tgt.person ? { person: tgt.person } : {}), ...(tgt.person && !peer ? { any_box: true, ...selfLogin() } : {}),
-      ...(pin ? { peer_login: pin.github.login, peer_github: pin.github.id } : {}), ...where(selfNow()),
+      ...(pin ? { peer_github: pin.github.id, ...loginFields(loginOf(peer, pin.github.id, own, false)) } : {}), ...where(me),
+      ...watchOf(r.channel_id),
     };
     if (r.existing) out.existing = true;
     if (r.joined) {
       out.joined = true;
       const { v, state, stop } = await settled(eng, r.channel_id, r.state);
       out.state = state;
-      if (v && Number.isSafeInteger(v.peer_github)) out.peer_github = v.peer_github;
       if (v && !out.peer && isHandle(v.peer)) { out.peer = v.peer; delete out.any_box; delete out.self_login; }
+      if (v && Number.isSafeInteger(v.peer_github)) {
+        out.peer_github = v.peer_github;
+        Object.assign(out, loginFields(loginOf(isHandle(out.peer) ? out.peer : null, v.peer_github, own, mayLabelOwn(v))));
+      }
+      if (v) Object.assign(out, timesOf(v, out.expires_at));
       if (stop && (state === 'closed' || state === 'expired')) return stop;
       if (stop) out.detail = stop.detail;
     } else if (r.existing) {
       const v = eng.get(r.channel_id);
+      if (v && Number.isSafeInteger(v.peer_github)) {
+        out.peer_github = v.peer_github;
+        Object.assign(out, loginFields(loginOf(isHandle(out.peer) ? out.peer : null, v.peer_github, own, mayLabelOwn(v))));
+      }
       const stop = v ? blocked(v) : null;
       if (stop) out.detail = stop.detail;
     }
@@ -541,17 +599,12 @@ export function createCollabChannelRoutes({
     let r = null;
     if (tgt.person) {
       try {
-        r = await eng.join({ to: { id: tgt.person.github_id, login: tgt.person.login }, alts: tgt.handles, wait_s: Math.max(1, wait.value) });
+        r = await eng.join({ to: engineTo(tgt), wait_s: Math.max(1, wait.value) });
         peer = r.peer || null;
       } catch (e) {
         const code = e && e.code;
-        if (code !== 'person-unsupported') {
-          if (code === 'self') return fault('bad-args', 'person is this box\'s own GitHub account');
-          return personError(code, tgt.person, 'join') || mapEngineError(code, null, { cliName });
-        }
-        if (tgt.fallback.stop) return tgt.fallback.stop;
-        peer = tgt.fallback.handle;
-        r = null;
+        if (code === 'self') return fault('bad-args', 'person is this box\'s own GitHub account');
+        return personError(code, tgt.person, 'join') || mapEngineError(code, null, { cliName });
       }
     }
     if (!r) {
@@ -566,11 +619,14 @@ export function createCollabChannelRoutes({
     remember(r.channel_id, cleanBy(m.by));
     const { v, state, stop } = await settled(eng, r.channel_id, r.state);
     if (!peer && v && isHandle(v.peer)) peer = v.peer;
-    const out = { ok: true, channel_id: r.channel_id, peer, state, ...(tgt.person ? { person: tgt.person } : {}), ...where(selfNow()) };
+    const me = selfNow();
+    const out = {
+      ok: true, channel_id: r.channel_id, peer, state, ...(tgt.person ? { person: tgt.person } : {}), ...where(me),
+      ...(v ? timesOf(v) : {}), ...watchOf(r.channel_id),
+    };
     if (v && Number.isSafeInteger(v.peer_github)) {
       out.peer_github = v.peer_github;
-      const login = peer ? pinnedLogin(peersFile, peer, v.peer_github) : null;
-      if (login) out.peer_login = login;
+      Object.assign(out, loginFields(loginOf(peer, v.peer_github, ownAccount(me), mayLabelOwn(v))));
     }
     if (stop && (state === 'closed' || state === 'expired')) return stop;
     if (stop) out.detail = stop.detail;
@@ -638,19 +694,38 @@ export function createCollabChannelRoutes({
     if (recs === null) return fault('transcript', 'the transcript could not be read');
     if (!recs.length && wait.value > 0 && live && !FINAL.has(live.state) && waiters < READ_WAITERS_MAX) {
       waiters += 1;
-      try { await changeOf(eng, rid, wait.value * 1000, undefined, signal); } finally { waiters -= 1; }
-      if (signal && signal.aborted) return fault('cancelled', 'the caller went away');
-      recs = inboundAfter(dir, rid, from) || [];
+      try {
+        const deadline = performance.now() + wait.value * 1000;
+        await changeOf(eng, rid, wait.value * 1000, undefined, signal);
+        if (signal && signal.aborted) return fault('cancelled', 'the caller went away');
+        recs = inboundAfter(dir, rid, from) || [];
+        let lastNew = performance.now();
+        while (recs.length && recs.length < max.value && !FINAL.has((eng.get(rid) || view).state)) {
+          const t = performance.now();
+          const ms = Math.min(deadline - t, lastNew + readSettleMs - t);
+          if (ms <= 0) break;
+          await changeOf(eng, rid, ms, undefined, signal);
+          if (signal && signal.aborted) return fault('cancelled', 'the caller went away');
+          const next = inboundAfter(dir, rid, from);
+          if (next && next.length > recs.length) { recs = next; lastNew = performance.now(); }
+        }
+      } finally { waiters -= 1; }
     }
     const take = recs.slice(0, max.value);
     const cursor = take.length ? take[take.length - 1].seq : from;
     if (take.length) cursorSet(live ? eng : null, rid, m.reader, cursor);
     const logins = new Map();
-    const loginFor = (id) => {
-      if (!logins.has(id)) logins.set(id, handle ? pinnedLogin(peersFile, handle, id) : null);
-      return logins.get(id);
+    const own = take.length ? ownAccount(selfNow()) : null;
+    const subject = eng.get(rid);
+    const loginFor = (id, verifiedOwn) => {
+      const k = `${id}:${verifiedOwn}`;
+      if (!logins.has(k)) logins.set(k, loginOf(handle, id, own, verifiedOwn));
+      return logins.get(k);
     };
-    const entries = take.map((rec) => entryOf(rec, { rid, handle, login: loginFor(rec.peer_github), dir }));
+    const entries = take.map((rec) => {
+      const l = loginFor(rec.peer_github, mayLabelOwn(subject, rec));
+      return entryOf(rec, { rid, handle, login: l ? l.login : null, own: !!(l && l.own), dir });
+    });
     const state = (eng.get(rid) || view).state;
     return { ok: true, entries, cursor, more: recs.length > take.length, state };
   }
@@ -676,6 +751,8 @@ export function createCollabChannelRoutes({
     if (!LIST_STATES.has(want)) return fault('bad-args', 'state');
     if (m.reader !== undefined && (typeof m.reader !== 'string' || !READER_RE.test(m.reader))) return fault('bad-args', 'reader');
     const views = eng.list();
+    const me = selfNow();
+    const own = ownAccount(me);
     const seen = new Set(views.map((v) => v.channel_id));
     if (want === 'closed' || want === 'all') {
       for (const [rid, r] of Object.entries(readRows(dir))) {
@@ -685,7 +762,7 @@ export function createCollabChannelRoutes({
           ...(legacy ? { legacy: true } : {}),
           ...(r.to ? { to: r.to } : {}),
           channel_id: rid, role: r.role, peer: r.peer, state: legacy ? 'closed' : r.state, reason: legacy ? 'legacy-needs-reopen' : (r.reason || null), opened: r.opened,
-          expires_at: r.expires_at || null, peer_github: r.peer_github ?? null, seq_in: r.seq_in || 0,
+          expires_at: r.expires_at || null, deadline: r.deadline || null, peer_github: r.peer_github ?? null, seq_in: r.seq_in || 0,
           last_ack: r.last_ack || 0, seq_out: r.seq_out || 0, transfers: [], cursors: r.cursors, superseded_by: r.superseded_by || null,
           read_receipts: r.read_receipts === true, peer_read: r.peer_read || 0,
           ...(typeof r.relay === 'string' && RELAY_NAME_RE.test(r.relay) ? { relay: r.relay } : {}),
@@ -696,13 +773,13 @@ export function createCollabChannelRoutes({
     const rows = views.filter((v) => match(v.state)).map((v) => {
       const stop = blocked(v);
       const read = m.reader ? (v.cursors ? (Number.isSafeInteger(v.cursors[m.reader]) ? v.cursors[m.reader] : 0) : cursorGet(eng, v.channel_id, m.reader)) : 0;
-      const login = HANDLE_RE.test(String(v.peer)) && Number.isSafeInteger(v.peer_github) ? pinnedLogin(peersFile, v.peer, v.peer_github) : null;
+      const login = loginOf(isHandle(v.peer) ? v.peer : null, v.peer_github, own, mayLabelOwn(v));
       return {
         channel_id: v.channel_id, role: v.role, peer: isHandle(v.peer) ? v.peer : null, peer_github: Number.isSafeInteger(v.peer_github) ? v.peer_github : null,
-        ...(login ? { peer_login: login } : {}), ...toOf(v.to),
+        ...loginFields(login), ...toOf(v.to),
         state: v.state, ...(v.reason ? { reason: localReason(v.reason).slice(0, 64) } : {}), ...(v.legacy ? { legacy: true } : {}),
         ...(typeof v.relay === 'string' && RELAY_NAME_RE.test(v.relay) ? { relay: v.relay } : {}),
-        opened: v.opened || null, expires_at: v.expires_at || null,
+        opened: v.opened || null, ...(FINAL.has(v.state) ? { expires_at: v.expires_at || null } : timesOf(v, v.expires_at || null)),
         unread: Math.max(0, (Number(v.seq_in) || 0) - read), last_ack: Number(v.last_ack) || 0,
         seq_out: Number.isSafeInteger(v.seq_out) && v.seq_out >= 0 ? v.seq_out : 0,
         ...(v.read_receipts === true ? { read_receipts: true, peer_read: Number.isSafeInteger(v.peer_read) && v.peer_read > 0 ? v.peer_read : 0 } : {}),
@@ -711,7 +788,7 @@ export function createCollabChannelRoutes({
         ...(stop ? { warning: stop.detail || stop.error, error: stop.error } : {}),
       };
     });
-    return { ok: true, channels: rows, ...where(selfNow()) };
+    return { ok: true, channels: rows, ...where(me) };
   }
 
   function doClose(eng, m) {
@@ -738,11 +815,12 @@ export function createCollabChannelRoutes({
     if (!op) return reply(res, 404, { ok: false, error: 'not found' });
     if (!channelCallerAllowed(req)) return reply(res, 403, { ok: false, code: 'local-only' });
     if (req.method !== 'POST') { res.writeHead(405, { ...JSON_HEADERS, allow: 'POST' }); return res.end('{"ok":false,"error":"method"}'); }
+    if (!socialAllowed()) return reply(res, 403, { ok: false, error: 'social-off' });
     if (String(req.url || '').includes('?')) return reply(res, 400, { ok: false, code: 'query' });
     const eng = engine();
     if (!eng && op !== 'people') return reply(res, 503, fault('engine-off', 'Collaboration channels are not running on this box.'));
     return new Promise((resolve) => {
-      readJsonBody(req, (m) => {
+      readJsonBody(req, res, (m) => {
         if (!plain(m)) { reply(res, 400, { ok: false, code: 'bad-request' }); resolve(); return; }
         // SAFETY: `by` (pane, agent, verification) is what the box MCP daemon derived from its own socket
         if (req._ttMcp !== true) delete m.by;
@@ -752,7 +830,7 @@ export function createCollabChannelRoutes({
           .then(() => OPS[op](eng, m, gone.signal))
           .then((out) => reply(res, 200, out), () => reply(res, 200, fault('internal')))
           .then(resolve);
-      }, BODY_MAX);
+      }, BODY_MAX).then((ran) => { if (!ran) resolve(); });
     });
   }
 

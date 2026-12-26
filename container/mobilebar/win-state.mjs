@@ -1,8 +1,5 @@
-import { AGENT_CMD } from './agent-detect.mjs';
-import { STALE_MS } from './agent-state.mjs';
-
-export const SPIN = /^\s*[✻✽✢✶✷✳✺✦✧❄❉❊❋·∗*]\s+\S/;
-export const isStatusLine = (s) => SPIN.test(s) && (/[…(]/.test(s) || /\bfor\s+\d/.test(s) || /\btokens?\b/.test(s) || /\d+\s*[ms]\b/.test(s));
+import { AGENT_CMD, commandAgent } from './agent-detect.mjs';
+import { STALE_MS, AGENT_HARNESSES } from './agent-state.mjs';
 
 export { AGENT_CMD };
 
@@ -13,10 +10,11 @@ export function winState(w, notifKind, now) {
   if (hook === 'working' && now && Number.isSafeInteger(w.agentState.ts) && now * 1000 - w.agentState.ts >= STALE_MS) hook = null;
   if (hook === 'needs-approval' || hook === 'waiting-input') return 'needs-you';
   if (hook === 'working') return 'working';
-  if (hook === 'idle') return (notifKind === 'permission' || notifKind === 'waiting') ? 'needs-you' : 'idle';
+  if (hook === 'idle' || hook === 'limited') return (notifKind === 'permission' || notifKind === 'waiting') ? 'needs-you' : 'idle';
   if (notifKind === 'permission' || notifKind === 'waiting') return 'needs-you';
-  if (w && AGENT_CMD.test(String(w.cmd || ''))) {
-    if (w.thinking) return 'working';
+  const agent = w && (w.agent || commandAgent(w.cmd));
+  if (agent && AGENT_HARNESSES.includes(agent)) return 'unknown';
+  if (w && (w.agent || AGENT_CMD.test(String(w.cmd || '')))) {
     const age = (w.activityTs && now) ? (now - w.activityTs) : Infinity;
     if (age < WORKING_AGE_S) return 'working';
   }

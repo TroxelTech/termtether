@@ -1,23 +1,22 @@
 
+import { isSysSession } from './sys-session.mjs';
+
 export const WS_NAME_OK = /^[A-Za-z0-9 ._-]{1,60}$/;
 
-export function chooseWorkspace(rows, want, wantExists) {
-  if (want && wantExists) return want;
-  const attached = rows.filter((r) => r.attached);
+export function chooseWorkspace(rows, want, wantExists, sys = '') {
+  if (want && wantExists && !isSysSession(want, sys)) return want;
+  rows = rows.filter((r) => !isSysSession(r.name, sys));
+  const live = rows.filter((r) => !r.spare);
+  const use = live.length ? live : rows;
+  const attached = use.filter((r) => r.attached);
   if (attached.length === 1) return attached[0].name;
-  if (rows.length === 1) return rows[0].name;
+  if (use.length === 1) return use[0].name;
+  if (use.length < rows.length && !attached.length) return use.reduce((a, r) => ((r.activity || 0) > (a.activity || 0) ? r : a)).name;
   return '';
 }
 
 export function sessionDest(sess) {
   return sess ? '=' + sess + ':' : '';
-}
-
-export function parseSessionRows(out) {
-  return String(out || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
-    const i = l.indexOf(' ');
-    return i < 0 ? null : { attached: l.slice(0, i) !== '0', name: l.slice(i + 1) };
-  }).filter(Boolean);
 }
 
 export const NAME_ROWS_FMT = '#{session_name}\t#{window_index}\t#{window_active}\t#{window_name}';

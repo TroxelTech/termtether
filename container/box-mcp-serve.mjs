@@ -4,6 +4,7 @@ import * as nodeFs from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { resolveDaemonConfig, parseEnvFile } from './box-mcp-bind.mjs';
+import { readBody, BodyError } from './body-reader.mjs';
 import { resolveSocketPaths, legacySocketPaths, SCOPES_FILE } from './box-mcp-path.mjs';
 import { parseScopes, matchBearer, AGENT_SCOPE, AGENT_SCOPE_NAME } from './box-mcp-scopes.mjs';
 import { FrameParser, encodeFrame, isHello } from './box-mcp-frame.mjs';
@@ -12,15 +13,16 @@ import { readCollabSelf } from './box-mcp-channels.mjs';
 import {
   peerOfSocket, loadPaneTable, resolveSocketCaller, callerFromToken, noteClient, loadDetector,
   readProcLinux, readProcDarwin, readCmdLinux, createPeerQueue, runSsAsync,
+  peerCredHelperPath, peerCredHelperState,
   codexPanesForPeer, attachCodexCaller,
 } from './box-mcp-identity.mjs';
 import { createAudit, HOUR_MS } from './box-mcp-audit.mjs';
-import { eventsDir } from './box-mcp-agent-events.mjs';
+import { eventsDir, clearSeen, trackConnection } from './box-mcp-agent-events.mjs';
 import { createFleet } from './box-mcp-fleet.mjs';
 import { createBackgroundScanner } from './box-mcp-fleet-bg.mjs';
 import { createCancelTable, cancelledRequestId } from './box-mcp-cancel.mjs';
 import {
-  INSTRUCTIONS, listTools, callTool, toolAllowed, toolContext, createToolRuntime, loadDetectorModule,
+  INSTRUCTIONS, listTools, callTool, toolAllowed, toolContext, createToolRuntime, loadDetectorModule, noteMcpSeen,
 } from './box-mcp-tools.mjs';
 
 export const PROTOCOL_VERSION = '2025-06-18';
@@ -50,9 +52,10 @@ export function dispatchRpc(msg, ctx) {
   if (method.startsWith('notifications/')) return null;
   if (method === 'tools/list') {
     const scope = ctx && ctx.caller ? ctx.caller.scope : null;
+    noteMcpSeen(ctx);
     return rpcResult(id, { tools: listTools(scope, ctx && ctx.caller) });
   }
-  if (method === 'tools/call') return callToolRpc(id, msg.params, ctx);
+  if (method === 'tools/call') { noteMcpSeen(ctx); return callToolRpc(id, msg.params, ctx); }
   if (method === 'resources/list') return rpcResult(id, { resources: [] });
   if (method === 'resources/templates/list') return rpcResult(id, { resourceTemplates: [] });
   if (method === 'prompts/list') return rpcResult(id, { prompts: [] });
@@ -87,21 +90,6 @@ export function originAllowed(origin, port) {
   if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') return false;
   const originPort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
   return originPort === Number(port);
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let tooBig = false;
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > MAX_BODY) { tooBig = true; chunks.length = 0; return; }
-      chunks.push(c);
-    });
-    req.on('error', reject);
-    req.on('end', () => resolve(tooBig ? null : Buffer.concat(chunks)));
-  });
 }
 
 function scopeTableOf(scopes) {
@@ -212,10 +200,9 @@ export function createHttpHandler({
       req.resume();
       return send(res, 406, { error: 'Accept must include application/json or text/event-stream' });
     }
-    readBody(req).then((buf) => {
-      if (buf == null) return send(res, 413, rpcError(null, -32600, 'Request body too large'));
+    readBody(req, { max: MAX_BODY }).then((text) => {
       let parsed;
-      try { parsed = JSON.parse(buf.toString('utf8') || ''); } catch { return send(res, 400, rpcError(null, -32700, 'Parse error')); }
+      try { parsed = JSON.parse(text || ''); } catch { return send(res, 400, rpcError(null, -32700, 'Parse error')); }
       if (Array.isArray(parsed)) return send(res, 400, rpcError(null, -32600, 'Batching is not supported'));
       const isInit = parsed && parsed.method === 'initialize';
       const session = isInit ? null : openSession(sid);
@@ -244,7 +231,11 @@ export function createHttpHandler({
       }, () => {
         if (!res.writableEnded) send(res, 200, rpcError(parsed && parsed.id, -32603, 'Internal error'));
       });
-    }).catch(() => { if (!res.writableEnded) send(res, 400, rpcError(null, -32700, 'Parse error')); });
+    }).catch((e) => {
+      if (res.writableEnded) return;
+      if (e instanceof BodyError && e.status === 413) send(res, 413, rpcError(null, -32600, 'Request body too large'), { connection: 'close' });
+      else send(res, 400, rpcError(null, -32700, 'Parse error'));
+    });
   }
   handler.sessions = sessions;
   return handler;
@@ -266,14 +257,12 @@ function readProcFor(opt) {
 
 const sharedPeerQueue = createPeerQueue();
 
-async function lookupPeer(sock, hints, opt) {
+async function lookupPeer(sock, opt) {
   if (sock.destroyed) return { unverifiable: true, reason: 'closed' };
   try {
     return await peerOfSocket(sock, {
       peerCred: opt.peerCred,
       platform: opt.identityPlatform || process.platform,
-      hintPid: hints.pid,
-      socketPath: opt.socketPath,
       deps: opt.deps,
       helper: opt.helper,
       env: opt.env,
@@ -283,9 +272,15 @@ async function lookupPeer(sock, hints, opt) {
   }
 }
 
+function logDeclared(opt, caller, hints) {
+  const claim = hints && typeof hints.tmuxPane === 'string' && /^%\d{1,6}$/.test(hints.tmuxPane) ? `; it says it is pane ${hints.tmuxPane}` : '';
+  const line = `box-mcp: a socket caller is declared, not attested to its pane (reason: ${String(caller.reason || 'unknown').slice(0, 40)})${claim}`;
+  try { if (typeof opt.log === 'function') opt.log(line); else console.error(line); } catch { /* empty */ }
+}
+
 async function settleCaller(sock, hints, opt) {
   const queue = opt.peerQueue || sharedPeerQueue;
-  const peer = await queue.run(() => lookupPeer(sock, hints, opt));
+  const peer = await queue.run(() => lookupPeer(sock, opt));
   if (sock.destroyed) return null;
   const table = await loadPaneTable(opt);
   const detect = typeof opt.detect === 'function' ? opt.detect : await loadDetector(opt.env);
@@ -303,6 +298,7 @@ async function settleCaller(sock, hints, opt) {
     log: opt.log,
   });
   const caller = resolved && resolved.caller;
+  if (caller && caller.verification === 'declared') logDeclared(opt, caller, hints);
   if (!caller || caller.verification !== 'attested' || caller.pane || !caller.peer) return resolved;
   const readCmd = typeof opt.readCmd === 'function' ? opt.readCmd : (pid) => readCmdLinux(pid);
   const boxUid = boxUidOf(opt);
@@ -363,7 +359,7 @@ function writeRpc(sock, msg, caller, opt) {
   const detach = paneWait || (isCall && isLongWait(msg) && (sock.boxMcpDetached || 0) < DETACHED_WAITS_MAX);
   if (paneWait) sock.boxMcpPaneWaits = (sock.boxMcpPaneWaits || 0) + 1;
   else if (detach) sock.boxMcpDetached = (sock.boxMcpDetached || 0) + 1;
-  const run = prev.then(() => Promise.resolve(dispatchRpc(msg, toolContext(opt && opt.tools, caller, signal ? { signal } : null)))).then((out) => {
+  const run = prev.then(() => Promise.resolve(dispatchRpc(msg, toolContext(opt && opt.tools, caller, { signal, sock })))).then((out) => {
     if (isCall) cancels.end(msg.id, signal);
     if (!out || sock.destroyed) return;
     try { sock.write(encodeFrame(out)); } catch { sock.destroy(); }
@@ -391,6 +387,7 @@ export function handleSocketConnection(sock, opt = {}) {
   if (typeof opt.onSocket === 'function') opt.onSocket(sock);
 
   let peerEnded = false;
+  let untrack = () => {};
   let endTimer = null;
   const fail = () => {
     failed = true;
@@ -413,6 +410,7 @@ export function handleSocketConnection(sock, opt = {}) {
   const flush = (caller) => {
     if (failed || sock.destroyed) return;
     sock.boxMcpCaller = caller;
+    if (opt.tools) untrack = trackConnection(opt.tools.agentEventsDir, caller, opt.tools.mcpMarks);
     while (queue.length) writeRpc(sock, queue.shift(), caller, opt);
     endWhenSettled();
   };
@@ -428,6 +426,7 @@ export function handleSocketConnection(sock, opt = {}) {
     if (endTimer) clearTimeout(endTimer);
     if (!sock.boxMcpCancels) sock.boxMcpCancels = createCancelTable();
     sock.boxMcpCancels.cancelAll();
+    untrack();
   });
 
   sock.on('data', (chunk) => {
@@ -599,6 +598,23 @@ async function startHttp(httpServer, prepared, state, fs) {
   return { port: state.port, error: '' };
 }
 
+export function warnMissingPeerCredHelper(opt = {}) {
+  if (typeof opt.peerCred === 'function') return false;
+  const platform = opt.identityPlatform || process.platform;
+  if (platform !== 'linux' && platform !== 'darwin') return false;
+  const helper = peerCredHelperPath({ helper: opt.helper, env: opt.env || process.env });
+  const state = peerCredHelperState(helper, opt.deps && opt.deps.fs);
+  if (state === 'ok') return false;
+  const fix = platform === 'darwin'
+    ? 'install the command line tools (xcode-select --install) and run the update'
+    : 'run the update to reinstall it from the signed release';
+  const what = state === 'missing' ? 'is missing' : 'is not an executable file';
+  const line = `box-mcp: the peer-credential helper ${helper} ${what}, so every socket caller is declared, not attested to its pane: ${fix}`;
+  if (typeof opt.log === 'function') opt.log(line);
+  else console.error(line);
+  return true;
+}
+
 export async function startDaemon(opt = {}) {
   const prepared = prepareDaemon(opt);
   if (prepared.error) return { error: prepared.error, prepared };
@@ -608,6 +624,7 @@ export async function startDaemon(opt = {}) {
   const sockErr = prepareSocketFile(prepared.paths.socket, fs);
   if (sockErr) return { error: sockErr, prepared };
   const legacyRemoved = removeLegacyRunFiles(prepared.paths, prepared.product, fs);
+  warnMissingPeerCredHelper(opt);
 
   await loadProxyAllowlist(opt.env || process.env);
   const proxy = createProxyClient({
@@ -631,6 +648,7 @@ export async function startDaemon(opt = {}) {
     proxy,
     now: opt.now,
     agentEventsDir: opt.home ? eventsDir(opt.home) : '',
+    product: prepared.product,
     fleet,
     collabSelf: () => readCollabSelf({ configDir: prepared.configDir, product: prepared.product, fs }),
   });
@@ -664,7 +682,6 @@ export async function startDaemon(opt = {}) {
     deps: opt.deps,
     onSocket: opt.onSocket,
     halfOpenMs: opt.halfOpenMs,
-    socketPath: prepared.paths.socket,
     peerQueue: createPeerQueue(),
   };
   const netServer = createNet({ allowHalfOpen: true }, (sock) => {
@@ -691,6 +708,7 @@ export async function startDaemon(opt = {}) {
     }
     await closeServer(httpServer);
     await closeServer(netServer);
+    clearSeen(tools.agentEventsDir, tools.mcpMarks);
     try { fs.unlinkSync(prepared.paths.socket); } catch { /* empty */ }
     try { fs.unlinkSync(prepared.paths.portFile); } catch { /* empty */ }
   };
@@ -715,6 +733,7 @@ export async function startDaemon(opt = {}) {
       audit.startHourly(hour);
     }
     if (!tools.audit) tools.audit = audit;
+    clearSeen(tools.agentEventsDir, tools.mcpMarks);
     await listen(netServer, [prepared.paths.socket]);
     try { fs.chmodSync(prepared.paths.socket, 0o600); } catch { /* empty */ }
     try { fs.unlinkSync(prepared.paths.portFile); } catch { /* empty */ }

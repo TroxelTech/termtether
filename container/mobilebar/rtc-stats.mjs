@@ -266,7 +266,7 @@ function telemetryShareView() {
 function serveTelemetry(req, res) {
   const j = (o) => json(res, o);
   if (req.method === 'POST') {
-    return readJsonBody(req, (m) => {
+    return readJsonBody(req, res, (m) => {
       const wantOff = !!(m && m.off);
       if (!TELEMETRY_OFF) {
         try {
@@ -287,7 +287,7 @@ function currentRtcStats() { return rtcStats; }
 function rtcDiagRing() { return rtcDiag; }
 
 export function serveRtcStat(req, res) {
-  const ua = req.headers['user-agent']; return readJsonBody(req, (m) => { try { noteTransport(String((m && m.transport) || ''), ua, m); } catch (e) {} res.writeHead(204); res.end(); });
+  const ua = req.headers['user-agent']; return readJsonBody(req, res, (m) => { try { noteTransport(String((m && m.transport) || ''), ua, m); } catch (e) {} res.writeHead(204); res.end(); });
 }
 
 export function serveRtcStats(req, res) {
@@ -296,7 +296,7 @@ export function serveRtcStats(req, res) {
 
 const netBlockedLog = netBlockedNotice();
 export function serveRtcDiag(req, res, rtc) {
-  const ua = req.headers['user-agent']; return readJsonBody(req, (m) => { try { if (m) {
+  const ua = req.headers['user-agent']; return readJsonBody(req, res, (m) => { try { if (m) {
     if ((m.phase === 'q' || m.phase === 'trip') && telemetryDisabled()) { res.writeHead(204); return res.end(); }
     if (m.phase === 'trip') { if (!telemetryDisabled() && tripAllowed(Date.now())) noteTrip(m, ua); res.writeHead(204); return res.end(); }
     const dev = resolveDevice(m, ua);

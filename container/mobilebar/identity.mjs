@@ -29,6 +29,19 @@ export function publicKeyFingerprint(pubJwk) {
   catch { return null; }
 }
 
+export function boxOwnFingerprint(configDir) {
+  const override = process.env.TT_IDENTITY_FILE;
+  const file = typeof override === 'string' && override
+    ? override
+    : (configDir ? join(configDir, 'box-identity.json') : boxIdentityPath());
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    return publicKeyFingerprint(raw && raw.pub);
+  } catch {
+    return null;
+  }
+}
+
 let _id = null;
 
 export function boxIdentity() {
@@ -146,6 +159,29 @@ export function verifyCollab(pubJwk, sig, fields) {
   return verifyPayload(pubJwk, sig, collabPayload(fields));
 }
 
+const COLLAB_V2_PREFIX = 'tt-collab-v2';
+const CHAIN_ID_RE = /^[A-Za-z0-9_-]{43}$/;
+
+function collabPayloadV2(fields) {
+  const base = collabPayload(fields, COLLAB_V2_PREFIX);
+  if (!base) return null;
+  const chain = fields.chain;
+  const head = fields.head;
+  const seq = fields.seq;
+  if (typeof chain !== 'string' || !CHAIN_ID_RE.test(chain)) return null;
+  if (typeof head !== 'string' || !CHAIN_ID_RE.test(head)) return null;
+  if (!Number.isSafeInteger(seq) || seq < 1) return null;
+  return `${base}\n${chain}\n${seq}\n${head}`;
+}
+
+export function signCollabV2(fields) {
+  return signPayload(collabPayloadV2(fields));
+}
+
+export function verifyCollabV2(pubJwk, sig, fields) {
+  return verifyPayload(pubJwk, sig, collabPayloadV2(fields));
+}
+
 const SYNC_HELLO_PREFIX = 'tt-sync-v1 hello';
 const SYNC_REC_PREFIX = 'tt-sync-v1 rec';
 export const SYNC_REC_MAX = 64 * 1024;
@@ -169,6 +205,80 @@ export function signSyncRecord(text) {
 
 export function verifySyncRecord(pubJwk, sig, text) {
   return verifyPayload(pubJwk, sig, syncRecPayload(text));
+}
+
+export const CHAIN_ENTRY_DOMAIN = 'tt-chain-v1 entry';
+export const CHAIN_JOIN_DOMAIN = 'tt-chain-v1 join';
+const CHAIN_TEXT_MAX = 4096;
+
+function chainText(domain, canonical) {
+  if (typeof canonical !== 'string' || canonical.length < 2 || canonical.length > CHAIN_TEXT_MAX) return null;
+  if (canonical.charCodeAt(0) !== 0x7b) return null;
+  for (let i = 0; i < canonical.length; i++) {
+    if (canonical.charCodeAt(i) < 0x20) return null;
+  }
+  return domain + '\n' + canonical;
+}
+
+const CHAIN_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+
+function lowS(raw) {
+  let s = 0n;
+  for (let i = 32; i < 64; i++) s = (s << 8n) | BigInt(raw[i]);
+  if (s <= (CHAIN_N >> 1n)) return raw;
+  s = CHAIN_N - s;
+  const out = Buffer.from(raw);
+  for (let i = 63; i >= 32; i--) {
+    out[i] = Number(s & 0xffn);
+    s >>= 8n;
+  }
+  return out;
+}
+
+function chainSigOk(sig) {
+  if (typeof sig !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(sig)) return false;
+  const raw = Buffer.from(sig, 'base64url');
+  if (raw.length !== 64 || raw.toString('base64url') !== sig) return false;
+  let s = 0n;
+  for (let i = 32; i < 64; i++) s = (s << 8n) | BigInt(raw[i]);
+  return s !== 0n && s <= (CHAIN_N >> 1n);
+}
+
+export function signEs256Jwk(privJwk, message) {
+  let key;
+  try {
+    key = createPrivateKey({ key: privJwk, format: 'jwk' });
+  } catch {
+    return null;
+  }
+  if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') return null;
+  const raw = edSign('sha256', Buffer.from(message, 'utf8'), { key, dsaEncoding: 'ieee-p1363' });
+  return lowS(raw).toString('base64url');
+}
+
+function signChainText(text) {
+  const id = boxIdentity();
+  if (!id || !text) return null;
+  const raw = edSign('sha256', Buffer.from(text, 'utf8'), { key: id.priv, dsaEncoding: 'ieee-p1363' });
+  return { alg: 'ES256', pub: id.pubJwk, fp: id.fp, sig: lowS(raw).toString('base64url') };
+}
+
+export function signChainEntry(canonical) {
+  return signChainText(chainText(CHAIN_ENTRY_DOMAIN, canonical));
+}
+
+export function verifyChainEntry(pubJwk, sig, canonical) {
+  if (!chainSigOk(sig)) return false;
+  return verifyPayload(pubJwk, sig, chainText(CHAIN_ENTRY_DOMAIN, canonical));
+}
+
+export function signChainJoin(canonical) {
+  return signChainText(chainText(CHAIN_JOIN_DOMAIN, canonical));
+}
+
+export function verifyChainJoin(pubJwk, sig, canonical) {
+  if (!chainSigOk(sig)) return false;
+  return verifyPayload(pubJwk, sig, chainText(CHAIN_JOIN_DOMAIN, canonical));
 }
 
 export function collabGistVerify() {

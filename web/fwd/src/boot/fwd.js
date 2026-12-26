@@ -59,6 +59,25 @@
   // found by silence: every WS_PING_MS each port is pinged, and one that missed WS_PING_MISSES in a row
   // is ended. A live shim answers from any state, so only a gone document is reaped.
   var WS_PING_MS = 20000, WS_PING_MISSES = 2;
+  // A link can die while the page is in the background with nothing saying so (frozen tab, a
+  // network change). Back in view, the page pings the box before it sends anything new. No pong within
+  // PONG_MS: say so, and race a fresh link against the old one. Neither a late pong nor a fresh link by
+  // LINK_GIVEUP_MS: the old link is dropped. In view, a request that waited STALL_MS with nothing heard
+  // on the link asks too.
+  var PONG_MS = 1500, LINK_GIVEUP_MS = 8000, STALL_MS = 10000;
+  // A refused 'busy' (this label's peers are all held) is often a tab that just went: a discarded tab
+  // whose peer the box has not reaped yet. Try again with the backoff, this many times, then say so.
+  var BUSY_LIMIT = 6;
+  // How long the page waits for its own service-worker update check before it connects anyway.
+  var UPDATE_WAIT_MS = 3000;
+  // No click waits for good. A request held for a link (one being built, or one in doubt)
+  // that is still not sent after HOLD_MS ends with an error that says it was not sent, and the page says
+  // so too; reconnecting goes on behind it. 20 s covers a doubt (LINK_GIVEUP_MS) plus a fresh link that
+  // opens, with room: a working reconnect took 2-3 s in the bench, a 4 s wake about 2.5 s.
+  // A replacement link that is not signed in TRIAL_OPEN_MS after the box answered its offer (ICE never
+  // completed, or no auth answer) is closed and tried again, so one stuck attempt cannot block the rest.
+  var HOLD_MS = 20000, TRIAL_OPEN_MS = 10000;
+  var NOT_SENT = 'could not reach your box; it was not sent';
   var WS_PATH_RE = /^\/[\x21-\x7e]{0,8191}$/;          // fwd-relay.mjs relayPath's shape
   var SUBPROTO_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
 
@@ -184,9 +203,10 @@
   }
   function utf8(s) { return new TextEncoder().encode(String(s)); }
   // The page's half of every shim socket. `o`: send(frame) puts one frame on the data channel;
-  // buffered() is its bufferedAmount; later(fn) runs fn soon (a timer). Each socket keeps the shim's
-  // MessagePort, an ordered send queue (a Blob is read before the next message goes, so order holds) and
-  // the box's message being reassembled.
+  // buffered() is its bufferedAmount; drained(fn) runs fn once, when the channel's bufferedamountlow event
+  // says its buffer is back at or under WS_BUF_HIGH (never, if the channel goes: closeAll ends every socket).
+  // Each socket keeps the shim's MessagePort, an ordered send queue (a Blob is read before the next message
+  // goes, so order holds) and the box's message being reassembled.
   //   shim -> page   {type:'send', data:string|ArrayBuffer|Blob, bin}  /  {type:'close', code?, reason?}
   //                  / {type:'gone'} (its document is going: pagehide)  /  {type:'pong'}
   //   page -> shim   {type:'open', protocol} / {type:'msg', data, bin} / {type:'sent', n} / {type:'error'}
@@ -215,7 +235,7 @@
       var s = socks[id];
       if (!s || s.busy || !s.open) return;
       while (s.cur || s.q.length) {
-        if (o.buffered() > WS_BUF_HIGH) { s.busy = true; o.later(function () { s.busy = false; pump(id); }); return; }
+        if (o.buffered() > WS_BUF_HIGH) { s.busy = true; o.drained(function () { s.busy = false; pump(id); }); return; }
         if (!s.cur) {
           var it = s.q.shift(), d = it.data;
           if (typeof d === 'string') s.cur = { u8: utf8(d), off: 0, bin: it.bin };
@@ -293,7 +313,38 @@
     };
   }
 
-  var api = { parseFragment: parseFragment, wsOpenReq: wsOpenReq, wsHub: wsHub, WS_PING_MISSES: WS_PING_MISSES, parseStored: parseStored, refusalAction: refusalAction, relayCapLive: relayCapLive, sdpFingerprints: sdpFingerprints, keyFingerprint: keyFingerprint, verifyBox: verifyBox, requestHead: requestHead, nextSlice: nextSlice, b64Bytes: b64Bytes, bytesHex: bytesHex, swGuard: swGuard, SW_SHA256: SW_SHA256 };
+  // --- the link's liveness ---------------------------------------------------------------
+  // A request that was sent on a link that then went: is it sent again on the next one? Only a GET or
+  // HEAD with no body that got no answer yet, and only once. Anything else (a POST above all) may already
+  // have run on the box, so the app gets an error instead: never a second run it did not ask for.
+  function resendOnLoss(req, answered, retried) {
+    var m = String((req && req.method) || '').toUpperCase();
+    return !retried && !answered && (m === 'GET' || m === 'HEAD') && !(req && req.body);
+  }
+  // The doubt about one link. `o`: ping(n) sends a ping; mark() says the page is reconnecting; race()
+  // starts a fresh link alongside; drop() gives the old link up; settle() is the old link answering
+  // (a pong or any frame) after a doubt; setTimer/clearTimer. probe() starts a doubt (false if one is
+  // already running); heard() ends it in the link's favour; end() ends it because the link was replaced
+  // or lost. While doubting(), new requests wait instead of going on the link.
+  function linkWatch(o) {
+    var d = null, n = 0;
+    function stop(me) { o.clearTimer(me.mark); o.clearTimer(me.drop); }
+    return {
+      doubting: function () { return !!d; },
+      probe: function () {
+        if (d) return false;
+        var me = d = { n: ++n };
+        me.mark = o.setTimer(function () { if (d === me) { o.mark(); o.race(); } }, PONG_MS);
+        me.drop = o.setTimer(function () { if (d === me) { d = null; o.drop(); } }, LINK_GIVEUP_MS);
+        o.ping(me.n);
+        return true;
+      },
+      heard: function () { if (!d) return; var me = d; d = null; stop(me); o.settle(); },
+      end: function () { if (!d) return; stop(d); d = null; },
+    };
+  }
+
+  var api = { resendOnLoss: resendOnLoss, linkWatch: linkWatch, PONG_MS: PONG_MS, LINK_GIVEUP_MS: LINK_GIVEUP_MS, HOLD_MS: HOLD_MS, TRIAL_OPEN_MS: TRIAL_OPEN_MS, NOT_SENT: NOT_SENT, parseFragment: parseFragment, wsOpenReq: wsOpenReq, wsHub: wsHub, WS_PING_MISSES: WS_PING_MISSES, parseStored: parseStored, refusalAction: refusalAction, relayCapLive: relayCapLive, sdpFingerprints: sdpFingerprints, keyFingerprint: keyFingerprint, verifyBox: verifyBox, requestHead: requestHead, nextSlice: nextSlice, b64Bytes: b64Bytes, bytesHex: bytesHex, swGuard: swGuard, SW_SHA256: SW_SHA256 };
   if (typeof self !== 'undefined') self.__ttFwd = api;
   if (typeof document === 'undefined' || (typeof self !== 'undefined' && self.__TT_FWD_TEST)) return;
 
@@ -405,7 +456,14 @@
     try { if (indexedDB.databases) { var dbs = await indexedDB.databases(); dbs.forEach(function (d) { if (d.name) indexedDB.deleteDatabase(d.name); }); } else indexedDB.deleteDatabase(IDB); } catch (e) {}
   }
 
-  var dc = null, ready = false, refused = false, idle = false, nextId = 1, waiting = [], pending = {};
+  // dc: the link requests go on (adopted once the box said auth ok). trial: a link still being built or
+  // signed in: the first one, or a replacement racing a doubted dc. gen: bumped when a race is called
+  // off, so a connect() still in flight for it stops. canPing: the box answers pings (auth ok said so).
+  var dc = null, trial = null, gen = 0, canPing = false, heardAt = 0, ready = false, refused = false, idle = false, nextId = 1, waiting = [], pending = {};
+  var busyTries = 0;
+  // A 'busy' or 'unavailable' refusal of a replacement while the link it raced was still in doubt. That
+  // link may yet answer, so it is kept: an answer forgets this, a drop applies it (refuse()).
+  var trialRefusal = null;
   // STORE is this origin's one credential, shared by every tab. A refusal forgets it only when it
   // is still this page's token, so a stale tab cannot erase a token another tab just saved.
   function forgetOwnCredential() {
@@ -414,31 +472,55 @@
       if (cur && cur.t === cfg.t) localStorage.removeItem(STORE);
     } catch (e) {}
   }
-  function frameIn(raw) {
+  // Refused. Retrying cannot change the answer, so stop — a reconnect loop would just hammer the box.
+  function refuse(m) {
+    if (trial) { var tr = trial; trial = null; closeLink(tr); }
+    refused = true; trialRefusal = null;
+    watch.end(); clearTimeout(retryTimer);
+    if (dc) { var old = dc; dc = null; ready = false; closeLink(old); }
+    // Queued while this connect was in flight: nothing else will answer them, so the app frame
+    // stays at about:blank. go() sees `refused` and posts the error.
+    Object.keys(pending).forEach(function (id) { pending[id].port.postMessage({ type: 'error', error: 'refused' }); delete pending[id]; });
+    wsh.closeAll();
+    waiting.splice(0).forEach(function (f) { f(); });
+    var act = refusalAction(m.why);
+    if (act === 'wipe') { if (appFrame) appFrame.remove(); wipeOrigin().then(function () { status('The owner stopped forwarding this app, or moved it to a new address. Open it again from TermTether.', true); }); }
+    else if (act === 'drop') { forgetOwnCredential(); status('This link has expired or was revoked. Open it again from TermTether.', true); }
+    else if (m.why === 'busy') status('This app is already open in too many tabs. Close one, then reload.', true);
+    else status('Your box would not vouch for this page (its copy of TermTether may be older than this page). Update TermTether on the box, then open the app again.', true);
+  }
+  function frameIn(ch, raw) {
+    if (ch !== dc && ch !== trial) return;   // a link already replaced or given up
     var m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (m && m.type === 'auth') {
+      if (m.ok && ch !== trial) return;   // only a link being signed in is adopted; a refusal ends either
       if (m.ok) {
         if (typeof m.token === 'string' && /^ttf1\./.test(m.token)) { cfg.t = m.token; saveCfg(); }
-        ready = true; status(''); waiting.splice(0).forEach(function (f) { f(); }); mountApp(); return;
+        adopt(ch, m.ping === 1); return;
       }
-      // Refused. Retrying cannot change the answer, so stop — a reconnect loop would just hammer the box.
-      refused = true;
-      // Queued while this connect was in flight: nothing else will answer them, so the app frame
-      // stays at about:blank. go() sees `refused` and posts the error.
-      Object.keys(pending).forEach(function (id) { pending[id].port.postMessage({ type: 'error', error: 'refused' }); delete pending[id]; });
-      wsh.closeAll();
-      waiting.splice(0).forEach(function (f) { f(); });
-      var act = refusalAction(m.why);
-      if (act === 'wipe') { if (appFrame) appFrame.remove(); wipeOrigin().then(function () { status('The owner stopped forwarding this app, or moved it to a new address. Open it again from TermTether.', true); }); }
-      else if (act === 'drop') { forgetOwnCredential(); status('This link has expired or was revoked. Open it again from TermTether.', true); }
-      else if (m.why === 'busy') status('This app is already open in too many tabs. Close one, then reload.', true);
-      else status('Your box would not vouch for this page (its copy of TermTether may be older than this page). Update TermTether on the box, then open the app again.', true);
+      if (ch === trial && m.why === 'busy' && ++busyTries <= BUSY_LIMIT) {
+        // Not this page's fault, and usually over soon: the box reaps a gone tab's peer. Try again.
+        trial = null; closeLink(ch);
+        if (!dc) status('This app is open in too many tabs, or one just closed. Trying again…', true);
+        schedule(backoff); backoff = Math.min(backoff * 2, 30000);
+        return;
+      }
+      if (ch === trial && dc && watch.doubting() && refusalAction(m.why) === 'keep') {
+        // Nothing says the doubted link is dead, and this refusal is about the box's room, not the
+        // credential: keep that link until it answers (settle) or its doubt runs out (drop).
+        trial = null; closeLink(ch); trialRefusal = m;
+        return;
+      }
+      refuse(m);
       return;
     }
+    if (ch !== dc) return;
+    heardAt = Date.now(); watch.heard();   // anything at all from the box: the link is alive
+    if (m && m.type === 'pong') return;
     if (m && m.type === 'bye') { idle = true; return; }   // closed for idleness: reconnect on the next request
     if (m && wsh.has(m.id)) { wsh.frame(m); return; }   // a WebSocket's frame
     var p = m && pending[m.id]; if (!p) return;
-    if (m.status != null) p.port.postMessage({ type: 'head', status: m.status, headers: m.headers || {} });
+    if (m.status != null) { p.head = true; p.port.postMessage({ type: 'head', status: m.status, headers: m.headers || {} }); }
     else if (m.c != null) { var u = b64Bytes(m.c); p.port.postMessage({ type: 'chunk', data: u }, [u.buffer]); }
     else if (m.credit != null) { if (p.up) { p.up.credit += Number(m.credit) || 0; pump(m.id); } }
     else if (m.fin) { p.port.postMessage({ type: 'end' }); delete pending[m.id]; }
@@ -453,13 +535,14 @@
     up.reading = true;
     up.blob.slice(up.off, up.off + n).arrayBuffer().then(function (ab) {
       up.reading = false;
-      if (pending[id] !== p || !dc || dc.readyState !== 'open') return;
+      if (pending[id] !== p || p.ch !== dc || !dc || dc.readyState !== 'open') return;
       up.credit -= n; up.off += n;
       dc.send(JSON.stringify({ id: id, c: bytesB64(new Uint8Array(ab)) }));
       pump(id);
     }, function () { up.reading = false; if (pending[id] === p) { delete pending[id]; p.port.postMessage({ type: 'error', error: 'could not read the upload' }); try { dc.send(JSON.stringify({ id: id, abort: true })); } catch (e) {} } });
   }
-  function relay(req, port) {
+  // retried: this is the one resend of a GET/HEAD whose link went before it was answered (resendOnLoss).
+  function relay(req, port, retried) {
     var go = function () {
       if (!sw.mayRelay()) { port.postMessage({ type: 'error', error: 'service worker not verified' }); return; }
       // A go() already on `waiting` does not pass the `refused` check above relay().
@@ -467,7 +550,7 @@
       if (!dc || dc.readyState !== 'open') { port.postMessage({ type: 'error', error: 'disconnected' }); return; }
       var id = String(nextId++);
       var blob = req.body || null, len = blob ? blob.size : 0;
-      var p = pending[id] = { port: port, up: null };
+      var p = pending[id] = { port: port, up: null, ch: dc, req: req, head: false, retried: !!retried };
       port.onmessage = function (e) { if (e.data && e.data.type === 'abort' && pending[id]) { delete pending[id]; try { dc.send(JSON.stringify({ id: id, abort: true })); } catch (er) {} } };
       if (len && len <= CHUNK) {
         blob.arrayBuffer().then(function (ab) { if (pending[id] === p && dc && dc.readyState === 'open') dc.send(JSON.stringify(requestHead(id, req, len, new Uint8Array(ab)))); });
@@ -479,7 +562,9 @@
     if (refused) { port.postMessage({ type: 'error', error: 'refused' }); return; }
     // SAFETY: nothing reaches the box unless the service worker handing us requests was checked.
     if (!sw.mayRelay()) { port.postMessage({ type: 'error', error: 'service worker not verified' }); return; }
-    if (ready) go(); else { waiting.push(go); if (idle && !connecting) { idle = false; start(); } }
+    // Not connected, or back from the background and not yet sure of the link: the request WAITS. It was
+    // never sent, so sending it once the link is up is not a replay.
+    if (ready && !watch.doubting()) go(); else hold(go, function () { port.postMessage({ type: 'error', error: NOT_SENT }); }, port);
   }
   navigator.serviceWorker.addEventListener('message', function (e) {
     var d = e.data;
@@ -489,10 +574,13 @@
 
   // The app's WebSockets, handed over by the ws.js shim in its frames. Same gates as relay():
   // refused, an unverified service worker, or no channel -> the shim's socket fails (error + close 1006).
+  // drainWait: the sockets waiting for the channel's send buffer to drain. The channel's bufferedamountlow
+  // (threshold WS_BUF_HIGH, set in connect()) runs them; its close drops them, as closeAll ends their sockets.
+  var drainWait = [];
   var wsh = wsHub({
     send: function (f) { try { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(f)); } catch (e) {} },
     buffered: function () { try { return dc ? dc.bufferedAmount : 0; } catch (e) { return 0; } },
-    later: function (fn) { setTimeout(fn, 20); },
+    drained: function (fn) { drainWait.push(fn); },
   });
   setInterval(function () { wsh.reap(); }, WS_PING_MS);
   function wsFail(port) { try { port.postMessage({ type: 'error' }); port.postMessage({ type: 'close', code: 1006, reason: '' }); port.close(); } catch (e) {} }
@@ -502,7 +590,7 @@
       wsh.open(String(nextId++), port, req);
     };
     if (refused || !sw.mayRelay()) { wsFail(port); return; }
-    if (ready) go(); else { waiting.push(go); if (idle && !connecting) { idle = false; start(); } }
+    if (ready && !watch.doubting()) go(); else hold(go, function () { wsFail(port); });
   }
   window.addEventListener('message', function (e) {
     // Only this origin's own documents (the app's frames) may open a socket; another site's window that
@@ -545,6 +633,8 @@
       // only remove a frame that already exists. Do not insert one onto a refused page.
       if (refused) return;
       var f = document.createElement('iframe');
+      // ws.js in the app's frames reads this when a restarted worker asks which page owns them.
+      if (id) { try { window.__ttFwdOwner = id; } catch (e) {} }
       // SAFETY: clipboard WRITE only: a forwarded app has no business reading the owner's clipboard.
       f.id = 'tt-app'; f.setAttribute('allow', 'clipboard-write; fullscreen');
       var path = location.pathname + location.search;
@@ -559,9 +649,93 @@
     });
   }
 
-  var connecting = false;
-  async function connect() {
-    connecting = true;
+  // --- links: build, adopt, lose ------------------------------------------------------------------
+  var connecting = false, retryTimer = null;
+  function closeLink(ch) {
+    if (!ch) return;
+    ch.onclose = null; ch.onmessage = null;
+    try { ch.close(); } catch (e) {}
+    try { if (ch.__pc) ch.__pc.close(); } catch (e) {}
+  }
+  // A link went (closed, dropped, or replaced): what was in flight on it ends by resendOnLoss.
+  function failPending(ch) {
+    Object.keys(pending).forEach(function (id) {
+      var p = pending[id];
+      if (p.ch !== ch) return;
+      delete pending[id];
+      if (resendOnLoss(p.req, p.head, p.retried)) { relay(p.req, p.port, true); return; }
+      p.port.postMessage({ type: 'error', error: p.head ? 'disconnected' : 'disconnected before the app answered; it was not sent again' });
+    });
+  }
+  // The box signed this link in: it carries requests from now on. A link it replaces is closed, and
+  // what was in flight on that one follows the loss rule (a GET is resent once, here; a POST is not).
+  function adopt(ch, ping) {
+    var old = dc;
+    trial = null; watch.end(); clearTimeout(retryTimer); retryTimer = null;
+    dc = ch; ready = true; canPing = !!ping; heardAt = Date.now(); busyTries = 0; trialRefusal = null; backoff = 1000; noAnswer = 0;
+    if (old && old !== ch) { drainWait.length = 0; wsh.closeAll(); closeLink(old); failPending(old); }
+    status('');
+    waiting.splice(0).forEach(function (f) { f(); });
+    mountApp();
+  }
+  // The link requests were going on is gone (its channel closed, or a doubt ran out).
+  function lost(ch) {
+    if (ch !== dc) return;
+    watch.end();
+    ready = false; dc = null; drainWait.length = 0;
+    closeLink(ch);
+    wsh.closeAll();   // the app's sockets end abnormally (1006); the app reconnects them as it would any drop
+    failPending(ch);
+    if (refused) return;
+    if (trialRefusal) { refuse(trialRefusal); return; }   // its replacement was refused while it was doubted
+    if (!cfg.t && !code) { refused = true; status('This link has expired or was revoked. Open it again from TermTether.', true); failWaiting(); return; }
+    if (idle && !waiting.length) return;   // the box closed an idle forward; the next request (or a return) reconnects
+    idle = false;
+    status('Disconnected — reconnecting…', true);
+    schedule(2000);
+  }
+  // Requests still waiting when nothing will connect: each go() now answers with the error.
+  function failWaiting() { waiting.splice(0).forEach(function (f) { f(); }); }
+  var watch = linkWatch({
+    ping: function (n) { try { if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ type: 'ping', n: n })); } catch (e) {} },
+    mark: function () { status('Reconnecting to your box…', true); },
+    race: function () { start(); },
+    drop: function () { lost(dc); },
+    // The old link answered after all: call off a replacement, and send what waited.
+    settle: function () {
+      gen++; clearTimeout(retryTimer); retryTimer = null; busyTries = 0; trialRefusal = null;
+      if (trial) { var t = trial; trial = null; closeLink(t); }
+      status('');
+      waiting.splice(0).forEach(function (f) { f(); });
+    },
+    setTimer: function (f, ms) { return setTimeout(f, ms); },
+    clearTimer: function (t) { clearTimeout(t); },
+  });
+  // A request waits for a link, at most HOLD_MS: then fail() answers it (it was never sent) and the
+  // page says so. A link that comes up first runs it (go), once; the timer then does nothing.
+  // port (a fetch's): the app may abort while it waits. Then it is dropped like a timeout, but quietly:
+  // nothing goes to the box, ever, and the worker is answered so its fetch handler ends. go() sets the
+  // port's own handler once it sends.
+  function hold(go, fail, port) {
+    var done = false;
+    var run = function () { if (done) return; done = true; clearTimeout(t); go(); };
+    var drop = function () {
+      var i = waiting.indexOf(run);
+      if (done || i < 0) return false;
+      done = true; clearTimeout(t); waiting.splice(i, 1); return true;
+    };
+    var t = setTimeout(function () {
+      if (!drop()) return;
+      fail();
+      if (!refused) status('Could not reach your box, so that was not sent. Still trying to reconnect…', true);
+    }, HOLD_MS);
+    if (port) port.onmessage = function (e) { if (e.data && e.data.type === 'abort' && drop()) port.postMessage({ type: 'error', error: 'aborted' }); };
+    waiting.push(run); wake();
+  }
+  // A request is waiting and nothing is connecting: start now.
+  function wake() { if (!dc && !trial && !connecting && !retryTimer) { idle = false; start(); } }
+  async function connect(g) {
+    var off = function () { var e = new Error('called off'); e.abandoned = true; return e; };
     if (!mounted) status('Connecting to your box…');
     var ice = { iceServers: STUN };
     var rc = cfg.r && relayCapLive(cfg.r, Date.now() / 1000) ? cfg.r : '';
@@ -569,51 +743,67 @@
       try { var ir = await fetch('https://' + SIGNAL_HOST + '/ice?handle=' + encodeURIComponent(cfg.h), { cache: 'no-store', headers: { 'x-tt-relay': rc } }); if (ir.ok) ice = await ir.json(); } catch (e) {}
     }
     var cert = await certificate();
+    if (g !== gen) throw off();
     var pc = new RTCPeerConnection({ iceServers: ice.iceServers || STUN, certificates: [cert] });
     var ch = pc.createDataChannel('fwd');
+    ch.__pc = pc;
+    trial = ch;
     var cands = [];
     pc.onicecandidate = function (e) { if (e.candidate) cands.push({ candidate: e.candidate.candidate, mid: e.candidate.sdpMid }); };
-    await pc.setLocalDescription(await pc.createOffer());
-    await new Promise(function (res) { if (pc.iceGatheringState === 'complete') return res(); var t = setTimeout(res, 1500); pc.addEventListener('icegatheringstatechange', function () { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } }); });
-    var nonce = crypto.randomUUID();
-    // The same cap /ice already sends. No header when it is missing or inside its 30s expiry skew,
-    // never an empty one. Signal CORS already allows the header
-    // from a forwarded origin; this page does not decide whether the Worker requires it.
-    var offerHeaders = { 'content-type': 'application/json' };
-    if (rc) offerHeaders['x-tt-relay'] = rc;
-    var r = await fetch('https://' + SIGNAL_HOST + '/offer?handle=' + encodeURIComponent(cfg.h), { method: 'POST', cache: 'no-store', headers: offerHeaders, body: JSON.stringify({ sdp: pc.localDescription.sdp, candidates: cands, nonce: nonce }) });
-    var raw = await r.text().catch(function () { return ''; });
-    // Plain text, not JSON. Retrying cannot help: this origin cannot mint a cap. Stop, and say so.
-    if (r.status === 401 && String(raw).trim() === 'relay cap required') {
-      var capErr = new Error('Sign-in expired. Open the app again from TermTether\'s HTTP Forwarding panel.');
-      capErr.fatal = true; throw capErr;
+    try {
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(function (res) { if (pc.iceGatheringState === 'complete') return res(); var t = setTimeout(res, 1500); pc.addEventListener('icegatheringstatechange', function () { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } }); });
+      if (trial !== ch) throw off();
+      var nonce = crypto.randomUUID();
+      // The same cap /ice already sends. No header when it is missing or inside its 30s expiry skew,
+      // never an empty one. Signal CORS already allows the header
+      // from a forwarded origin; this page does not decide whether the Worker requires it.
+      var offerHeaders = { 'content-type': 'application/json' };
+      if (rc) offerHeaders['x-tt-relay'] = rc;
+      var r = await fetch('https://' + SIGNAL_HOST + '/offer?handle=' + encodeURIComponent(cfg.h), { method: 'POST', cache: 'no-store', headers: offerHeaders, body: JSON.stringify({ sdp: pc.localDescription.sdp, candidates: cands, nonce: nonce }) });
+      var raw = await r.text().catch(function () { return ''; });
+      if (trial !== ch) throw off();
+      // Plain text, not JSON. Retrying cannot help: this origin cannot mint a cap. Stop, and say so.
+      if (r.status === 401 && String(raw).trim() === 'relay cap required') {
+        var capErr = new Error('Sign-in expired. Open the app again from TermTether\'s HTTP Forwarding panel.');
+        capErr.fatal = true; throw capErr;
+      }
+      var ans = null; try { ans = JSON.parse(raw); } catch (e) {}
+      if (!ans || !ans.sdp) throw new Error(r.status === 503 ? 'your box is offline' : 'no answer from your box');
+      var why = await verifyBox(crypto.subtle, ans.identity, ans.sdp, nonce, cfg.k);
+      if (why) { var err = new Error('box identity check failed (' + why + ')'); err.fatal = true; throw err; }
+      await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
+      for (var i = 0; i < (ans.candidates || []).length; i++) { try { await pc.addIceCandidate({ candidate: ans.candidates[i].candidate, sdpMid: ans.candidates[i].mid }); } catch (e) {} }
+      if (trial !== ch) throw off();
+    } catch (e) {
+      if (trial === ch) trial = null;
+      closeLink(ch);
+      throw e;
     }
-    var ans = null; try { ans = JSON.parse(raw); } catch (e) {}
-    if (!ans || !ans.sdp) throw new Error(r.status === 503 ? 'your box is offline' : 'no answer from your box');
-    var why = await verifyBox(crypto.subtle, ans.identity, ans.sdp, nonce, cfg.k);
-    if (why) { try { pc.close(); } catch (e) {} var err = new Error('box identity check failed (' + why + ')'); err.fatal = true; throw err; }
-    await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
-    for (var i = 0; i < (ans.candidates || []).length; i++) { try { await pc.addIceCandidate({ candidate: ans.candidates[i].candidate, sdpMid: ans.candidates[i].mid }); } catch (e) {} }
     ch.onopen = function () {
       // The code is spent the moment it is sent, whatever the answer: never send it twice.
       if (code) { var c = code; code = ''; ch.send(JSON.stringify({ type: 'redeem', code: c })); }
       else ch.send(JSON.stringify({ type: 'auth', token: cfg.t }));
     };
-    ch.onmessage = function (e) { frameIn(e.data); };
+    ch.onmessage = function (e) { frameIn(ch, e.data); };
+    ch.bufferedAmountLowThreshold = WS_BUF_HIGH;
+    ch.onbufferedamountlow = function () { if (dc === ch) drainWait.splice(0).forEach(function (f) { f(); }); };
     ch.onclose = function () {
-      if (dc !== ch) return;
-      ready = false; dc = null;
-      try { pc.close(); } catch (e) {}
-      Object.keys(pending).forEach(function (id) { pending[id].port.postMessage({ type: 'error', error: 'disconnected' }); delete pending[id]; });
-      wsh.closeAll();   // the app's sockets end abnormally (1006); the app reconnects them as it would any drop
-      if (refused) return;
-      if (!cfg.t && !code) { refused = true; status('This link has expired or was revoked. Open it again from TermTether.', true); return; }
-      if (idle) return;   // the box closed an idle forward; the next request reconnects
-      status('Disconnected — reconnecting…', true);
-      setTimeout(start, 2000);
+      if (ch === dc) { lost(ch); return; }
+      trialGone(ch, 2000);
     };
-    dc = ch;
-    connecting = false;
+    // Not signed in by TRIAL_OPEN_MS (ICE never completed, or the box never answered the auth): this
+    // attempt is given up, or it would block every other one (start() waits while `trial` is set).
+    setTimeout(function () { if (trial === ch) trialGone(ch, backoff, true); }, TRIAL_OPEN_MS);
+  }
+  // A link that never signed in. With nothing else up (or the one up in doubt), try again in `ms`.
+  function trialGone(ch, ms, slow) {
+    if (ch !== trial) return;
+    trial = null; closeLink(ch);
+    if (refused) return;
+    if (!cfg.t && !code) { refused = true; status('This link has expired or was revoked. Open it again from TermTether.', true); failWaiting(); return; }
+    if (!dc) status(slow ? 'Could not open a link to your box — retrying…' : 'Disconnected — reconnecting…', true);
+    if (!dc || watch.doubting()) { schedule(ms); if (slow) backoff = Math.min(backoff * 2, 30000); }
   }
   var backoff = 1000, noAnswer = 0;
   // A label older than the last 64 retired ones never gets `gone`. Eight misses
@@ -622,6 +812,7 @@
   var NO_ANSWER_LIMIT = 8;
   function giveUpNoAnswer() {
     status('Your box did not answer. Open the app again from the panel', true);
+    failWaiting();
     var a = document.createElement('a');
     a.textContent = 'Retry'; a.href = '#';
     a.addEventListener('click', function (ev) {
@@ -630,17 +821,41 @@
     });
     if (statusEl) statusEl.appendChild(a);
   }
+  function schedule(ms) { clearTimeout(retryTimer); retryTimer = setTimeout(function () { retryTimer = null; start(); }, ms); }
   function start() {
-    connect().then(function () { backoff = 1000; noAnswer = 0; }).catch(function (e) {
+    if (connecting || trial || refused) return;
+    clearTimeout(retryTimer); retryTimer = null;
+    connecting = true;
+    var g = gen;
+    connect(g).then(function () { connecting = false; }).catch(function (e) {
       connecting = false;
-      if (e && e.fatal) { status(e.message, true); return; }
-      if (!cfg.t && !code) { status('This link has expired or was revoked. Open it again from TermTether.', true); return; }
+      if (e && e.abandoned) return;
+      if (e && e.fatal) { status(e.message, true); if (!dc) failWaiting(); return; }
+      if (dc && !watch.doubting()) return;   // the link we had answered meanwhile
+      if (!cfg.t && !code) { status('This link has expired or was revoked. Open it again from TermTether.', true); failWaiting(); return; }
       var msg = (e && e.message) || 'could not connect';
       if (msg === 'no answer from your box' && ++noAnswer >= NO_ANSWER_LIMIT) { giveUpNoAnswer(); return; }
       status(msg + ' — retrying…', true);
-      setTimeout(start, backoff); backoff = Math.min(backoff * 2, 30000);
+      schedule(backoff); backoff = Math.min(backoff * 2, 30000);
     });
   }
+  // Back in view (or resumed from a freeze, restored from the back/forward cache, or back on
+  // the network): find out NOW whether the link works, in the background. A link the page believes in is
+  // pinged; requests wait meanwhile. With no link, a reconnect starts at once instead of at the next
+  // click (or the end of a backoff).
+  function onReturn() {
+    if (document.hidden || refused || !started) return;
+    if (dc && ready) { if (canPing) watch.probe(); return; }
+    if (!trial && !connecting) { idle = false; noAnswer = 0; backoff = 1000; start(); }
+  }
+  document.addEventListener('visibilitychange', onReturn);
+  document.addEventListener('resume', onReturn);
+  window.addEventListener('pageshow', function (e) { if (e && e.persisted) onReturn(); });
+  window.addEventListener('online', onReturn);
+  // In view, a request that has waited STALL_MS with nothing at all heard on the link asks the box too.
+  setInterval(function () {
+    if (!document.hidden && dc && ready && canPing && Object.keys(pending).length && Date.now() - heardAt > STALL_MS) watch.probe();
+  }, STALL_MS / 2);
   // --- the service worker, checked against the pinned hash ----------------------------------------------
   var sw = swGuard(SW_SHA256);
   var started = false;   // start() has run: from then on the box may have answered, so no self-heal
@@ -679,6 +894,7 @@
     wsh.closeAll();
     waiting.splice(0).forEach(function (f) { f(); });   // queued requests: each go() now refuses
     try { if (dc) dc.close(); } catch (e) {}
+    if (trial) { var t = trial; trial = null; closeLink(t); }
     if (appFrame) { appFrame.remove(); appFrame = null; }
     try { localStorage.removeItem(STORE); } catch (e) {}
     navigator.serviceWorker.getRegistrations().then(function (regs) { return Promise.all(regs.map(function (r) { return r.unregister(); })); }).catch(function () {}).then(function () {
@@ -713,14 +929,30 @@
     }
     // Was a worker already active for this scope before this load registered anything?
     // If loadedWith() cannot tell, fail closed: treat it as a worker that was already there.
-    return navigator.serviceWorker.getRegistration('/').then(function (had) { sw.loadedWith(!!(had && had.active)); }, function () { sw.loadedWith(true); })
-      .then(function () { return navigator.serviceWorker.register('/__ttfwd/sw.js', { scope: '/' }); }).then(function (reg) {
+    var had = null, regStuck = false;
+    return navigator.serviceWorker.getRegistration('/').then(function (r) { had = r || null; sw.loadedWith(!!(had && had.active)); }, function () { sw.loadedWith(true); })
+      .then(function () {
+        var reg = navigator.serviceWorker.register('/__ttfwd/sw.js', { scope: '/' });
+        // On a restored tab register() was seen to hang with update() (the same stuck update job),
+        // while the registration already in place answered. A page loaded with an active worker
+        // waits UPDATE_WAIT_MS for register(), then goes on with that registration: the same scope and
+        // worker, and every check below still runs on it.
+        if (!(had && had.active)) return reg;
+        return Promise.race([reg, new Promise(function (res) { setTimeout(function () { regStuck = true; res(had); }, UPDATE_WAIT_MS); })]);
+      }).then(function (reg) {
       reg.addEventListener('updatefound', function () { if (sw.updateFound()) swChanged('updated'); });
       // register() on an existing registration resolves at once; the browser's own update
       // check runs later and could find a rotated sw.js only after start(). Run that check now, so a
       // rotation is seen before anything connects (and can self-heal). A failed check changes nothing:
       // the browser's later update still trips the guard.
-      var upd = sw.existing && typeof reg.update === 'function' ? Promise.resolve().then(function () { return reg.update(); }).catch(function () {}) : Promise.resolve();
+      // On a tab the browser restored (discarded in the background, reopened), this update()
+      // (and register(), above) was seen never to settle, and the page waited on it for good: no status,
+      // no connect, no app. Only then (register() did not settle either: the same stuck job) does a check
+      // that has not finished in UPDATE_WAIT_MS count as a failed one (above): it changes nothing. When
+      // register() answered, the job queue works, and the check is waited for in full, however slow, as
+      // a rotated sw.js must be seen before start() to heal.
+      var check = sw.existing && typeof reg.update === 'function' ? Promise.resolve().then(function () { return reg.update(); }).catch(function () {}) : Promise.resolve();
+      var upd = regStuck ? Promise.race([check, new Promise(function (res) { setTimeout(res, UPDATE_WAIT_MS); })]) : check;
       return upd.then(function () { return navigator.serviceWorker.ready; }).then(function () { settleWhenQuiet(reg); });
     }).then(function () {
       if (sw.failed) return;

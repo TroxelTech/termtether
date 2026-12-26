@@ -310,6 +310,7 @@ test('rtc: an authorized peer is tracked; on revoke it is told why on ctrl and t
   const revoke = offer.slice(offer.indexOf('const revokePeer'), offer.indexOf('const trackLive'));
   assert.ok(revoke.indexOf('revokedCtrlFrame(why)') >= 0 && revoke.indexOf('revokedCtrlFrame(why)') < revoke.indexOf('closePc'),
     'the revoked frame goes out before the peer closes');
+  assert.match(revoke, /\n\s*setTimeout\(closePc, signOut \? REVOKE_FLUSH_MS : 0\);\n/, 'every revoked peer closes, leased or not');
   assert.match(offer, /const closePc = \(\) => \{[^\n]*untrackLive\(\);/, 'a peer that closes for any reason leaves the registry');
   const ctrl = RTC.slice(RTC.indexOf('function bridgeControl('));
   assert.match(ctrl, /const who = gate\.authorize\(a\.token\);\s*if \(!who \|\| !who\.sub\)/);

@@ -112,27 +112,10 @@ export function resolveRawPath(raw, ctx) {
   return cwd && cwd[0] === '/' ? nodePath.resolve(cwd, s) : '';
 }
 
-export const PANE_GEOM_FMT = '#{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active} #{pane_id} #{pane_current_path}|#{pane_id}';
-
+export const PANE_GEOM_FMT = '#{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active} #{pane_id}';
 export function parsePaneGeom(out) {
-  const panes = [], ids = new Map();
-  for (const line of String(out || '').split('\n')) {
-    const m = /^(\d+) (\d+) (\d+) (\d+) ([01]) (%\d+) (.*)$/.exec(line);
-    if (!m) continue;
-    const tail = '|' + m[6];
-    let path = m[7].endsWith(tail) ? m[7].slice(0, -tail.length) : '';
-    if (/[\u0000-\u001f\u007f]/.test(path) || path[0] !== '/') path = '';
-    ids.set(m[6], (ids.get(m[6]) || 0) + 1);
-    panes.push({ id: m[6], left: +m[1], top: +m[2], width: +m[3], height: +m[4], active: m[5] === '1', path });
-  }
-  for (const p of panes) if (ids.get(p.id) > 1) p.path = '';
-  return panes;
-}
-
-export function paneAtCell(panes, x, y) {
-  const list = Array.isArray(panes) ? panes : [];
-  for (const p of list) if (x >= p.left && x < p.left + p.width && y >= p.top && y < p.top + p.height) return p;
-  return list.find((p) => p.active) || null;
+  return String(out || '').split('\n').map((l) => /^(\d+) (\d+) (\d+) (\d+) ([01]) (%\d+)$/.exec(l)).filter(Boolean)
+    .map((m) => ({ id: m[6], left: +m[1], top: +m[2], width: +m[3], height: +m[4], active: m[5] === '1' }));
 }
 
 export function statusRowsAbove(position, status) {
@@ -143,7 +126,7 @@ export function statusRowsAbove(position, status) {
 }
 
 export const TAP_HEAD_FMT = '#{window_id} #{window_zoomed_flag} #{status} #{status-position} #{client_width} #{client_height} #{window_width} #{window_height}';
-export const TAP_GEOM_FMT = '#{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active}';
+export const TAP_GEOM_FMT = '#{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active} #{pane_in_mode} #{alternate_on} #{mouse_any_flag}';
 export function tapGeom(head, rows) {
   const f = String(head || '').trim().split(/\s+/);
   const s = f[1] || '';
@@ -152,8 +135,11 @@ export function tapGeom(head, rows) {
   const [cw, ch, ww, wh] = f.slice(3, 7).map(Number);
   if (!(cw > 0) || cw !== ww || ch - n !== wh) return out;
   for (const line of String(rows || '').split('\n')) {
-    const m = /^(\d+) (\d+) (\d+) (\d+) ([01])$/.exec(line.trim());
-    if (m && out.p.length < 64 && (f[0] !== '1' || m[5] === '1')) out.p.push([+m[1], +m[2], +m[3], +m[4], +m[5]]);
+    const m = /^(\d+) (\d+) (\d+) (\d+) ([01])(?: (\d{1,3}) ([01]) ([01]))?$/.exec(line.trim());
+    if (!m || out.p.length >= 64 || (f[0] === '1' && m[5] !== '1')) continue;
+    const p = [+m[1], +m[2], +m[3], +m[4], +m[5]];
+    if (m[6] !== undefined) p.push(+m[6] > 0 ? 1 : m[8] === '1' ? 2 : 0);
+    out.p.push(p);
   }
   return out;
 }

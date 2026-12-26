@@ -210,13 +210,30 @@
   if (typeof self !== 'undefined' && self.__TT_FWD_TEST) { self.__ttFwdWsApi = { install: install, target: target, protocolsOf: protocolsOf }; return; }
   // Tell the worker which page owns this frame, then drop `__ttown` so the app does not see it.
   // If there is no controller yet, leave the marker: the worker can still read it off the client URL.
+  var ownerId = '';
   try {
     var loc = window.location, tm = /(?:^|[?&])__ttown=([^&]*)/.exec(loc.search || '');
+    if (tm && tm[1]) ownerId = decodeURIComponent(tm[1]);
     if (tm && tm[1] && navigator.serviceWorker && navigator.serviceWorker.controller) {
-      navigator.serviceWorker.controller.postMessage({ type: 'tt-fwd-frame', owner: decodeURIComponent(tm[1]) });
+      navigator.serviceWorker.controller.postMessage({ type: 'tt-fwd-frame', owner: ownerId });
       var search = loc.search.replace(/([?&])__ttown=[^&]*(&|$)/g, function (_, sep, tail) { return tail ? sep : ''; });
       if (search === '?') search = '';
       window.history.replaceState(null, '', loc.pathname + search + loc.hash);
+    }
+  } catch (e) {}
+  // A restarted worker has forgotten which page owns this frame, and asks (sw.js askOwner).
+  // The answer: the owner this document loaded with, else the one its top page (the forwarding page,
+  // same origin) learned for itself (fwd.js __ttFwdOwner), as a frame the app navigated has no marker.
+  try {
+    if (navigator.serviceWorker && window.top !== window) {
+      navigator.serviceWorker.addEventListener('message', function (e) {
+        var d = e.data, port = e.ports && e.ports[0];
+        if (!d || d.type !== 'tt-fwd-owner?' || !port) return;
+        var id = ownerId;
+        if (!id) { try { id = String(window.top.__ttFwdOwner || ''); } catch (er) { id = ''; } }
+        try { port.postMessage({ type: 'tt-fwd-owner', owner: id }); } catch (er) {}
+      });
+      navigator.serviceWorker.startMessages();
     }
   } catch (e) {}
   if (typeof window !== 'undefined') install(window);

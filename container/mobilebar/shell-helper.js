@@ -123,7 +123,8 @@
     if (code === 'empty-pane') return 'This pane has nothing to read yet.';
     if (code === 'bad-shape') return "The helper's answer was not one command.";
     if (code === 'no-request') return 'Say what you want done.';
-    if (code === 'no-draft') return 'Nothing to fix.';
+    if (code === 'no-draft' || code === 'nothing-to-fix') return 'Nothing to fix.';
+    if (code === 'no-local-fix') return 'With no agent, Fix works in bash and sh panes.';
     if (code === 'too-long') return 'That is too long.';
     if (code === 'bad-lines') return 'The line count is not valid.';
     return 'The helper could not answer. Try again.';

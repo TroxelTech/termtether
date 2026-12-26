@@ -56,8 +56,11 @@ registry) is a separate, closed service and is not in this repo. Layout:
 - `web/` — the hosted bootstrap (built static; session UI is box-served).
 - `pwa/` — icons / PWA assets served alongside the client.
 - `install.sh` / `install/` — the installer and the pinned source-signing public key.
-- `scripts/` — the agent-source packager (`build-agent-source.sh`), the toolbar minifier
-  (`build-toolbar-min.mjs`) and the version stamp (`version.sh`).
+- `scripts/` — the agent-source packager (`build-agent-source.sh`), the proxy's dependency vendoring
+  (`vendor-node-modules.sh`), the toolbar minifier (`build-toolbar-min.mjs`) and the version stamp
+  (`version.sh`). Boxes never run npm: a release tarball carries `container/mobilebar/node_modules`, built
+  from the lockfile. To install from a checkout, run `bash scripts/vendor-node-modules.sh container/mobilebar`
+  first; the installers refuse a source without that tree.
 - `README.md` — architecture; **`docs/`** — the wire protocol and the box-side security model.
 
 Native Android / TWA packaging is not in this repository. The old relay connector

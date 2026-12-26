@@ -1,4 +1,6 @@
+import { dirname } from 'node:path';
 import { JSON_HEADERS, json, jsonFail } from './http-util.mjs';
+import { socialOn } from './social-store.mjs';
 import { RID_RE } from './collab-store.mjs';
 import { readPeerFile } from './collab-peers.mjs';
 import { listChannels, readTranscript, recordView, rowView } from './collab-transcript.mjs';
@@ -8,10 +10,15 @@ export const LIMIT_DEFAULT = 200;
 export const LIMIT_MAX = 1000;
 export const TAIL_BYTES = 4 * 1024 * 1024;
 
-export function createCollabTranscriptRoute({ dir, peersFile, uid, now = Date.now }) {
+export function createCollabTranscriptRoute({ dir, peersFile, uid, now = Date.now, socialOn: socialOnFn = null }) {
+  const allowed = () => (typeof socialOnFn === 'function' ? socialOnFn() : socialOn(dirname(peersFile || '')));
   const idOpt = uid === undefined ? {} : { uid };
   const peers = () => { const r = readPeerFile(peersFile, idOpt); return r.ok ? r.doc : { v: 1, peers: {} }; };
   return function serveCollabTranscript(req, res) {
+    if (!allowed()) {
+      res.writeHead(403, { ...JSON_HEADERS });
+      return res.end('{"ok":false,"error":"social-off"}');
+    }
     if (req.method !== 'GET') {
       res.writeHead(405, { ...JSON_HEADERS, allow: 'GET' });
       return res.end('{"ok":false,"error":"method"}');

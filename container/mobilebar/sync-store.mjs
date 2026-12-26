@@ -7,12 +7,13 @@ import { readStoreFile, writeStoreFile } from './collab-peers.mjs';
 import {
   BOX_ID_RE, MAX_SIBLINGS, SCHEMA, SyncError, canon, checkVersion, mergeVersions, sameVersions, nextVV, defaultResolve,
 } from './sync-version.mjs';
-import { MEMBERS_NS, membersRules } from './sync-members.mjs';
 import { COLLAB_PEOPLE_NS, peopleRules } from './sync-collab-people.mjs';
+import { COLLAB_CHAINS_NS, chainsRules } from './sync-collab-chains.mjs';
+import { FWD_RULES_NS, fwdRulesRules } from './sync-forwards.mjs';
 
 export { SyncError };
 
-export const SYNC_NAMESPACES = Object.freeze({ [MEMBERS_NS]: membersRules, [COLLAB_PEOPLE_NS]: peopleRules });
+export const SYNC_NAMESPACES = Object.freeze({ [COLLAB_PEOPLE_NS]: peopleRules, [COLLAB_CHAINS_NS]: chainsRules, [FWD_RULES_NS]: fwdRulesRules });
 
 export const SYNC_DIR_NAME = 'sync';
 export const SYNC_FILE_NAME = 'state.json';
@@ -185,7 +186,7 @@ function summarize(mod, entry) {
   return out;
 }
 
-export function localWrite(doc, { namespaces = SYNC_NAMESPACES, self, now, sign }, ns, key, { value, del = false } = {}) {
+export function localWrite(doc, { namespaces = SYNC_NAMESPACES, self, now, sign }, ns, key, { value, del = false, rewrite = false, ifBy = null } = {}) {
   const mod = rulesOf(namespaces, ns);
   if (!mod) throw new SyncError('unknown-namespace');
   if (typeof self !== 'string' || !BOX_ID_RE.test(self)) throw new SyncError('bad-self');
@@ -194,8 +195,9 @@ export function localWrite(doc, { namespaces = SYNC_NAMESPACES, self, now, sign 
   const recs = own(doc.ns, ns) || Object.create(null);
   const cur = own(recs, key) || null;
   const before = summarize(mod, cur);
-  if (del && ((!before && !mod.keepTombstones) || (before && before.del && !before.conflict))) return { doc, change: null };
-  if (!del && before && !before.del && !before.conflict && canon(before.val) === canon(value)) return { doc, change: null };
+  if (ifBy != null && (!before || before.del !== (del === true) || before.by !== ifBy)) return { doc, change: null };
+  if (del && !rewrite && ((!before && !mod.keepTombstones) || (before && before.del && !before.conflict))) return { doc, change: null };
+  if (!del && !rewrite && before && !before.del && !before.conflict && canon(before.val) === canon(value)) return { doc, change: null };
   const addsKey = mod.keepTombstones ? !del && !holdsLive(cur) : !cur;
   if (addsKey && keysUsed(mod, recs) >= mod.maxKeys) throw new SyncError('too-many-keys');
   if (!cur && Object.keys(recs).length >= MAX_KEYS_CAP) throw new SyncError('too-many-keys');
@@ -226,9 +228,20 @@ export function localWrite(doc, { namespaces = SYNC_NAMESPACES, self, now, sign 
   return { doc: next, change: { ns, key, before, after, by: self, local: true } };
 }
 
-export function mergeRemote(doc, { namespaces = SYNC_NAMESPACES, now, accept, self }, from, page) {
+export function mergeRemote(doc, { namespaces = SYNC_NAMESPACES, now, accept, self, acceptNs }, from, page) {
   if (typeof from !== 'string' || !BOX_ID_RE.test(from)) throw new SyncError('bad-peer');
   if (!isObj(page) || !Array.isArray(page.recs) || page.recs.length > MAX_PAGE_RECORDS) throw new SyncError('bad-page');
+  let skipped = 0;
+  if (typeof acceptNs === 'function') {
+    const taken = new Map();
+    const takes = (ns) => {
+      if (!taken.has(ns)) { let ok = false; try { ok = acceptNs(ns) === true; } catch { ok = false; } taken.set(ns, ok); }
+      return taken.get(ns);
+    };
+    const recs = page.recs.filter((r) => !(isObj(r) && typeof r.ns === 'string') || takes(r.ns));
+    skipped = page.recs.length - recs.length;
+    page = { ...page, recs };
+  }
   const next = cloneDoc(doc);
   const changes = [];
   const t = typeof now === 'function' ? now() : Date.now();
@@ -263,7 +276,7 @@ export function mergeRemote(doc, { namespaces = SYNC_NAMESPACES, now, accept, se
     for (const id of ids.slice(0, ids.length - MAX_PEERS)) if (id !== from) delete next.peers[id];
   }
   const fits = ctx.held.filter((n) => n !== Infinity);
-  return { doc: next, changes, refused: pending.length + ctx.partial, held: fits.length ? Math.min(...fits) : null };
+  return { doc: next, changes, refused: pending.length + ctx.partial, skipped, held: fits.length ? Math.min(...fits) : null };
 }
 
 function mergePasses(doc, recs, ctx, changes = []) {
@@ -338,7 +351,7 @@ function mergeOne(doc, rec, ctx) {
   return { ns: rec.ns, key: rec.key, before, after, by: after.by, local: false };
 }
 
-export function pagesOf(doc, { maxBytes = PAGE_MAX_BYTES } = {}) {
+export function pagesOf(doc, { maxBytes = PAGE_MAX_BYTES, omit = null } = {}) {
   const order = Object.keys(doc.ns).sort((a, b) => (b.startsWith('core.') - a.startsWith('core.')) || (a < b ? -1 : 1));
   const isCore = (ns) => ns.startsWith('core.');
   const holdsRemoval = (ns, key) => doc.ns[ns][key].vs.some((v) => v.del === true);
@@ -348,6 +361,7 @@ export function pagesOf(doc, { maxBytes = PAGE_MAX_BYTES } = {}) {
   const pages = [];
   let recs = [], bytes = 0;
   for (const [ns, key] of list) {
+    if (typeof omit === 'function' && omit(ns, key) === true) continue;
     const rec = { ns, key, vs: doc.ns[ns][key].vs };
     const n = Buffer.byteLength(canon(rec), 'utf8') + 1;
     if (n - 1 > RECORD_MAX_BYTES) continue;
@@ -509,11 +523,13 @@ export function createSyncStore({ file = syncPath(), namespaces = SYNC_NAMESPACE
     file,
     read: load,
     set: (ns, key, value) => write(ns, key, { value }),
-    delete: (ns, key) => write(ns, key, { del: true }),
-    merge: (from, page) => mutate((doc) => {
+    rewrite: (ns, key, value, opts) => write(ns, key, { value, rewrite: true, ifBy: opts && opts.ifBy }),
+    delete: (ns, key, opts) => write(ns, key, opts && opts.ifBy != null ? { del: true, rewrite: true, ifBy: opts.ifBy } : { del: true }),
+    merge: (from, page, o) => mutate((doc) => {
       if (typeof accept !== 'function' && unsigned !== true) throw new SyncError('no-accept');
-      const r = mergeRemote(doc, { namespaces, now, accept, self }, from, page);
-      return { doc: r.doc, out: { changes: r.changes, refused: r.refused, held: r.held } };
+      const acceptNs = o && typeof o.acceptNs === 'function' ? o.acceptNs : undefined;
+      const r = mergeRemote(doc, { namespaces, now, accept, self, acceptNs }, from, page);
+      return { doc: r.doc, out: { changes: r.changes, refused: r.refused, skipped: r.skipped, held: r.held } };
     }),
     pages: (o) => pagesOf(load(), o),
     digest: () => digestOf(load()),

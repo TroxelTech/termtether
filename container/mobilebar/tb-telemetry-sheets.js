@@ -276,8 +276,7 @@
       }).catch(() => { sending = false; toast('Could not update people'); });
     }
     function personLine(p) {
-      const handles = Array.isArray(p.handles) && p.handles.length ? '  ·  TermTethers ' + p.handles.join(', ') : '';
-      return '@' + (p.login || '') + '  ·  id ' + (p.github_id == null ? '' : p.github_id) + handles;
+      return '@' + (p.login || '') + '  ·  id ' + (p.github_id == null ? '' : p.github_id);
     }
     function paint(d) {
       body.textContent = '';
@@ -334,7 +333,7 @@
 
   function showCollab() {
     if (!ownerUiShows('collab', isOwnerUi())) return ownerOnlyToast();
-    const box = settingsBox({ title: 'GitHub owner verification', category: 'Security & sharing' });
+    const box = settingsBox({ title: 'GitHub owner verification', category: 'Security' });
     const hd = document.createElement('div'); hd.className = 'c7hd'; hd.textContent = 'GitHub owner verification'; box.appendChild(hd);
     const body = document.createElement('div'); body.style.cssText = 'font-size:13px;line-height:1.5;padding:0 4px 8px'; box.appendChild(body);
     const add = (t) => { const d = document.createElement('div'); d.textContent = t; body.appendChild(d); };
@@ -346,27 +345,19 @@
     }
     const verifyOn = btn('Turn on GitHub verification', 'verify');
     const verifyOff = btn('Turn off GitHub verification', 'verify-off');
-    const collabOn = btn('Turn on collaboration', 'collab');
-    const collabOff = btn('Turn off collaboration', 'collab-off');
     const del = btn('Also delete the gist on GitHub? (one approval)', 'gist-delete');
-    const people = document.createElement('button'); people.className = 'c7it c7win'; people.textContent = 'People you trust';
-    onTap(people, () => showPeople());
-    box.appendChild(people);
     function paint(d) {
       body.textContent = '';
       const verify = !!(d && d.verify);
-      const collab = !!(d && d.collab);
       verifyOn.style.display = d && !verify ? '' : 'none';
       verifyOff.style.display = d && verify ? '' : 'none';
-      collabOn.style.display = d && !collab ? '' : 'none';
-      collabOff.style.display = d && collab ? '' : 'none';
       del.style.display = d && d.canDelete ? '' : 'none';
       if (!d) { add('Could not reach this TermTether'); return; }
       add('Lets your browsers recognize this TermTether by a public GitHub gist, instead of asking you to trust its key. Also lets you revoke a stolen key.');
       add('The gist is public and links this TermTether\'s handle to the GitHub login.');
       add('With verification on, a GitHub account takeover can impersonate this TermTether to browsers that have not pinned it yet.');
       add(verify ? 'GitHub verification is on.' : 'GitHub verification is off.');
-      add(collab ? 'Collaboration is on. Another TermTether can ask to open a channel here, and you accept it once.' : 'Collaboration is off.');
+      add('Turn collaboration on or off in Social.');
       add('GitHub login: ' + (d.login || '—'));
       add('numeric id: ' + (d.github_id == null ? '—' : d.github_id));
       add('key fingerprint: ' + (d.fp || '—'));

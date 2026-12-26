@@ -1,5 +1,7 @@
 
 import { readFileSync } from 'node:fs';
+import { readdir as readdirP, readFile as readFileP } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import vm from 'node:vm';
 
 const kindSrc = readFileSync(new URL('./agent-kind.js', import.meta.url), 'utf8');
@@ -79,24 +81,34 @@ const SCRIPT_HOSTS = new Set([
   'ruby', 'perl',
   'npx', 'npm', 'pnpm', 'yarn', 'bunx', 'corepack',
 ]);
+const PY_RUNNERS = new Set(['uv', 'uvx', 'pipx']);
+
+export function isScriptHost(cmdOrArgv0) {
+  const b = baseName(cmdOrArgv0);
+  if (!b) return false;
+  return SCRIPT_HOSTS.has(b) || PY_RUNNERS.has(b) || /^python\d*(\.\d+)*$/.test(b) || /^pypy\d*(\.\d+)*$/.test(b);
+}
 const TAKES_VALUE = new Set([
   '-e', '--eval', '-p', '--print', '-c', '-r', '--require', '--import',
   '-C', '--conditions', '--loader', '--experimental-loader',
 ]);
+const PY_TAKES_VALUE = new Set(['--with', '--from', '--python']);
 
 function interpreterTarget(argv) {
   const host = baseName(argv[0]);
   const packageHost = host === 'npm' || host === 'pnpm' || host === 'yarn' || host === 'corepack';
+  const pyRunner = PY_RUNNERS.has(host);
   const args = argv.slice(1);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') return args[i + 1] || '';
     if (a === '-m' || a === '--module') return args[i + 1] || '';
     if (a.startsWith('-')) {
-      if (!a.includes('=') && TAKES_VALUE.has(a)) i += 1;
+      if (!a.includes('=') && (TAKES_VALUE.has(a) || (pyRunner && PY_TAKES_VALUE.has(a)))) i += 1;
       continue;
     }
     if (packageHost && (a === 'exec' || a === 'x' || a === 'dlx')) continue;
+    if ((host === 'uv' || host === 'pipx') && (a === 'run' || a === 'tool')) continue;
     return a;
   }
   return '';
@@ -107,7 +119,7 @@ function procAgent(p) {
   if (!argv.length) return null;
   const from0 = commandAgent(argv[0]);
   if (from0) return from0;
-  if (!SCRIPT_HOSTS.has(baseName(argv[0]))) return null;
+  if (!isScriptHost(argv[0])) return null;
   return commandAgent(interpreterTarget(argv));
 }
 
@@ -156,6 +168,16 @@ export function detectAgent(input = {}) {
   const fromOpt = optionAgent(input.ttAgent);
   if (fromOpt) return { agent: fromOpt, via: 'option' };
   return { agent: null, via: null };
+}
+
+export function hostedAgent(input = {}) {
+  if (!isScriptHost(input.cmd)) return null;
+  const procs = Array.isArray(input.procs) ? input.procs : [];
+  for (const p of procs) {
+    const id = procAgent(p);
+    if (id) return id;
+  }
+  return null;
 }
 
 export function treeFromRows(rootPid, rows) {
@@ -211,6 +233,10 @@ export function argvFromCmdline(buf) {
 }
 
 export function linuxProcTree(rootPid, procRoot, readdir, readFile) {
+  return treeFromRows(rootPid, linuxProcRows(procRoot, readdir, readFile));
+}
+
+export function linuxProcRows(procRoot, readdir, readFile) {
   let names = [];
   try { names = readdir(procRoot); } catch { return []; }
   const rows = [];
@@ -223,9 +249,71 @@ export function linuxProcTree(rootPid, procRoot, readdir, readFile) {
     } catch { continue; }
     rows.push({ pid: Number(name), ppid: ppidFromStat(stat), argv: argvFromCmdline(cmd) });
   }
-  return treeFromRows(rootPid, rows);
+  return rows;
+}
+
+const AGE_SLACK_S = 5;
+export function agentStillRuns(rows, panePid, harness, ts, now = Date.now()) {
+  return treeFromRows(panePid, rows).some((p) => procAgent(p) === harness
+    && !(Number.isFinite(p.ageS) && now - (p.ageS + AGE_SLACK_S) * 1000 > ts));
 }
 
 export const MAC_PS_ARGS = Object.freeze(['-ax', '-o', 'pid=,ppid=,command=']);
+
+export async function linuxProcRowsAsync(procRoot, readdir, readFile, batch = 64) {
+  let names = [];
+  try { names = (await readdir(procRoot)).filter((n) => /^\d+$/.test(n)); } catch { return []; }
+  const one = async (name) => {
+    try {
+      const [stat, cmd] = await Promise.all([readFile(`${procRoot}/${name}/stat`), readFile(`${procRoot}/${name}/cmdline`)]);
+      return { pid: Number(name), ppid: ppidFromStat(stat), argv: argvFromCmdline(cmd) };
+    } catch { return null; }
+  };
+  const rows = [];
+  for (let i = 0; i < names.length; i += batch) for (const r of await Promise.all(names.slice(i, i + batch).map(one))) if (r) rows.push(r);
+  return rows;
+}
+
+export async function linuxProcSubtreeAsync(rootPid, { procRoot = '/proc', readdir = readdirP, readFile = readFileP, max = 4096 } = {}) {
+  const root = String(rootPid);
+  if (!/^\d+$/.test(root)) return null;
+  const kids = async (pid) => {
+    const tids = await readdir(`${procRoot}/${pid}/task`);
+    const lists = await Promise.all(tids.filter((t) => /^\d+$/.test(t)).map((t) => readFile(`${procRoot}/${pid}/task/${t}/children`, 'utf8')));
+    return [...new Set(lists.join(' ').split(/\s+/).filter((x) => /^\d+$/.test(x)))].sort((a, b) => Number(a) - Number(b));
+  };
+  let rootKids, rootRow;
+  try {
+    const [st, cmd] = await Promise.all([readFile(`${procRoot}/${root}/stat`), readFile(`${procRoot}/${root}/cmdline`)]);
+    rootRow = { pid: Number(root), ppid: ppidFromStat(st), argv: argvFromCmdline(cmd) };
+  } catch { return []; }
+  try { rootKids = await kids(root); } catch { return null; }
+  const out = [rootRow];
+  const seen = new Set([root]);
+  const walk = async (pid, list) => {
+    for (const c of list) {
+      if (seen.has(c) || out.length >= max) continue;
+      seen.add(c);
+      let argv, next;
+      try { [argv, next] = await Promise.all([readFile(`${procRoot}/${c}/cmdline`).then(argvFromCmdline), kids(c)]); } catch { continue; }
+      out.push({ pid: Number(c), ppid: Number(pid), argv });
+      await walk(c, next);
+    }
+  };
+  await walk(root, rootKids);
+  return out;
+}
+
+export async function paneProcRowsAsync(platform = process.platform, { exec = execFile } = {}) {
+  try {
+    if (platform === 'linux') return await linuxProcRowsAsync('/proc', readdirP, readFileP);
+    if (platform === 'darwin') {
+      return await new Promise((resolve) => {
+        exec('/bin/ps', MAC_PS_ARGS, { encoding: 'utf8', timeout: 3000, maxBuffer: 16 * 1024 * 1024 }, (err, out) => resolve(err ? null : parsePs(out)));
+      });
+    }
+  } catch { /* fall through */ }
+  return null;
+}
 
 export const TT_AGENT_OPTION = '@tt_agent';

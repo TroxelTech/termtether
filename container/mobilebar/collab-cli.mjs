@@ -1,4 +1,5 @@
 import { readPeerFile, peersPath, formatPeers, verifyAids, isTerminal } from './collab-peers.mjs';
+import { maskIdentityLinks } from './identity-link-mask.mjs';
 import { collabStateDir, isLegacyRow } from './collab-store.mjs';
 import { showUntrusted } from './untrusted-text.mjs';
 import { readPeopleFile, peoplePath } from './collab-people.mjs';
@@ -59,7 +60,7 @@ export function recordLine(rec) {
     const f = rec.file;
     return `${ts}  ${dir}${seq}${by}  file ${u(f.name, 255)} ${Number.isSafeInteger(f.size) ? f.size : '?'} bytes sha256 ${u(f.sha256, 64)}`;
   }
-  return `${ts}  ${dir}${seq}${by}  ${u(rec.text, SHOW_TEXT_MAX)}`;
+  return `${ts}  ${dir}${seq}${by}  ${u(maskIdentityLinks(rec.text), SHOW_TEXT_MAX)}`;
 }
 
 export function collabTranscriptUsage(cliName = 'termtether') {
@@ -98,20 +99,49 @@ async function follow({ dir, rid, from, out, signal, sleep = realSleep, interval
   return 0;
 }
 
+const isConfirm = (rec) => rec && rec.dir === 'sys' && (rec.event === 'confirmed' || rec.event === 'key-trusted');
 const isPeerEntry = (rec) => rec && rec.dir === 'in' && !rec.hello && (typeof rec.text === 'string' || (rec.file && typeof rec.file === 'object'));
 
 export function watchLine(ts, rid, n, cliName = 'termtether') {
   return `${new Date(ts).toISOString()}  ${rid}  ${n} new peer ${n === 1 ? 'entry' : 'entries'}  (read: channel_read, or ${cliName} collab show ${rid})`;
 }
 
+const WATCH_STATES = new Set(['connecting', 'waiting', 'confirming', 'held', 'open', 'reconnecting', 'closed', 'expired']);
+const CLOSE_WHY = new Map([
+  ['closed-by-peer', 'the peer closed it'], ['idle', 'idle: nothing sent for idle_s'], ['max-life', 'max_life_s reached'],
+  ['peer-gone', 'the peer did not come back'], ['superseded', 'replaced by another channel with the same peer'],
+  ['join-window', 'nobody joined within ttl_s'], ['blocked', 'blocked by your user'], ['untrusted', 'not trusted'],
+]);
+const closeWhy = (reason) => (typeof reason === 'string' ? CLOSE_WHY.get(reason.split(':')[0]) || null : null);
+
+export function stateLine(ts, rid, from, to, reason = null, { confirmed = false } = {}) {
+  const why = closeWhy(reason);
+  let what;
+  if (to === 'open') {
+    if (confirmed) what = 'channel open (your user confirmed)';
+    else what = from === 'reconnecting' ? 'reconnected, channel open' : from === 'confirming' || from === 'held' ? 'channel open' : 'peer joined, channel open';
+  }
+  else if (to === 'confirming') what = 'peer joined; a first contact: your user must confirm it (list_channels)';
+  else if (to === 'held') what = 'channel held: your user must act (list_channels says why)';
+  else if (to === 'reconnecting') what = 'connection dropped, reconnecting';
+  else if (to === 'closed') what = `channel closed${why ? ` (${why})` : ''}`;
+  else if (to === 'expired') what = `channel expired${why ? ` (${why})` : ''}`;
+  else if (from == null) what = `new channel, ${to}`;
+  else what = `channel ${to}`;
+  return `${new Date(ts).toISOString()}  ${rid}  ${what}`;
+}
+
 async function watch({ dir, target, out, signal, sleep = realSleep, interval = FOLLOW_MS, uid, now, clock = Date.now, cliName }) {
   const idOpt = uid === undefined ? {} : { uid };
   const channels = (t) => (target == null ? listChannels(dir, { now: t, ...idOpt }) : resolveTarget(dir, target, { now: t, ...idOpt }));
   const at = new Map();
+  const states = new Map();
+  const confirmed = new Set();
+  const stateOf = (c) => (c.row && WATCH_STATES.has(c.row.state) ? c.row.state : null);
   const start = channels(now);
-  for (const c of start) at.set(c.rid, c.bytes);
+  for (const c of start) { at.set(c.rid, c.bytes); states.set(c.rid, stateOf(c)); }
   const oneRid = target != null && start.length === 1 && start[0].rid === target ? target : null;
-  out.log(`watching ${target == null ? 'every collab channel' : u(target)} for peer entries (Ctrl-C to stop); lines carry the channel id and a count, never peer text`);
+  out.log(`watching ${target == null ? 'every collab channel' : u(target)} for peer entries, joins and closes (Ctrl-C to stop); lines carry the channel id, a count or a state, never peer text`);
   while (!(signal && signal.aborted)) {
     await sleep(interval, signal);
     if (signal && signal.aborted) break;
@@ -123,7 +153,17 @@ async function watch({ dir, target, out, signal, sleep = realSleep, interval = F
       if (t.size < from) { at.set(c.rid, t.size); continue; }
       const n = t.records.filter(isPeerEntry).length;
       if (n) out.log(watchLine(clock(), c.rid, n, cliName));
+      if (t.records.some(isConfirm)) confirmed.add(c.rid);
       at.set(c.rid, t.next);
+    }
+    for (const c of list) {
+      const s = stateOf(c);
+      const was = states.has(c.rid) ? states.get(c.rid) : undefined;
+      if (s && s !== was) {
+        out.log(stateLine(clock(), c.rid, was ?? null, s, c.row.reason, { confirmed: s === 'open' && confirmed.has(c.rid) }));
+        if (s === 'open') confirmed.delete(c.rid);
+      }
+      if (s) states.set(c.rid, s);
     }
     if (oneRid) {
       const c = list.find((x) => x.rid === oneRid);

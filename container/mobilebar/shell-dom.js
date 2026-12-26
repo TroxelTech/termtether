@@ -50,5 +50,49 @@
       if (t && t.focus) { try { t.focus({ preventScroll: true }); } catch (e) { t.focus(); } }
     };
   }
-  window.__ttShellDom = { h, icon, iconBtn, confirmBtn, clear, keep };
+  const MENU_ICON = {
+    'Copy': 'copy', 'Paste': 'paste', 'Cut': 'cut', 'Copy link': 'link', 'Open link': 'newwin', 'Copy path': 'copy',
+    'Split right': 'splitv', 'Split down': 'splith', 'Maximize pane': 'max', 'Switch pane': 'nextpane',
+    'Layout ›': 'layout', 'Rotate panes forward': 'rotf', 'Rotate panes back': 'rotb',
+    'New window': 'plus', 'New window here': 'plus', 'Break out to new window': 'newwin',
+    'Move pane into…': 'into', 'Pull pane from…': 'pull', 'Swap with…': 'swap',
+    'Nav': 'sessions', 'Snippets': 'snippets', 'Files': 'files', 'Settings': 'settings',
+    'Close pane': 'x', 'Close window': 'x', 'Delete': 'trash', 'Delete…': 'trash',
+    'Open': 'chev', 'Rename…': 'pencil', 'Edit…': 'pencil', 'Pin to top': 'pin', 'Unpin': 'pin', 'Mark as read': 'check',
+    'Move to workspace…': 'into', 'Open in new window': 'newwin', 'Open in new tab': 'newtab',
+    'Rename workspace…': 'pencil', 'New workspace…': 'sessions',
+    'Open shell here in new window': 'terminal', 'Open shell here in split right': 'splitv', 'Open shell here in split down': 'splith',
+    'Open in split right': 'splitv', 'Open in split down': 'splith', 'Preview': 'eye',
+    'Upload here…': 'upload', 'Download as zip': 'download', 'Download': 'download', 'New folder here…': 'folder',
+    'Send': 'send', 'Paste without Enter': 'paste', 'Move up': 'up', 'Move down': 'down',
+  };
+  const MENU_DANGER = ['Close pane', 'Close window', 'Delete', 'Delete…'];
+  function menuLook(label, opts) {
+    const l = String(label || ''), o = opts || {};
+    let ic = Object.prototype.hasOwnProperty.call(MENU_ICON, l) ? MENU_ICON[l] : '';
+    if (!ic && /^Paste here/.test(l)) ic = 'paste';
+    else if (!ic && /^Download /.test(l)) ic = 'download';
+    else if (!ic && /^Open /.test(l)) ic = 'file';
+    return { icon: o.icon != null ? o.icon : ic, danger: o.danger != null ? !!o.danger : MENU_DANGER.indexOf(l) >= 0 };
+  }
+  function menuRows(items) {
+    const isDanger = (it) => !!it && menuLook(it[0], it[3]).danger;
+    const all = (items || []).filter((it) => !isDanger(it)).concat([null], (items || []).filter(isDanger));
+    const out = [];
+    all.forEach((it) => { if (it || (out.length && out[out.length - 1])) out.push(it || null); });
+    while (out.length && !out[out.length - 1]) out.pop();
+    return out;
+  }
+  function menuBtn(label, opts, cls) {
+    const lk = menuLook(label, opts);
+    const b = h('button', { type: 'button', class: (cls || '') + (lk.danger ? (cls ? ' ' : '') + 'ttmdanger' : '') });
+    if (!(opts && opts.dot)) b.appendChild(h('span', { class: 'ttmic' }, lk.icon ? icon(lk.icon) : null));
+    b._ttLabel = b.appendChild(h('span', { class: 'ttmlb', text: label }));
+    return b;
+  }
+  function sheetGroup(box, heading, cls) {
+    if (heading) box.appendChild(h('div', { class: 'c7gh', text: heading }));
+    return box.appendChild(h('div', { class: 'c7grp' + (cls ? ' ' + cls : ''), attrs: heading ? { role: 'group', 'aria-label': heading } : {} }));
+  }
+  window.__ttShellDom = { h, icon, iconBtn, confirmBtn, clear, keep, menuLook, menuRows, menuBtn, sheetGroup };
 })();

@@ -15,6 +15,10 @@ container/VERSION
 # Release build output: scripts/build-toolbar-min.mjs, run by build-agent-source.sh with TT_TOOLBAR_MIN=1.
 container/mobilebar/*.min.js
 container/mobilebar/toolbar.min.json
+# Release build output: scripts/build-peercred.mjs --from, run by build-agent-source.sh.
+container/peercred/
+# Release build output: scripts/build-ttyd.mjs --from, run by build-agent-source.sh (SH-2).
+container/ttyd/
 
 # the packaged agent source tarball
 source.tgz

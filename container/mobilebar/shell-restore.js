@@ -13,6 +13,7 @@ padding:6px 8px 6px 10px;background:#3a1512;border-bottom:1px solid var(--ttred)
 #ttrestore .ttrsvg{display:flex;color:var(--ttred)}
 #ttrestore .ttrsvg svg{width:15px;height:15px}
 #ttrestore .ttrtxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html:not(.tt-desk) #ttrestore[data-cause=hooks] .ttrtxt{white-space:normal}
 #ttrestore button.ttrack{flex:none;border:1px solid var(--ttred);border-radius:6px;padding:4px 10px;background:#5a1d18;color:#fff;font:600 12px/1.2 system-ui,sans-serif;cursor:pointer}
 #ttrestore button.ttrack:disabled{opacity:.6;cursor:default}
 #ttrestore button.ttrack[hidden]{display:none!important}
@@ -33,13 +34,15 @@ html.tt-desk #ttrestore button.ttrack{padding:1px 8px;font-size:11px;border-radi
     api.onTap(ack, () => acknowledge());
     const retry = h('button', { class: 'ttrack', type: 'button', text: 'Save now', attrs: { hidden: '' } });
     const dismiss = h('button', { class: 'ttrack', type: 'button', text: 'Dismiss', attrs: { hidden: '' } });
+    const fixHooks = h('button', { class: 'ttrack', type: 'button', text: 'Re-install hooks', attrs: { hidden: '' } });
     api.onTap(retry, () => saveNow());
+    api.onTap(fixHooks, () => reinstallHooks());
     api.onTap(dismiss, () => dismissGap());
-    const el = h('div', { class: 'ttui', attrs: { id: 'ttrestore', role: 'alert', hidden: '' } }, h('span', { class: 'ttrsvg' }, icon('warn')), txt, ack, retry, dismiss);
+    const el = h('div', { class: 'ttui', attrs: { id: 'ttrestore', role: 'alert', hidden: '' } }, h('span', { class: 'ttrsvg' }, icon('warn')), txt, ack, retry, fixHooks, dismiss);
     document.body.appendChild(el);
 
     function show() {
-      retry.setAttribute('hidden', ''); dismiss.setAttribute('hidden', '');
+      retry.setAttribute('hidden', ''); dismiss.setAttribute('hidden', ''); fixHooks.setAttribute('hidden', '');
       if (notice) {
         txt.textContent = notice.summary + (notice.fix ? ' — ' + notice.fix : '');
         el.title = notice.kind === 'tcp-exposed'
@@ -51,13 +54,14 @@ html.tt-desk #ttrestore button.ttrack{padding:1px 8px;font-size:11px;border-radi
         return;
       }
       ack.removeAttribute('hidden');
-      delete el.dataset.kind;
+      delete el.dataset.kind; delete el.dataset.cause;
       if (!alarm && gap) {
-        txt.textContent = gap.summary;
-        el.title = 'Saved at ' + gap.at + '. Clears by itself on the next save that maps every pane (termtether doctor shows why each one was not saved).';
+        txt.textContent = gap.short && !document.documentElement.classList.contains('tt-desk') ? gap.short : gap.summary;
+        el.title = (gap.short ? gap.summary + '. ' : '') + (gap.help || gap.summary) + ' Saved at ' + gap.at + '.';
         el.dataset.kind = 'save-gap';
+        if (gap.cause) el.dataset.cause = gap.cause;
         ack.setAttribute('hidden', '');
-        retry.removeAttribute('hidden'); dismiss.removeAttribute('hidden');
+        (gap.cause === 'hooks' ? fixHooks : retry).removeAttribute('hidden'); dismiss.removeAttribute('hidden');
         el.removeAttribute('hidden');
         return;
       }
@@ -74,13 +78,24 @@ html.tt-desk #ttrestore button.ttrack{padding:1px 8px;font-size:11px;border-radi
       if (g !== undefined) setGap(g);
       show();
     }
-    function gapBusy(on) { busy = on; retry.disabled = on; dismiss.disabled = on; }
+    function gapBusy(on) { busy = on; retry.disabled = on; dismiss.disabled = on; fixHooks.disabled = on; }
+    function reinstallHooks() {
+      if (!gap || busy) return;
+      gapBusy(true);
+      Promise.resolve().then(() => api.reinstallHooks()).then(() => {
+        api.toast('Re-installing the hooks (termtether update)…', 6000);
+      }, () => api.toast('Could not start termtether update', 8000))
+        .then(() => gapBusy(false));
+    }
     function saveNow() {
       if (!gap || busy) return;
       gapBusy(true); retry.textContent = 'Saving…';
       Promise.resolve().then(() => api.saveGapRetry()).then((d) => {
-        if (d && d.saveGap !== undefined) { setGap(d.saveGap); show(); }
-        api.toast(d && d.result === 'unconfirmed' ? 'Save did not report back yet — the notice refreshes on the next check' : gap ? 'Saved — some panes are still unmapped' : 'Saved — every claude pane is mapped');
+        const left = d && d.saveGap;
+        if (left !== undefined) { setGap(left); show(); }
+        if (d && d.result === 'unconfirmed') api.toast('Save did not report back yet — the notice refreshes on the next check');
+        else if (left) api.toast('Saved, except ' + (left.help || left.summary), 12000);
+        else api.toast('Every Claude conversation is saved');
       }, () => api.toast('Could not save — try again'))
         .then(() => { retry.textContent = 'Save now'; gapBusy(false); });
     }
@@ -89,7 +104,7 @@ html.tt-desk #ttrestore button.ttrack{padding:1px 8px;font-size:11px;border-radi
       gapBusy(true);
       Promise.resolve().then(() => api.dismissSaveGap(gap.key)).then((d) => {
         if (d && d.saveGap !== undefined) { setGap(d.saveGap); show(); }
-        if (d && d.dismissed) api.toast('Hidden until a later save — doctor still shows it');
+        if (d && d.dismissed) api.toast('Hidden until something changes — doctor still shows it');
         else if (gap) api.toast('A newer save changed this — dismiss again');
       }, () => api.toast('Could not dismiss — try again'))
         .then(() => gapBusy(false));

@@ -15,8 +15,9 @@ not modified, only relocated, so it can be cached immutably instead of riding in
 - **Verified:** byte-identical to the page ttyd 1.7.7 compiles in. It was extracted (the one gzip stream
   holding an HTML document, gunzipped) from the `ttyd.x86_64` asset of the official 1.7.7 GitHub release,
   after that asset checked out against the release's own `SHA256SUMS`
-  (`8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55`, the same pin `container/setup.sh`
-  uses), and it is also byte-identical to `index_html[]` in `src/html.h` at the `1.7.7` tag, gunzipped.
+  (`8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55`), and it is also byte-identical to
+  `index_html[]` in `src/html.h` at the `1.7.7` tag, gunzipped. termtether's own ttyd build
+  (`container/ttyd-pin.sh`; its patch does not touch `html.h`) embeds the same page, byte for byte.
 - **Updating:** re-vendor from the exact ttyd version the box runs, update the hash above, and refresh the
   licence files below from that version's `html/yarn.lock`.
 

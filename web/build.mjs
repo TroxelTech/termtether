@@ -35,7 +35,8 @@ const HK_VER = h12(handleKeysSrc), CC_VER = h12(connCardSrc), TB_VER = h12(toolb
 
 const binAssets = ['icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'notif-badge.png'];
 const rewrite = (s) => s.replace(/\/__termtether\/(icon-192\.png|icon-512\.png|apple-touch-icon\.png|notif-badge\.png|manifest\.webmanifest|toolbar\.js|fonts\/)/g, '/assets/$1');
-const manifestOut = rewrite(readFileSync(join(MB, 'manifest.webmanifest'), 'utf8'));
+const { share_target: _hostedShare, ...hostedManifest } = JSON.parse(rewrite(readFileSync(join(MB, 'manifest.webmanifest'), 'utf8')));
+const manifestOut = JSON.stringify(hostedManifest, null, 2) + '\n';
 const swOut = rewrite(bootFlagged(readFileSync(join(MB, 'sw.js'), 'utf8'), BOOT_NEXT, 'sw.js'));
 const MANIFEST_VER = TINY ? VER : h12(manifestOut);
 
@@ -199,6 +200,7 @@ else {
   writeFileSync(join(DIST, 'assets', 'feedback-capture.js'), feedbackCapture);
   for (const f of LAZY_VENDOR_LICENCES) copyFileSync(join(MB, 'vendor', f), join(DIST, 'assets', f));
   writeFileSync(join(DIST, 'assets', 'agent-usage.js'), toolbarBundle.lazy['agent-usage.js'].body);
+  writeFileSync(join(DIST, 'assets', 'load-strip.js'), toolbarBundle.lazy['load-strip.js'].body);
   const linkMode = toolbarBundle.lazy['link-mode.js'].body;
   writeFileSync(join(DIST, 'assets', 'link-mode.js'), linkMode);
   for (const f of TTYD_LICENCES) copyFileSync(join(HERE, 'vendor', f), join(DIST, 'assets', f));
@@ -208,7 +210,7 @@ writeFileSync(join(DIST, 'assets', 'sw.js'), swOut);
 
 
 const files = ['index.html', 'token', 'favicon.svg', 'favicon.ico',
-  ...(TINY ? ['assets/bootstrap.js'] : ['assets/toolbar.js', 'assets/toolbar-sheets.js', 'assets/settings-ui.js', 'assets/feedback-capture.js', 'assets/agent-usage.js', 'assets/link-mode.js', 'assets/conn-card.js', 'assets/handle-keys.js', 'assets/' + TTYD_OUT]), 'assets/manifest.webmanifest', 'assets/sw.js', ...binAssets.map((f) => 'assets/' + f), 'assets/fonts/' + FONT_OUT,
+  ...(TINY ? ['assets/bootstrap.js'] : ['assets/toolbar.js', 'assets/toolbar-sheets.js', 'assets/settings-ui.js', 'assets/feedback-capture.js', 'assets/agent-usage.js', 'assets/link-mode.js', 'assets/load-strip.js', 'assets/conn-card.js', 'assets/handle-keys.js', 'assets/' + TTYD_OUT]), 'assets/manifest.webmanifest', 'assets/sw.js', ...binAssets.map((f) => 'assets/' + f), 'assets/fonts/' + FONT_OUT,
   ...FONT_LICENCES.map((f) => 'assets/fonts/' + f), 'assets/' + NOTICES, ...(TINY ? [] : [...TTYD_LICENCES, ...LAZY_VENDOR_LICENCES].map((f) => 'assets/' + f))];
 const lines = files.map((rel) => createHash('sha256').update(readFileSync(join(DIST, rel))).digest('hex') + '  ' + rel);
 writeFileSync(join(DIST, 'hashes.txt'), lines.join('\n') + '\n');

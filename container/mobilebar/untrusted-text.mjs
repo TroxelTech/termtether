@@ -15,3 +15,9 @@ export function showUntrusted(value, max = MAX) {
   }
   return out + '"' + (cut === s ? '' : `…(+${s.length - lim} more)`);
 }
+
+export function shellWord(value) {
+  const s = String(value == null ? '' : value);
+  if (/^[A-Za-z0-9_:@.+/][A-Za-z0-9_:@.+/-]*$/.test(s)) return s;
+  return /^[\x20-\x26\x28-\x7e]+$/.test(s) ? `'${s}'` : '';
+}

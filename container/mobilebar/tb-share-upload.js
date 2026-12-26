@@ -3,6 +3,8 @@
   if (typeof window === 'undefined') return;
   const P = window.__ttTbParts = window.__ttTbParts || {};
   if (P.shareUpload) return;
+  const _nsLink = (window.ttShare && typeof window.ttShare.postMessage === 'function' && window.parent !== window) ? window.ttShare : null;
+  const _nsUrlNonce = _nsLink ? (((/(?:^\?|&)ttshare=([0-9a-f]{32})(?:&|$)/.exec(String(location.search)) || [])[1]) || '') : '';
   let _tb, closeSheet, deskOn, exitCopyThen, hookSheetKeyboard, key, onTap, quiet, refocus, toast, winsErrPanel,
     winsLoad;
   P.shareUpload = (api) => {
@@ -15,17 +17,20 @@
     (function hookUploadDropPaste() {
       const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
       ['dragenter', 'dragover'].forEach((t) => document.addEventListener(t, (e) => { if (e.dataTransfer) { try { e.dataTransfer.dropEffect = 'copy'; } catch (e2) { quiet(e2); } stop(e); } }));
+      const full = () => document.documentElement.classList.contains('tt-full');
       document.addEventListener('drop', (e) => {
         if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
-        stop(e); uploadFiles(e.dataTransfer.files);
+        stop(e); if (!full()) uploadFiles(e.dataTransfer.files);
       });
       document.addEventListener('paste', (e) => {
+        if (full()) return;
         const items = e.clipboardData && e.clipboardData.items; if (!items) return;
         const files = [];
         for (let i = 0; i < items.length; i++) { if (items[i].kind === 'file') { const f = items[i].getAsFile(); if (f) files.push(f); } }
         if (files.length) { e.preventDefault(); uploadFiles(files); }
       });
     })();
+    startNativeShare();
     return {
       SpeechRec, browseFiles, dictate, dlUrl, fmtBytes, pickFiles, sharePicker, stopRec, ttXferCap, voiceKey,
       get _recing() { return _recing; },
@@ -34,6 +39,10 @@
 
   const TT_TURN_CAP = 50 * 1024 * 1024;
   function ttXferCap() { const t = window.__ttTransport; return (t === 'turn' || t === 'ws') ? TT_TURN_CAP : Infinity; }
+  function shq(p) {
+    p = String(p);
+    return /^[A-Za-z0-9_/.~:@%+=,-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'";
+  }
   function uploadFile(file, dir) {
     if (!file) return;
     const nm = file.name || ((file.type && file.type.split('/')[1]) ? 'pasted.' + file.type.split('/')[1] : 'upload');
@@ -50,7 +59,7 @@
         if (dir) { toast('✓ Uploaded ' + d.name + ' to ' + dir); }
         else {
           const isImg = /^image\//.test(file.type || '') || /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif)$/i.test(d.path);
-          const txt = (isImg ? 'Take a look at this image: ' : 'Take a look at this file: ') + d.path + ' ';
+          const txt = (isImg ? 'Take a look at this image: ' : 'Take a look at this file: ') + shq(d.path) + ' ';
           exitCopyThen(() => key(txt));
           toast('Added ' + d.name + ' — review, then ⏎'); refocus();
         }
@@ -68,26 +77,33 @@
 
   function shareSend(file, dest) {
     if (!file || roNoUpload()) return;
+    try {
+      if (dest && dest.win === '@current' && window.__ttTermHidden && window.__ttTermHidden(true)) {
+        toast('Not added: the terminal is hidden. Tap Terminal, then share again.');
+        return 'the terminal is hidden';
+      }
+    } catch (e) { quiet(e); }
     const nm = file.name || 'upload';
     const szMB = file.size ? (file.size / 1e6).toFixed(1) : '?';
     const cap = ttXferCap();
-    if (file.size && cap !== Infinity && file.size > cap) { toast('Too big: ' + nm + ' is ' + szMB + ' MB — over the TURN relay the limit is ' + Math.round(cap / 1e6) + ' MB (a direct connection has no limit).'); return; }
+    if (file.size && cap !== Infinity && file.size > cap) { toast('Too big: ' + nm + ' is ' + szMB + ' MB — over the TURN relay the limit is ' + Math.round(cap / 1e6) + ' MB (a direct connection has no limit).'); return 'over ' + Math.round(cap / 1e6) + ' MB without a direct connection'; }
     toast('Uploading ' + nm + (file.size ? ' (' + szMB + ' MB)' : '') + '…');
-    fetch('/__termtether/upload?name=' + encodeURIComponent(nm), {
+    return fetch('/__termtether/upload?name=' + encodeURIComponent(nm), {
       method: 'POST', cache: 'no-store',
       headers: { 'content-type': file.type || 'application/octet-stream' },
       body: file,
     }).then((r) => r.json()).then((d) => {
-      if (!(d && d.ok && d.path)) { toast('Upload failed' + (d && d.error ? ': ' + d.error : '')); return; }
+      if (!(d && d.ok && d.path)) { toast('Upload failed' + (d && d.error ? ': ' + d.error : '')); return 'upload failed' + (d && d.error ? ': ' + d.error : ''); }
       const isImg = /^image\//.test(file.type || '') || /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif)$/i.test(d.path);
-      const txt = (isImg ? 'Take a look at this image: ' : 'Take a look at this file: ') + d.path + ' ';
+      const txt = (isImg ? 'Take a look at this image: ' : 'Take a look at this file: ') + shq(d.path) + ' ';
       if (dest && dest.win === '@current') { exitCopyThen(() => key(txt)); toast('Added ' + d.name + ' — review, then ⏎'); refocus(); }
       else if (dest && dest.win) {
         fetch('/__termtether/send', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ win: dest.win, text: txt, enter: false }) })
           .then((r) => r.json()).then((s) => toast(s && s.ok ? '✓ ' + d.name + ' staged in ' + dest.win + ' — ⏎ there to send' : 'Staged upload failed'))
           .catch(() => toast('Send failed — connection down?'));
       } else { toast('✓ Uploaded ' + d.name + ' → ' + d.path); }
-    }).catch(() => toast('Upload failed — connection down?'));
+      return '';
+    }).catch(() => { toast('Upload failed — connection down?'); return 'upload failed'; });
   }
   function sharePicker(files) {
     if (!files || !files.length) { toast('No file received from the share'); return; }
@@ -112,7 +128,7 @@
         wins.forEach((w) => {
           const tgt = w.session + ':' + w.index;
           const b = document.createElement('button'); b.className = 'c7it'; b.style.cssText = 'text-align:left;font-size:15px;margin:3px 0';
-          _tb.fillGlyphLabel(b, w.cmd, ' ' + w.index + ' ' + (w.name || '(unnamed)'), '    ');
+          _tb.fillGlyphLabel(b, w.agent || w.cmd, ' ' + w.index + ' ' + (w.name || '(unnamed)'), '    ');
           onTap(b, () => go({ win: tgt })); box.appendChild(b);
         });
       });
@@ -120,6 +136,113 @@
       ov.appendChild(box); ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeSheet(); });
       document.body.appendChild(ov);
     });
+  }
+  const NS = { MAX_MSG: 512 * 1024, MAX_FILES: 20, MAX_FILE: 100 * 1024 * 1024, MAX_TOTAL: 200 * 1024 * 1024, MAX_NAME: 120, MAX_SKIPPED_NAMES: 20, READY_EVERY: 5000, READY_FOR: 270000, PULL_MS: 30000, SAY_MS: 8000 };
+  const NS_KEY = 'termtether.ttshare';
+  function startNativeShare() {
+    if (!_nsLink) return;
+    let nonce = _nsUrlNonce;
+    try { if (nonce) sessionStorage.setItem(NS_KEY, nonce); else nonce = sessionStorage.getItem(NS_KEY) || ''; } catch (e) { quiet(e); }
+    if (!/^[0-9a-f]{32}$/.test(nonce)) return;
+    nativeShare({
+      link: _nsLink, nonce, toast,
+      ready: () => (window.__TT_RTC ? Promise.resolve(window.__ttCtrlReady) : Promise.resolve()),
+      upload: (f) => shareSend(f, { win: null }),
+      forget: () => { try { sessionStorage.removeItem(NS_KEY); } catch (e) { quiet(e); } },
+    });
+  }
+  function nativeShare(o) {
+    const send = (ev) => { try { o.link.postMessage(JSON.stringify({ ev, n: o.nonce })); } catch (e) { quiet(e); } };
+    let state = 'wait', files = [], cur = 0, parts = [], got = 0, total = 0, timer = null, waiting = false;
+    const missed = [], ups = [];
+    let more = 0;
+    const missedText = () => { const n = missed.length + more; return n ? 'Not shared: ' + missed.slice(0, 3).join(', ') + (n > 3 ? ', and ' + (n - 3) + ' more' : '') : ''; };
+    const t0 = Date.now();
+    const finish = (why) => {
+      if (state === 'done') return;
+      if (state === 'files') for (const f of files.slice(cur)) missed.push(f.name + ' (not received)');
+      state = 'done'; waiting = false;
+      clearTimeout(timer); timer = null;
+      try { o.link.onmessage = null; } catch (e) { quiet(e); }
+      send('done'); o.forget();
+      const say = () => { const m = [why, missedText()].filter(Boolean).join('. '); if (m) o.toast(m, NS.SAY_MS); };
+      if (ups.length) Promise.all(ups).then(say); else say();
+    };
+    const pull = () => {
+      waiting = true; send('pull');
+      clearTimeout(timer);
+      timer = setTimeout(() => finish('The shared files stopped arriving: share them again'), NS.PULL_MS);
+    };
+    const sayReady = () => {
+      if (state !== 'wait') return;
+      if (Date.now() - t0 > NS.READY_FOR) { state = 'done'; o.forget(); return; }
+      send('ready');
+      timer = setTimeout(sayReady, NS.READY_EVERY);
+    };
+    const nsName = (v) => typeof v === 'string' && v && v.length <= NS.MAX_NAME && !/[\u0000-\u001f\u007f/\\\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(v);
+    const nsType = (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/.test(v);
+    const nsSize = (v) => Number.isInteger(v) && v >= -1 && v <= NS.MAX_FILE;
+    const WHY = { count: 'more than ' + NS.MAX_FILES + ' files', size: 'over ' + Math.round(NS.MAX_FILE / 1048576) + ' MB', total: 'over ' + Math.round(NS.MAX_TOTAL / 1048576) + ' MB in all' };
+    function onOffer(m) {
+      if (!Array.isArray(m.files) || m.files.length > NS.MAX_FILES || !Array.isArray(m.skipped)) return false;
+      if (!m.files.every((f) => f && nsName(f.name) && nsType(f.type) && nsSize(f.size))) return false;
+      if (m.files.length && roNoUpload()) { finish(); return true; }
+      m.skipped.forEach((s, i) => {
+        if (!(s && nsName(s.name) && WHY[s.why])) return;
+        const k = i === NS.MAX_SKIPPED_NAMES - 1 && /^([1-9]\d{0,6}) more files$/.exec(s.name);
+        if (k) more += Number(k[1]); else missed.push(s.name + ' (' + WHY[s.why] + ')');
+      });
+      files = m.files;
+      if (!files.length) { finish(); return true; }
+      const t = missedText();
+      o.toast('Receiving ' + files.length + ' shared file' + (files.length > 1 ? 's' : '') + '…' + (t ? ' ' + t : ''), t ? NS.SAY_MS : 0);
+      state = 'files';
+      pull();
+      return true;
+    }
+    function onChunk(m) {
+      if (typeof m.d !== 'string' || !m.d || !/^[A-Za-z0-9+/]+={0,2}$/.test(m.d)) return false;
+      let bin;
+      try { bin = atob(m.d); } catch (e) { quiet(e); return false; }
+      got += bin.length; total += bin.length;
+      if (got > NS.MAX_FILE || total > NS.MAX_TOTAL) { missed.push(files[cur].name + ' (too big)'); cur++; finish(); return true; }
+      const u = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) u[k] = bin.charCodeAt(k);
+      parts.push(u);
+      pull();
+      return true;
+    }
+    function next() {
+      cur++; parts = []; got = 0;
+      pull();
+    }
+    function onMsg(raw) {
+      if (!waiting || state === 'done' || typeof raw !== 'string' || raw.length > NS.MAX_MSG) return;
+      let m;
+      try { m = JSON.parse(raw); } catch (e) { quiet(e); return; }
+      if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+      if (state === 'wait') {
+        if (m.op !== 'offer') return;
+        clearTimeout(timer); timer = null;
+        waiting = false;
+        if (!onOffer(m)) finish('Not shared: the app sent a list this page could not read');
+        return;
+      }
+      if (m.op === 'fin') { if (cur >= files.length) finish(); return; }
+      if (m.i !== cur || cur >= files.length) return;
+      const step = { chunk: 1, end: 1, fail: 1 }[m.op] ? m.op : '';
+      if (!step) return;
+      waiting = false; clearTimeout(timer); timer = null;
+      if (step === 'chunk') { if (!onChunk(m)) finish(); return; }
+      const f = files[cur];
+      if (step === 'end') ups.push(Promise.resolve(o.upload(new File(parts, f.name, { type: f.type }))).then((no) => { if (no !== '') missed.push(f.name + ' (' + (no || 'read-only') + ')'); }));
+      else missed.push(f.name + ' (' + (m.why === 'size' ? WHY.size : 'could not be read') + ')');
+      next();
+    }
+    o.link.onmessage = (ev) => onMsg(ev && ev.data);
+    waiting = true;
+    Promise.race([Promise.resolve(o.ready ? o.ready(NS.READY_FOR) : null), new Promise((r) => setTimeout(r, NS.READY_FOR))])
+      .then(sayReady, (e) => { quiet(e); sayReady(); });
   }
   function pickFiles(dir) {
     const inp = document.createElement('input'); inp.type = 'file'; inp.multiple = true;
@@ -192,27 +315,18 @@
         _rec.onend = () => {
           if (last.trim()) { accum = (accum + ' ' + last.trim()).trim(); emptyRuns = 0; } else { emptyRuns++; }
           onUpdate(accum, { interim: '', finalized: accum });
-          if (!_recStop && emptyRuns < 2) { setTimeout(() => { if (!_recStop) startSeg(); }, 120); return; }
-          _recing = false; setRec(btn, false); onFinal(accum.trim());
+          const end = () => { _recing = false; setRec(btn, false); onFinal(accum.trim()); };
+          if (!_recStop && emptyRuns < 2) { setTimeout(() => { if (_recStop) end(); else startSeg(); }, 120); return; }
+          end();
         };
         _rec.start(); _recing = true; setRec(btn, true);
       } catch (e) { _recing = false; setRec(btn, false); onFinal(accum.trim()); }
     };
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       navigator.mediaDevices.getUserMedia({ audio: true })
-        .then((s) => { try { s.getTracks().forEach((t) => t.stop()); } catch (e) { quiet(e); } startSeg(); })
+        .then((s) => { try { s.getTracks().forEach((t) => t.stop()); } catch (e) { quiet(e); } if (_recStop) onFinal(''); else startSeg(); })
         .catch((err) => note('Mic permission needed: ' + ((err && err.name) || 'denied')));
     } else { startSeg(); }
   }
-  function _micToTerminal(btn) {
-    if (_recing) { stopRec(); return; }
-    toast('🎤 Listening… tap 🎤 again to stop');
-    dictate(
-      (t) => toast('🎤 ' + (t.trim().slice(-60) || '…')),
-      (text) => { if (text) { exitCopyThen(() => key('\x1b[200~' + text + '\x1b[201~')); toast('Inserted — tap ⏎ to send'); } refocus(); },
-      btn
-    );
-  }
-
   function voiceKey() { _tb.showTalk(); }
 })();

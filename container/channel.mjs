@@ -16,6 +16,20 @@ export function shippedSrcRoots({ srcEnv = '', installRoot = '', channel = '', c
   return [...new Set(out.filter(Boolean))];
 }
 
+export function vendoredDepsContainer(roots, barDir, read) {
+  const at = (...p) => p.join('/').replace(/\/+/g, '/');
+  let want;
+  try { want = String(read(at(barDir, 'package-lock.json'))); } catch { return null; }
+  for (const r of roots || []) {
+    const mb = at(r, 'container', 'mobilebar');
+    try {
+      read(at(mb, 'node_modules', '.tt-vendor.sha256'));
+      if (String(read(at(mb, 'package-lock.json'))) === want) return at(r, 'container');
+    } catch { /* empty */ }
+  }
+  return null;
+}
+
 export function cliFilesFrom(readSource, entry = 'termtether.mjs') {
   const out = [], seen = new Set();
   const walk = (name) => {
@@ -24,7 +38,11 @@ export function cliFilesFrom(readSource, entry = 'termtether.mjs') {
     out.push(name);
     let src; try { src = readSource(name); } catch { return; }
     if (!src) return;
-    for (const m of String(src).matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9._-]+\.mjs)['"]/g)) walk(m[1]);
+    const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/') + 1) : '';
+    for (const m of String(src).matchAll(/(?:from|import)\s*['"]\.\/((?:mobilebar\/)?[A-Za-z0-9._-]+\.mjs)['"]/g)) {
+      const next = dir + m[1];
+      if (/^(?:mobilebar\/)?[A-Za-z0-9._-]+\.mjs$/.test(next)) walk(next);
+    }
   };
   walk(entry);
   return out;

@@ -263,13 +263,14 @@
       document.addEventListener('click', (e) => { if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); } }, true);
     })();
     return {
-      _paths, clipText, dropKeyboard, inUI, linkHitAt, navigateLink, openLinkHit, oscLinkTarget, oscRangeText,
+      _paths, cellAt, clipText, dropKeyboard, inUI, linkHitAt, navigateLink, openLinkHit, oscLinkTarget, oscRangeText,
       safeOpenUrl,
     };
   };
 
-  const URL_RUN = /(?:https?:\/\/|www\.)(?:[^\s"'`<>()[\]\u007b\u007d]|\([^\s"'`<>()[\]\u007b\u007d]*\))+/g;
-  const MD_LINK = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s]|\([^()\s]*\))+)\)/g;
+  const URL_RUN = /(?:https?:\/\/|www\.)(?:[^\s"'`<>()[\]\u007b\u007d\u2500-\u257f]|\([^\s"'`<>()[\]\u007b\u007d\u2500-\u257f]*\))+/g;
+  const MD_LINK = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s\u2500-\u257f]|\([^()\s\u2500-\u257f]*\))+)\)/g;
+  const BOX_EDGE = /[\u2500-\u257f]/;
   const MD_WRAPPED = /\[[^\]]*\]\(((?:https?:\/\/|www\.)(?:[^()\s]|\([^()\s]*\)?)*)$/;
   const ROW_SCHEME = /https?:\/\/|www\.|\]\(https?/i;
   function safeOpenUrl(raw, opts) {
@@ -297,7 +298,7 @@
     for (const m of s.matchAll(URL_RUN)) {
       const a = m.index, b = a + m[0].length;
       if (i < a || i >= b) continue;
-      if (b >= s.length) return { ask: true };
+      if (b >= s.length || BOX_EDGE.test(s[b])) return { ask: true };
       const url = safeOpenUrl(m[0]);
       return url ? { url: url } : null;
     }
@@ -448,7 +449,7 @@
     }
     const target = linkTargetOnLine(full, at, fine ? { requireScheme: true } : null);
     if (!target) return null;
-    const hit = { text: full.replace(/\s+$/, ''), col: at };
+    const hit = { text: full.replace(/\s+$/, ''), col: at, x: col - 1, y: row - 1 };
     if (target.url) hit.url = target.url;
     return hit;
   }
@@ -521,8 +522,12 @@
     }
     return { prefetch, answer, late, key };
   }
-  const _linkAsk = createLinkAsk((hit) => fetch('/__termtether/urlat?c=' + hit.col, { method: 'POST', cache: 'no-store', body: hit.text })
-    .then((r) => r.json()).then((d) => (d && d.url) || ''));
+  function urlAtPath(hit) {
+    return '/__termtether/urlat?c=' + hit.col + '&x=' + hit.x + '&y=' + hit.y + '&cid=' + encodeURIComponent(_tb._cid || '');
+  }
+  function urlJson(r) { if (r.status === 503) throw new Error('http 503'); return r.json(); }
+  const _linkAsk = createLinkAsk((hit) => fetch(urlAtPath(hit), { method: 'POST', cache: 'no-store', body: hit.text })
+    .then(urlJson).then((d) => (d && d.url) || ''));
   function dropKeyboard() {
     try {
       const ta = document.querySelector('.xterm-helper-textarea');
@@ -536,8 +541,8 @@
   }
   function oneShot() { let used = false; return () => (used ? false : (used = true)); }
   function openResolvedUrl(hit, win) {
-    fetch('/__termtether/urlat?c=' + hit.col, { method: 'POST', cache: 'no-store', body: hit.text })
-      .then((r) => r.json()).then((d) => {
+    fetch(urlAtPath(hit), { method: 'POST', cache: 'no-store', body: hit.text })
+      .then(urlJson).then((d) => {
         const u = (d && d.url) ? (/^www\./i.test(d.url) ? 'https://' + d.url : d.url) : '';
         if (u) navigateLink(win, u);
         else { try { win && win.close(); } catch (e) { quiet(e); } toast('No link there'); }

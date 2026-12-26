@@ -5,6 +5,17 @@ export const PUBLIC = 'public';
 export const BOX = 'box';
 export const CALLER = 'caller';
 
+export const PART_ROUTE_PREFIX = '/__termtether/p/';
+const PART_ROUTE_RE = /^\/__termtether\/p\/[a-z][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/;
+const PART_ROUTES = new Set();
+
+export function registerPartRoute(path) {
+  if (typeof path !== 'string' || !PART_ROUTE_RE.test(path) || path.includes('..')) throw new TypeError(`registerPartRoute: bad path ${String(path)}`);
+  PART_ROUTES.add(path);
+}
+
+export function isPartRoute(path) { return PART_ROUTES.has(path); }
+
 const PREFIXES = Object.freeze([
   ['/__termtether/fonts/', BOX],
   ['/__termtether/ttyd-client.', BOX],
@@ -20,6 +31,7 @@ const EXACT = new Map([
   ['/__termtether/tapgeom', CALLER],
   ['/__termtether/last', CALLER],
   ['/__termtether/server-update', CALLER],
+  ['/__termtether/sys-job', CALLER],
   ['/__termtether/setup-window', CALLER],
   ['/__termtether/pathstat', CALLER],
   ['/__termtether/forwards', CALLER],
@@ -43,6 +55,7 @@ const EXACT = new Map([
   ['/__termtether/collab/channels', BOX],
   ['/__termtether/collab/close', BOX],
   ['/__termtether/collab/people', BOX],
+  ['/__termtether/chat-read', BOX],
   ['/__termtether/capture', BOX],
   ['/__termtether/pin-check', BOX],
   ['/__termtether/conn-card.js', BOX],
@@ -73,6 +86,7 @@ const EXACT = new Map([
   ['/__termtether/prefs', BOX],
   ['/__termtether/quickstart', BOX],
   ['/__termtether/push', BOX],
+  ['/__termtether/question-over', BOX],
   ['/__termtether/pview', BOX],
   ['/__termtether/pzip', BOX],
   ['/__termtether/quiet', BOX],
@@ -95,6 +109,8 @@ const EXACT = new Map([
   ['/__termtether/settings', BOX],
   ['/__termtether/share', BOX],
   ['/__termtether/snippets', BOX],
+  ['/__termtether/social', BOX],
+  ['/__termtether/chat', BOX],
   ['/__termtether/status', BOX],
   ['/__termtether/subscribe', BOX],
   ['/__termtether/summary', BOX],
@@ -110,9 +126,11 @@ const EXACT = new Map([
   ['/__termtether/ttyd-client', BOX],
   ['/__termtether/upload', BOX],
   ['/__termtether/urlat', BOX],
-  ['/__termtether/usage', BOX],
   ['/__termtether/agent-cost', BOX],
+  ['/__termtether/metrics', BOX],
+  ['/__termtether/load-strip.js', BOX],
   ['/__termtether/agent-usage.js', BOX],
+  ['/__termtether/parts', BOX],
   ['/__termtether/vapidPublicKey', BOX],
   ['/__termtether/notify-live', BOX],
   ['/__termtether/windows', BOX],
@@ -125,6 +143,7 @@ export function classify(path) {
   if (typeof path !== 'string' || !path) return null;
   const hit = EXACT.get(path);
   if (hit) return hit;
+  if (PART_ROUTES.has(path)) return BOX;
   for (const [prefix, policy] of PREFIXES) if (path.startsWith(prefix)) return policy;
   return null;
 }
@@ -151,6 +170,7 @@ const POST_ONLY = new Set([
   '/__termtether/collab/channels',
   '/__termtether/collab/close',
   '/__termtether/collab/people',
+  '/__termtether/chat-read',
 ]);
 
 export function methodAllowed(path, method) {
@@ -159,6 +179,7 @@ export function methodAllowed(path, method) {
 }
 
 const OWNER_ONLY = new Set([
+  '/__termtether/chat-read',
   '/__termtether/revoke-all',
   '/__termtether/handles',
   '/__termtether/subscribe',
@@ -170,12 +191,15 @@ const OWNER_ONLY = new Set([
   '/__termtether/notifs',
   '/__termtether/mute',
   '/__termtether/quiet',
-  '/__termtether/usage',
   '/__termtether/agent-cost',
+  '/__termtether/metrics',
   '/__termtether/feedback',
   '/__termtether/automode',
   '/__termtether/mcp/audit',
   '/__termtether/box-mcp',
+  '/__termtether/social',
+  '/__termtether/chat',
+  '/__termtether/parts',
 ]);
 const AI_ROUTES = Object.freeze([
   '/__termtether/say',
@@ -190,6 +214,7 @@ const MANAGER = new Set([
   '/__termtether/quickstart',
   '/__termtether/backup',
   '/__termtether/server-update',
+  '/__termtether/sys-job',
   '/__termtether/autoupdate',
   '/__termtether/status',
   '/__termtether/setup-window',
@@ -199,7 +224,7 @@ const MANAGER = new Set([
 ]);
 for (const p of AI_ROUTES) (CO_OWNER_AI ? MANAGER : OWNER_ONLY).add(p);
 
-export function isOwnerOnly(path) { return OWNER_ONLY.has(path) || MANAGER.has(path); }
+export function isOwnerOnly(path) { return OWNER_ONLY.has(path) || MANAGER.has(path) || PART_ROUTES.has(path); }
 
 export function isManagerRoute(path) { return MANAGER.has(path); }
 

@@ -35,6 +35,9 @@ export async function startSignalClient(box) {
       ws.on('open', () => {
         disarmWatchdog();
         backoff = 1000; console.log(`[termtether/signal] rendezvous connected (${SIGNAL_HOST})`);
+        if (typeof box.onSignalConnect === 'function') {
+          Promise.resolve(box.onSignalConnect()).catch(() => {});
+        }
         hb = setInterval(() => {
           if (cadence.next()) {
             const t = beat.tick();
@@ -52,6 +55,12 @@ export async function startSignalClient(box) {
         const raw = data.toString();
       if (raw === KEEPALIVE_RESPONSE) { beat.onKeepaliveResponse(); return; }
       let m; try { m = JSON.parse(raw); } catch { return; }
+        if (m && (m.t === 'chain-join' || m.t === 'chain-updated')) {
+          if (typeof box.onChainPush === 'function') {
+            try { await box.onChainPush(m); } catch { /* empty */ }
+          }
+          return;
+        }
         if (!m || m.type !== 'offer' || !m.reqId) return;
         try {
           await assertBootstrapPin();

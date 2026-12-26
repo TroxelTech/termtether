@@ -17,10 +17,12 @@ is **verified by `install.sh` before extraction**.
   **Mitigations:** the public repository's release workflow rebuilds `source.tgz` reproducibly and
   attests its provenance, which anyone can check with `gh attestation verify` and compare byte for byte
   with the signed tarball. `scripts/build-agent-source.sh` is reproducible, so a release can also be
-  rebuilt locally from its tag. The one documented difference is the optional prebuilt
-  `container/mobilebar/toolbar.min.js` (with its `toolbar.min.json` sidecar and the minified lazy assets,
-  `toolbar-sheets.min.js`): a tarball that carries it is
-  reproduced with `TT_TOOLBAR_MIN=1 scripts/build-agent-source.sh <out>` after `npm ci --ignore-scripts`.
+  rebuilt locally from its tag. Two parts of a
+  release are compiled, in separate jobs that hold only a read token: the browser UI
+  (`container/mobilebar/*.min.js` and `toolbar.min.json`) and the Linux helper
+  (`container/peercred/`). To reproduce such a tarball, run `npm ci --ignore-scripts`, then
+  `TT_TOOLBAR_MIN=1 TT_PEERCRED=1 scripts/build-agent-source.sh <out>` on Linux. The second flag downloads
+  a zig compiler and checks its sha256 before it runs.
 
 ## Verification behavior (in `install.sh`)
 
@@ -87,8 +89,26 @@ different payload. The document names its tier, carries a monotonic `seq`, and l
   release time, which is the whole point: a pin rotation must not cost an agent release. The second slot is what the tier is **serving** (`--live`), not only the committed previous, so a deploy
   that failed before Pages cannot leave boxes on a set that refuses the live page. A live hash is admitted
   only when a signed artifact already admits it (the committed pin, or the **newest** slot of the tier's
-  current set, verified first — never its older slot, so a served old bootstrap still ages out after two
-  deploys); unknown bytes are never pinned, and a failed fetch falls back to `{new, committed previous}`.
+  current set, verified first, so a served old bootstrap still ages out after two deploys). Its older slot
+  counts only when a deploy of the **same build** is run again: every path's newest hash must be this build's,
+  within 24 hours of that build's first mint (the signed `bridgedAt`, which re-runs copy and boxes ignore). So
+  re-running a failed deploy keeps the page still being served, and minting often cannot extend it. Unknown
+  bytes are never pinned, and a failed fetch falls back to `{new, committed previous}`.
+- **Revoking a page that is still being served.** The page is revoked only once the published set no longer lists
+  its hash. Every deploy mints a set, and the order matters:
+  1. Ship a build that replaces the bad file, with the committed pin as the tools write it. Its set still lists
+     the old page, so that boxes keep working until the deploy lands. Don't remove the old hash from the pin yet:
+     CI's web pin check refuses a pin without the page a tier is serving.
+  2. Once that build is committed (and released, on a tier that deploys release tags), remove the old hash from
+     every path of the committed pin by hand. The tools keep it for a file that doesn't change again.
+  3. Deploy with that pin. If the first deploy landed, the same build is enough. If it failed and the old page is
+     still being served, make it **another** different build: the same one can keep the page for the rest of the
+     24 hours.
+  4. Check that the published set no longer lists the old hash. If it does, deploy the same build again, even if the
+     last deploy landed: a set minted while the old page was still being served can list it, and so can a failed
+     deploy's recovery step. Repeat until a deploy has landed **and** the published set no longer lists the old hash.
+
+  A box that has never accepted a set uses the pin in its agent, so it needs an agent release with the new pin.
 - **Signed** by the release infrastructure, which holds the private key.
 - **Couriered** to boxes on the existing 60-second `/__authz` poll. Infra cannot mint one, cannot edit one
   (any edit breaks the signature) and cannot roll one back (the `seq` is monotonic and persisted on the box).

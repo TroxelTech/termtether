@@ -6,12 +6,26 @@ import { tmuxRun } from './tmux.mjs';
 import { JSON_HEADERS, readJsonBody } from './http-util.mjs';
 import { SEC_HEADERS } from './bundle.mjs';
 import { tmuxConfPath, confPlatform, applySettingsBlock } from './tmux-conf.mjs';
+import { refreshSharedConf } from './tmux-shared-conf.mjs';
 import {
   SCOPE_ACCOUNT, SCOPE_PRODUCT, settingSpec, coerceValue,
   settingsFile, readStore, writeStoreValue, effectiveSettings, tmuxSettingsBody, mcpSettable,
 } from './settings.mjs';
+import { UPLOAD_DIR_KEY, checkUploadDir } from './upload-dir.mjs';
 import { registerRoutes } from './route-registry.mjs';
 import { shellHookOn, setShellHook } from './shell-hook-rc.mjs';
+import { socialOn } from './social-store.mjs';
+import { CHAT_KEYS, CHAT_ENABLED_KEY, chatSwitchChanged } from './chat-switch.mjs';
+import { COLLAB_ENABLED_KEY } from './collab-switch.mjs';
+import { ROLE_OWNER } from './share-role-gate.mjs';
+
+const SOCIAL_GATED = ['sync.enabled', 'sync.people', 'sync.forwards', CHAT_ENABLED_KEY, COLLAB_ENABLED_KEY];
+function socialBlocksSync(key, value) {
+  return SOCIAL_GATED.includes(key) && value === true && !socialOn(CONFIG_DIR);
+}
+function afterWrite(key) {
+  if (CHAT_KEYS.includes(key)) chatSwitchChanged();
+}
 
 const settingsDirs = { configDir: CONFIG_DIR, sharedDir: SHARED_TERM_DIR };
 const settingsStores = () => ({
@@ -28,8 +42,18 @@ function rcRow(r, stores) {
 export const settingsRows = () => {
   const stores = settingsStores();
   return effectiveSettings({ stores, env: process.env, platform: process.platform, ownSocket: TMUX_SOCKET.mode === 'own' })
-    .map((r) => rcRow(r, stores));
+    .map((r) => rcRow(r, stores)).map(folderRow);
 };
+function folderRow(r) {
+  if (r.key !== UPLOAD_DIR_KEY) return r;
+  const c = checkUploadDir(r.value);
+  return c.ok ? r : { ...r, problem: c.error };
+}
+function folderBad(spec, value) {
+  if (spec.key !== UPLOAD_DIR_KEY) return '';
+  const c = checkUploadDir(value, { make: true });
+  return c.ok ? '' : c.error;
+}
 function projectRc(spec, value) {
   const w = setShellHook(!!value, { home: HOME });
   return w.ok ? '' : 'saved, but ' + w.error;
@@ -43,6 +67,7 @@ export function syncTmuxSettings(rows) {
   if (!file) return false;
   let cur = ''; try { cur = readFileSync(file, 'utf8'); } catch (e) { cur = ''; }
   const next = applySettingsBlock(cur, tmuxSettingsBody(rows, { platform: process.platform }));
+  try { refreshSharedConf({ platform: confPlatform(process.platform), home: HOME, conf: next }); } catch (e) { /* empty */ }
   if (next === cur) return true;
   try {
     writeFileSync(file, next);
@@ -112,12 +137,16 @@ export function startMacBootRestore(rows) {
 export function writeSetting(key, raw) {
   const spec = settingSpec(key);
   if (!spec) return { ok: false, error: 'unknown setting' };
+  if (socialBlocksSync(spec.key, raw === true || raw === 'true' || raw === 1)) return { ok: false, error: 'social-off' };
   const before = settingsRows().find((r) => r.key === spec.key);
   if (before && before.locked) return { ok: false, error: `set by the operator (${spec.env})` };
   const c = coerceValue(spec, raw);
   if (!c.ok) return { ok: false, error: c.error };
+  const bad = folderBad(spec, c.value);
+  if (bad) return { ok: false, error: bad };
   const w = writeStoreValue(settingsFile(spec.scope, settingsDirs), spec.key, c.value);
   if (!w.ok) return w;
+  afterWrite(spec.key);
   if (spec.rcProjected) { const e = projectRc(spec, c.value); if (e) return { ok: true, error: e }; }
   if (spec.tmuxOption && !syncTmuxSettings(settingsRows())) return { ok: true, error: 'saved, but ~/.tmux.conf could not be written' };
   return { ok: true };
@@ -128,11 +157,14 @@ export function serveSettings(req, res) {
   const platform = confPlatform(process.platform);
   if (req.method === 'GET') return j(200, { ok: true, platform, settings: settingsRows() });
   if (req.method !== 'POST') return j(405, { ok: false, error: 'POST required' });
-  return readJsonBody(req, (m) => {
+  return readJsonBody(req, res, (m) => {
     const spec = settingSpec(m && m.key);
     if (!spec) return j(400, { ok: false, error: 'unknown setting' });
     if (req._ttMcp === true && (!mcpSettable(spec.key) || (m && m.reset) || !Object.prototype.hasOwnProperty.call(m, 'value'))) {
       return j(403, { ok: false, error: 'this setting cannot be changed through the box MCP' });
+    }
+    if (spec.part && req._ttRole !== ROLE_OWNER) {
+      return j(403, { ok: false, code: 'owner-only', error: 'only the box owner can change this setting' });
     }
     const before = settingsRows().find((r) => r.key === spec.key);
     if (before && before.locked) {
@@ -143,10 +175,14 @@ export function serveSettings(req, res) {
     if (!(m && m.reset)) {
       const c = coerceValue(spec, m && m.value);
       if (!c.ok) return j(400, { ok: false, error: c.error });
+      const bad = folderBad(spec, c.value);
+      if (bad) return j(400, { ok: false, error: bad });
       value = c.value;
     }
+    if (socialBlocksSync(spec.key, (m && m.reset) ? spec.default : value)) return j(403, { ok: false, error: 'social-off' });
     const w = writeStoreValue(settingsFile(spec.scope, settingsDirs), spec.key, (m && m.reset) ? undefined : value);
     if (!w.ok) return j(500, { ok: false, error: w.error });
+    afterWrite(spec.key);
     const rcErr = spec.rcProjected ? projectRc(spec, (m && m.reset) ? false : value) : '';
     const settings = settingsRows();
     const tmuxOk = spec.tmuxOption ? syncTmuxSettings(settings) : true;

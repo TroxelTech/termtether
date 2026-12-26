@@ -1,6 +1,7 @@
 import { openSync, fstatSync, readFileSync, closeSync, lstatSync, mkdirSync, chmodSync, constants as FS } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './http-util.mjs';
+import { withConfigLock } from './config-lock.mjs';
 import { untrustedReason } from './gh-owner-store.mjs';
 import { foldIdentity, foldSubject } from './ident-fold.mjs';
 
@@ -124,15 +125,23 @@ export function readShares(file, { uid = currentUid() } = {}) {
   finally { try { closeSync(fd); } catch { /* empty */ } }
 }
 
-export function writeShares(file, shares, { expectKey } = {}) {
+export function writeShares(file, shares, opts = {}) {
+  const r = saveShares(file, shares, opts);
+  return r.shares || null;
+}
+function saveShares(file, shares, { expectKey } = {}) {
   const doc = { v: 1, shares: cleanEntries({ shares }) };
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const wrote = writeFileAtomic(file, JSON.stringify(doc, null, 2) + '\n', {
-    mode: 0o600, ...(expectKey !== undefined ? { precondition: () => shareFileKey(file) === expectKey } : {}),
-  });
-  if (wrote === false) return null;
-  chmodSync(file, 0o600);
-  return doc.shares;
+  try {
+    return withConfigLock(dirname(file), () => {
+      const wrote = writeFileAtomic(file, JSON.stringify(doc, null, 2) + '\n', {
+        mode: 0o600, ...(expectKey !== undefined ? { precondition: () => shareFileKey(file) === expectKey } : {}),
+      });
+      if (wrote === false) return RACED;
+      chmodSync(file, 0o600);
+      return { shares: doc.shares };
+    });
+  } catch (e) { if (e && e.configLock) return { ok: false, why: e.message }; throw e; }
 }
 const RACED = { ok: false, why: 'the share list changed while saving — look again and retry' };
 
@@ -154,8 +163,9 @@ export function addShare(file, input, { owners = new Set(), now = () => new Date
   const row = applyPatch(base, want.patch || {});
   if (have && sameCaps(have.caps, row.caps) && row.role === have.role) return unchanged();
   const next = have ? cur.shares.map((e) => (e.sub === p.sub ? row : e)) : cur.shares.concat([row]);
-  const shares = writeShares(file, next, { expectKey: cur.key });
-  if (!shares) return RACED;
+  const saved = saveShares(file, next, { expectKey: cur.key });
+  if (!saved.shares) return saved;
+  const { shares } = saved;
   return { ok: true, sub: p.sub, kind: p.kind, role: row.role, added: !have, changed: true, shares };
 }
 
@@ -169,8 +179,9 @@ export function setShareRole(file, input, role) {
   const have = cur.shares.find((e) => e.sub === p.sub);
   if (!have) return { ok: false, why: 'not shared with that identity' };
   if (have.role === r.role) return { ok: true, sub: p.sub, role: r.role, from: have.role, changed: false, shares: cur.shares };
-  const shares = writeShares(file, cur.shares.map((e) => (e.sub === p.sub ? { ...e, role: r.role } : e)), { expectKey: cur.key });
-  if (!shares) return RACED;
+  const saved = saveShares(file, cur.shares.map((e) => (e.sub === p.sub ? { ...e, role: r.role } : e)), { expectKey: cur.key });
+  if (!saved.shares) return saved;
+  const { shares } = saved;
   return { ok: true, sub: p.sub, role: r.role, from: have.role, changed: true, shares };
 }
 
@@ -186,8 +197,9 @@ export function setShareCap(file, input, name, on) {
   const row = applyPatch(have, { [name]: on });
   const nowOn = !!(row.caps && row.caps[name]);
   if (sameCaps(have.caps, row.caps)) return { ok: true, sub: p.sub, cap: name, on: nowOn, changed: false, shares: cur.shares };
-  const shares = writeShares(file, cur.shares.map((e) => (e.sub === p.sub ? row : e)), { expectKey: cur.key });
-  if (!shares) return RACED;
+  const saved = saveShares(file, cur.shares.map((e) => (e.sub === p.sub ? row : e)), { expectKey: cur.key });
+  if (!saved.shares) return saved;
+  const { shares } = saved;
   return { ok: true, sub: p.sub, cap: name, on: nowOn, changed: true, shares };
 }
 
@@ -198,8 +210,9 @@ export function removeShare(file, input) {
   if (cur.refused) return { ok: false, why: `${SHARE_FILE_NAME} ${cur.refused} — remove it by hand` };
   const next = cur.shares.filter((e) => e.sub !== p.sub);
   if (next.length === cur.shares.length) return { ok: true, sub: p.sub, removed: false, shares: cur.shares };
-  const shares = writeShares(file, next, { expectKey: cur.key });
-  if (!shares) return RACED;
+  const saved = saveShares(file, next, { expectKey: cur.key });
+  if (!saved.shares) return saved;
+  const { shares } = saved;
   return { ok: true, sub: p.sub, removed: true, shares };
 }
 

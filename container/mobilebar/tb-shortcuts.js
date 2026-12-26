@@ -47,7 +47,7 @@
   const KEYMAP_VERSION = 2;
   const KEY_ORDER = ['bar', 'list', 'snippets', 'pane', 'file', 'last', 'side'];
   const KEY_LABEL = { bar: 'Toolbar (raise / lower)', list: 'Nav — windows & workspaces', snippets: 'Snippets', pane: 'Pane menu', file: 'File menu', last: 'Last window (across sessions)', side: 'Sidebar (show / hide, desktop)' };
-  function toggleBar() { const bar = document.getElementById('termtetherbar'); if (!bar) return; bar.classList.toggle('collapsed'); if (_tb._reserveBar) _tb._reserveBar(); updateGripBadge(); try { window.__ttSaveBarPref && window.__ttSaveBarPref(); } catch (e) { quiet(e); } }
+  function toggleBar() { const bar = document.getElementById('termtetherbar'); if (!bar) return; bar.classList.toggle('collapsed'); try { const h = window.__ttBarHost; if (h && h.foldHeld) h.foldHeld(bar.classList.contains('collapsed')); } catch (e) { quiet(e); } if (_tb._reserveBar) _tb._reserveBar(); updateGripBadge(); try { window.__ttSaveBarPref && window.__ttSaveBarPref(); } catch (e) { quiet(e); } }
   function toggleSheet(marker, open) { const s = document.getElementById('termtethersheet'); if (s && s.dataset && s.dataset[marker]) { closeSheet(); refocus(); } else open(); }
   const JUMP_RECONCILE_MS = 1500;
   const JUMP_RECONCILE_TRIES = 3;
@@ -62,7 +62,7 @@
     let settled = false;
     const reconcile = (tries) => {
       if (settled) return;
-      getJson('/__termtether/lastws').then((d) => {
+      getJson('/__termtether/lastws' + cidP().replace('&', '?')).then((d) => {
         const s = reconcileJumpWs(seed, (d && d.ws) || '', _tb._myWs, settled);
         if (s) { setMyWs(s); noteSwitch(''); }
       }).catch(() => { if (tries > 1) setTimeout(() => reconcile(tries - 1), JUMP_RECONCILE_MS); });

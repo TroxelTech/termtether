@@ -11,7 +11,8 @@
       SpeechRec, aiFix, clearFix, dictate, kbInset, ownerOnlyEl, quiet, refocus, sendSubmit, stopRec, summonKeyboard,
       toast,
     } = api);
-    return { hintRestorableDraft, pruneStaleDrafts, saveDraft, showCompose, showTalk };
+    setTimeout(() => { const S = window.__ttInputSheet; if (S && typeof S.target === 'function') paneTarget(S.target); }, 0);
+    return { dockCompose, hintRestorableDraft, pruneStaleDrafts, saveDraft, showCompose, showTalk };
   };
 
   const DRAFT_TAB_KEY = 'termtetherTabDraft';
@@ -138,8 +139,22 @@
     composeEv();
   }
   function composeEv() { try { window.dispatchEvent(new Event('tt-compose-mode')); } catch (e) { quiet(e); } }
+  let _tgt = null;
+  function paneTarget(done) {
+    const V = window.__ttVoiceCall, load = V && V.w;
+    if (typeof load !== 'function') return;
+    if (!_tgt) _tgt = load().then((d) => { _tgt = null; return d; }, (e) => { _tgt = null; throw e; });
+    _tgt.then((d) => {
+      let ws = '';
+      try { ws = sessionStorage.getItem('termtetherTabWs') || ''; } catch (e) { quiet(e); }
+      ws = ws || (d && d.current) || '';
+      const w = ((d && d.windows) || []).find((x) => x && x.session === ws && x.active === true);
+      if (w) done(w.run === 'agent' ? 'agent' : 'none');
+    }).catch(quiet);
+  }
   function composeHost(o) {
     return {
+      target: paneTarget,
       restored: !!(o && o.restored), onMode: saveMode,
       keep: document.documentElement.classList.contains('tt-desk'), toast: toast, cid: () => _tb._cid, saveDraft: saveDraft,
       canDictate: () => !!SpeechRec, dictate: dictate, stopRec: stopRec, isRec: () => _tb._recing,
@@ -168,7 +183,65 @@
     return Math.round(h);
   }
   const REFIT_SETTLE_MS = 90;
+  let _dock = null;
+  function dockCompose(o) {
+    const S = window.__ttInputSheet;
+    if (!S || typeof S.docked !== 'function') return null;
+    const sheet = S.docked();
+    let fix = null, send = null, after = null;
+    const go = () => { if (sheet.tray) sheet.tray(false); if (_tb._recing) { after = o.same(); stopRec(); } else o.send(); };
+    const hear = (u, f, b, s) => dictate(u, (t) => { f(t); const ok = after; after = null; if (ok && ok()) o.send(); }, b, s);
+    let ta = null;
+    const wrap = sheet.mount('type', {
+      into: o.into, toast: toast, saveDraft: o.save, same: o.same, voice: o.voice, send: go,
+      canDictate: () => !!SpeechRec, dictate: hear, stopRec: stopRec, isRec: () => _tb._recing,
+      clear: (el) => { el.value = ''; o.save(); clearFix(fix, el); try { el.focus(); } catch (e) { quiet(e); } },
+      wire: (el, ui) => {
+        ta = el;
+        fix = ownerOnlyEl(ui.mk('Fix spelling', 'c7cfix', () => aiFix(el, fix, o.save, o.same())), 'aiFix');
+        send = ui.mk('Send →', 'c7csend', go);
+        ui.bar.appendChild(fix); ui.bar.appendChild(send);
+      },
+    });
+    if (sheet.tile) sheet.tile('Files', 'c7cfiles', 'folder', () => _tb.browseFiles(''), true);
+    const layer = wrap.closest('.ttui');
+    const gone = layer && new MutationObserver(() => { if (layer.hidden) sheet.stop(); keys(); });
+    if (gone) gone.observe(layer, { attributes: true, attributeFilter: ['hidden'] });
+    const root = document.documentElement, vv = window.visualViewport, KB_MIN = 80;
+    let kbUp = false, tall = 0, tallW = 0, armed = false;
+    const keys = () => {
+      const H = window.innerHeight, W = window.innerWidth, a = document.activeElement, mine = wrap.contains(a);
+      tall = W !== tallW || !mine || !armed ? H : Math.max(tall, H); tallW = W;
+      const up = Math.max(kbInset(), vv ? H - vv.height * (vv.scale || 1) : 0, tall - H || 0) > KB_MIN;
+      if (kbUp && !up) { armed = false; if (a === ta && !ta.value) ta.blur(); }
+      kbUp = up;
+      const on = up && wrap.isConnected && !!layer && !layer.hidden && mine;
+      if (root.classList.contains('tt-dockkb') === on) return;
+      root.classList.toggle('tt-dockkb', on);
+      window.dispatchEvent(new Event('tt-kb'));
+    };
+    const soon = () => setTimeout(keys, 0), arm = () => { armed = true; soon(); };
+    const listen = (f) => { wrap[f]('focusin', arm); wrap[f]('pointerdown', arm); wrap[f]('focusout', soon); window[f]('tt-kb', keys); if (vv) vv[f]('resize', keys); };
+    listen('addEventListener');
+    const me = _dock = {
+      ta, send, stop: sheet.stop,
+      tile: (...a) => (sheet.tile ? sheet.tile(...a) : null), tray: (open) => (sheet.tray ? sheet.tray(open) : false),
+      swap: () => { clearFix(fix, ta); sheet.swap(); },
+      open: (mode) => {
+        const l = wrap.closest('.ttui');
+        if (!wrap.isConnected || !l || l.hidden) return false;
+        const up = o.up();
+        if (up !== true) { if (up !== '') toast(up || 'Pick a chat first'); }
+        else if (mode === 'talk' && !SpeechRec) { sheet.setMode('type'); toast('Use the mic on your keyboard'); }
+        else sheet.setMode(mode);
+        return true;
+      },
+      drop: () => { sheet.stop(); if (gone) gone.disconnect(); listen('removeEventListener'); root.classList.remove('tt-dockkb'); if (_dock === me) _dock = null; },
+    };
+    return me;
+  }
   function openInput(mode, o) {
+    if (_dock && _dock.open(mode)) return;
     const sheet = window.__ttInputSheet;
     const existing = document.getElementById('termtethercompose');
     if (existing) { if (sheet && sheet.setMode) sheet.setMode(mode); return; }

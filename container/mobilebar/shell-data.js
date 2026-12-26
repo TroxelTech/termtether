@@ -12,19 +12,51 @@
   function createStore(api) {
     let data = { ok: true, loading: true, windows: null, sessions: [], notifs: [], now: 0, current: '' };
     const subs = [];
-    const emit = (info) => subs.slice().forEach((f) => { try { f(data, info); } catch (e) {} });
+    let pinned = '';
+    const view = () => ((pinned && window.__ttShellModel.markActive(data, pinned)) || { data }).data;
+    const emit = (info) => { const d = view(); subs.slice().forEach((f) => { try { f(d, info); } catch (e) {} }); };
     let inflight = false, again = false, soonT = null, retryT = null, retryMs = 2000, tick = null, wants = 0;
     let missed = false;
+    let failed = null, good = null;
+    const held = () => link.kind === 'wait' && window.__ttShellRetry.isLinkErr(failed);
+    function showFailed() {
+      clearTimeout(retryT);
+      if (held()) { data = Object.assign({}, good || failed, { notifs: data.notifs, loading: false, wait: link.text }); return; }
+      data = Object.assign({}, failed, { notifs: data.notifs, loading: false });
+      retryT = setTimeout(reload, retryMs); retryMs = Math.min(retryMs * 2, 20000);
+    }
+    const link = window.__ttShellRetry.watch(api.onConn, (kind, was, text) => {
+      if (kind === 'up') {
+        if (!was || !(failed || missed || data.wait)) return;
+        if (data.ok) data = Object.assign({}, data, { wait: '' });
+        if (!wants || away()) { missed = true; emit(); return; }
+        missed = false; retryMs = 2000;
+        const busy = inflight;
+        Promise.resolve().then(() => { if (busy || !inflight) reload(); });
+        return;
+      }
+      if (!failed) data = Object.assign({}, data, { wait: text });
+      else if (held() || data.wait) { showFailed(); if (!wants) clearTimeout(retryT); }
+      else return;
+      emit();
+    });
     let gen = 0;
     function reload() {
       if (inflight) { again = true; return Promise.resolve(); }
       inflight = true;
       return Promise.all([api.loadWindows(), api.loadNotifs()]).then(([wl, nd]) => {
-        data = Object.assign({}, wl, { notifs: nd.ok ? nd.notifs : (data.notifs || []), loading: false });
+        const notifs = nd.ok ? nd.notifs : (data.notifs || []);
+        if (wl.ok) {
+          clearTimeout(retryT);
+          data = Object.assign({}, wl, { notifs, loading: false });
+          failed = good = null; retryMs = 2000;
+        } else {
+          if (data.ok && data.windows) good = data;
+          data.notifs = notifs; failed = wl;
+          showFailed();
+        }
         if (nd.ok) api.setBadge(nd.notifs.length);
         if (wl.ok && api.pruneDrafts) api.pruneDrafts(wl.reportedSessions);
-        clearTimeout(retryT);
-        if (!wl.ok) { retryT = setTimeout(reload, retryMs); retryMs = Math.min(retryMs * 2, 20000); } else retryMs = 2000;
         gen++;
         emit();
       }).catch(() => {}).then(() => { inflight = false; if (again) { again = false; reload(); } });
@@ -32,7 +64,7 @@
     const soon = () => { clearTimeout(soonT); soonT = setTimeout(reload, 250); };
     function want(on) {
       wants = Math.max(0, wants + (on ? 1 : -1));
-      if (wants && !tick) tick = setInterval(() => { if (away()) missed = true; else reload(); }, 20000);
+      if (wants && !tick) tick = setInterval(() => { if (away() || link.kind === 'wait') missed = true; else reload(); }, 20000);
       else if (!wants && tick) { clearInterval(tick); tick = null; }
       if (!wants) { clearTimeout(retryT); retryT = null; }
     }
@@ -91,7 +123,8 @@
       if (namesT && watchers.length && !namesOff) { clearTimeout(namesT); namesT = null; namesTick(); }
     });
     return {
-      data: () => data,
+      data: view,
+      pin(t) { if (t !== pinned) { pinned = t; emit({ active: [] }); } },
       watchNames,
       switched,
       reload,

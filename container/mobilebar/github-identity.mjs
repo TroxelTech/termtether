@@ -126,7 +126,8 @@ export function browserGistId({ configDir, ownerFile, boxGist } = {}) {
 }
 
 export function collabGistId({ configDir, ownerFile, boxGist } = {}) {
-  return gistFor(readFeatureState({ configDir, ownerFile, boxGist }), 'collab');
+  const state = readFeatureState({ configDir, ownerFile, boxGist });
+  return state && state.users.length ? (state.gistId || null) : null;
 }
 
 export function githubIdForBox({ configDir, ownerFile } = {}) {

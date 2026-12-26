@@ -75,7 +75,8 @@
     const loadAttempt = () => { try { const n = parseInt(sessionStorage.getItem(ATTEMPT_KEY) || '0', 10); return (n > 0 && n < 1e6) ? n : 0; } catch { return 0; } };
     const saveAttempt = (n) => { try { if (n > 0) sessionStorage.setItem(ATTEMPT_KEY, String(n)); else sessionStorage.removeItem(ATTEMPT_KEY); } catch (e) {} };
     let attempts = loadAttempt();
-    const st = { phase: 'idle', direct: 'idle', relay: 'idle', resume: 'idle', cls: null, title: '', attempt: attempts || 1, marks: {} };
+    let ladder = 0; try { ladder = +(sessionStorage.getItem('termtetherLadder') === '1'); sessionStorage.removeItem('termtetherLadder'); } catch (e) {}
+    const st = { phase: 'idle', direct: 'idle', relay: 'idle', resume: 'idle', cls: null, title: '', attempt: attempts || 1, tries: ladder, marks: {} };
     const prxFromDirect = (d) => (d === 'gathering' || d === 'negotiating' || d === 'identity-ok' || d === 'identity-ok-pinned' || d === 'identity-ok-cached')
       ? 'trying' : (d === 'failed' ? 'failed' : 'idle');
     let frame = 0, card = null, els = null, hidden = true, everUp = false, downSince = 0, retryTimer = null;
@@ -115,8 +116,9 @@
     function outageMs(now) {
       const t = loadLastOk();
       if (!t) return 0;
-      const age = (now || Date.now()) - t;
-      return age >= QUIET_MS ? age : 0;
+      const n = now || Date.now(), age = n - t;
+      if (age < QUIET_MS) return 0;
+      return st.tries > 1 || n - st.t0 >= QUIET_MS ? age : 0;
     }
     function fmtSpan(ms) {
       const m = Math.floor(ms / 60000);
@@ -135,7 +137,7 @@
           : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
       } catch (e) { return '—'; }
     }
-    const reachWords = (ms) => 'not reached for ' + fmtSpan(ms) + ' — the box may be off';
+    const reachWords = (ms) => 'not reached from this browser for ' + fmtSpan(ms) + ' — the box may be off';
     const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
     const subs = [];
     function snapshot() {
@@ -189,7 +191,11 @@
         + '#termtethercard .gsrow .gsa{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;color:#ababab;font-variant-numeric:tabular-nums}'
         + '#termtethercard .gsrow.act .gst,#termtethercard .gsrow.act .gsa{color:#a8c7fa}#termtethercard .gsrow.wait,#termtethercard .gsrow.wait .gsa{color:#8e918f}'
         + '#termtethercard .gsdot{flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:#37393b}#termtethercard .gsrow.ok .gsdot{background:#7fd76b}#termtethercard .gsrow.ok .gsa{color:#e3e3e3}'
-        + '#termtethercard .gsrow.try .gsdot{background:#e0b24d;animation:c7pip 1s ease-in-out infinite}';
+        + '#termtethercard .gsrow.try .gsdot{background:#e0b24d;animation:c7pip 1s ease-in-out infinite}'
+        + '#termtethercard .ttpk{display:none}html.tt-load-compact.tt-load-peek #termtethercard .ttpk{display:flex;justify-content:center}'
+        + '#termtethercard .ttpk button{min-height:44px;padding:11px 22px;border:0;border-radius:999px;font-weight:700;cursor:pointer;font-size:15px}'
+        + '#termtethercard .ttpkback button{background:#a8c7fa;color:#062e6f}#termtethercard .ttpkretry button{background:#282a2c;color:#e3e3e3}'
+        + 'html.tt-load-compact.tt-load-peek #termtethercard{display:flex!important}html.tt-load-compact.tt-load-peek :is(#termtetherbar,#termtetherbar *){visibility:hidden!important}';
       document.head.appendChild(s);
     }
     function build() {
@@ -198,6 +204,7 @@
       css();
       card = document.createElement('div'); card.id = 'termtethercard'; card.style.display = 'none';
       card.innerHTML = '<div class="panel">'
+        + '<div class="ttpk ttpkback"><button type="button" data-tt-part="back-to-chat">&#8249; Back to chat</button></div>'
         + '<div class="wm">&#10217;_ <b>termtether</b></div>'
         + '<div class="bar"><div class="segs" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="leg"><span></span><span class="tot"></span></div></div>'
         + '<div class="stat"></div>'
@@ -209,8 +216,13 @@
         + '<div class="grow" data-c="resume" data-idle="1"><span class="gk">resume</span><span class="gv"><span class="pips"></span><span class="gvt rs"></span></span></div>'
         + '<div class="gdet"></div>'
         + '</div>'
+        + '<div class="ttpk ttpkretry"><button type="button" data-tt-part="retry-now">Retry now</button></div>'
         + '</div>';
       document.body.appendChild(card);
+      try {
+        card.querySelector('[data-tt-part=back-to-chat]').addEventListener('click', () => peek(false));
+        card.querySelector('[data-tt-part=retry-now]').addEventListener('click', () => { try { const r = window.__ttNetRetry || window.__termtetherRetryNow; if (r) r(); } catch (e) {} });
+      } catch (e) {}
       const rows = {}; card.querySelectorAll('.grow[data-c]').forEach((r) => { rows[r.getAttribute('data-c')] = r; const p = r.querySelector('.pips'); for (let i = 0; i < 5; i++) { const d = document.createElement('span'); d.className = 'pip'; p.appendChild(d); } });
       els = { rows, segs: card.querySelectorAll('.segs i'), leg: card.querySelector('.leg span'), tot: card.querySelector('.leg .tot'), stat: card.querySelector('.stat'), det: card.querySelector('.gdet'),
         sub: { direct: card.querySelector('.gsub[data-sub="direct"]'), proxy: card.querySelector('.gsub[data-sub="proxy"]') } };
@@ -349,7 +361,7 @@
       const box = [['handle', handle], ['owner', owner], ['box key', kid]];
       const lastOk = loadLastOk();
       const out = (st.phase === 'connected') ? 0 : outageMs();
-      if (out) box.push(['not reached for', fmtSpan(out)]);
+      if (out) box.push(['not reached here for', fmtSpan(out)]);
       if (lastOk) box.push(['last connected', fmtWhen(lastOk)]);
       const rows = [['Connection', conn], ['Box', box], ['Service', [['signal', sig], ['identity', idh]]]];
       return rows.map((g) => '<div class="ghd">' + esc(g[0]) + '</div>' + g[1].map((r) => '<div class="grow"><span class="gk">' + esc(r[0])
@@ -393,7 +405,7 @@
       }
       window.__termtetherDown = false;
       try { if (window.__termtetherRetryNow && window.__termtetherRetryNow()) { _reloading = false; return; } } catch (e) {}
-      try { location.reload(); } catch (e) { _reloading = false; }
+      try { sessionStorage.setItem('termtetherLadder', '1'); location.reload(); } catch (e) { _reloading = false; }
     }
     const _resume = () => { if (!document.hidden && _pendingReload) reloadWhenVisible(); };
     try {
@@ -404,23 +416,58 @@
 
     const frozen = () => { try { return sessionStorage.getItem('termtetherFreezeCard') === '1'; } catch (e) { return false; } };
     function showCard() { if (!build()) { later(showCard); return; } card.style.display = 'flex'; hidden = false; renderCard(); }
+    const peeking = () => { try { return document.documentElement.classList.contains('tt-load-peek'); } catch (e) { return false; } };
+    const compactNow = () => { try { return document.documentElement.classList.contains('tt-load-compact'); } catch (e) { return false; } };
+    function peek(on) {
+      on = !!on && compactNow();
+      if (on === peeking()) return on;
+      try { document.documentElement.classList.toggle('tt-load-peek', on); } catch (e) {}
+      if (on) {
+        showCard();
+        try { const b = card && card.querySelector('[data-tt-part=back-to-chat]'); if (b) b.focus({ preventScroll: true }); } catch (e) {}
+      }
+      emit();
+      return on;
+    }
     function hideCard() { if (frozen() || st.phase === 'contended' || st.phase === 'netblocked') return; hidden = true; if (card) card.style.display = 'none'; }
+
+    let chat = null, chatT = 0;
+    const chatEnd = () => { clearTimeout(chatT); chat = null; };
+    function chatKeep(on) {
+      if (!on) { if (chat) { clearTimeout(chatT); chatT = setTimeout(chatEnd, 2000); } return false; }
+      const a = document.activeElement;
+      if (!(everUp || window.__ttOffline) || !a || !a.matches || !a.matches('[data-tt-part=compose]')) { chatEnd(); return false; }
+      clearTimeout(chatT); chat = a;
+      return true;
+    }
+    if (document.addEventListener) {
+      document.addEventListener('focusin', (e) => {
+        const t = e.target;
+        if (!chat || t === chat) return;
+        if (t.matches && t.matches('.xterm-helper-textarea') && chat.isConnected) chat.focus({ preventScroll: true }); else chatEnd();
+      }, true);
+      document.addEventListener('pointerdown', (e) => { if (e.target !== chat) chatEnd(); }, true);
+      document.addEventListener('keydown', (e) => { if (e.key === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) chatEnd(); }, true);
+    }
 
     function setConnecting(on) {
       try { window.__ttConnecting = !!on; } catch (e) {}
-      const compact = !!on && everUp;
+      const compact = !!on && (everUp || !!window.__ttOffline);
       try { document.documentElement.classList.toggle('tt-load-compact', compact); } catch (e) {}
       try { document.documentElement.classList.toggle('tt-connecting', !!on && !compact); } catch (e) {}
+      if (!compact && peeking()) peek(false);
       const bar = document.getElementById('termtetherbar');
       if (on) {
         if (bar && !compact) bar.classList.add('collapsed');
-        try { const a = document.activeElement; if (a && a.blur && (!a.closest || !a.closest('#termtethercard'))) a.blur(); } catch (e) {}
+        try { const a = document.activeElement; if (!chatKeep(true) && a && a.blur && (!a.closest || !a.closest('#termtethercard'))) a.blur(); } catch (e) {}
         try { ttKbDownBurst(); } catch (e) {}
-      } else if (bar) {
+      } else chatKeep(false);
+      if (!on && bar) {
         let p = null; try { p = localStorage.getItem('termtetherBarCollapsed'); } catch (e) {}
         const coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
         const collapsed = (p === '1') ? true : (p === '0') ? false : !coarse;
-        bar.classList.toggle('collapsed', collapsed);
+        let held = false; try { const f = _bar().foldHeld; held = typeof f === 'function' && f(collapsed); } catch (e) {}
+        if (!held) bar.classList.toggle('collapsed', collapsed);
       }
       try { if (_reserveBar) _reserveBar(); } catch (e) {}
     }
@@ -430,7 +477,7 @@
       if (st.phase === 'signin' || st.phase === 'trust' || st.phase === 'blocked' || st.phase === 'netblocked') return;
       if (window.__ttParkQuiet) return;
       st.resume = 'idle';
-      attempts += 1; saveAttempt(attempts); st.attempt = attempts;
+      attempts += 1; saveAttempt(attempts); st.attempt = attempts; st.tries++;
       st.phase = 'connecting'; st.direct = 'idle'; st.relay = 'idle'; st.cls = null; startClock(); setConnecting(true); showCard(); emit();
     }
     function step(channel, status) {
@@ -456,8 +503,10 @@
       try { window.__ttTransport = st.cls; } catch (e) {}
       markLive();
       everUp = true; attempts = 0; saveAttempt(0); st.attempt = 1; downSince = 0; try { sessionStorage.setItem('termtetherHadSession', '1'); } catch (e) {} hadSession = true;
+      let wasCompact = false; try { wasCompact = document.documentElement.classList.contains('tt-load-compact'); } catch (e) {}
       setConnecting(false);
       ttKbDownBurst();
+      if (wasCompact) hideCard();
       renderCard(); emit(); setTimeout(hideCard, 550);
     }
     function startClock() { st.t0 = Date.now(); st.tEnd = 0; st.marks = {}; }
@@ -564,7 +613,9 @@
               try { localStorage.setItem(ttAtKey(), d.token); if (d.relayCap) localStorage.setItem(ttRelayKey(), d.relayCap); } catch (_e) {}
               try { w && w.close(); } catch (_e) {}
               const R = window.__ttRelayRemint;
-              const go = () => { try { location.reload(); } catch (_e) {} };
+              const kept = _has('keptFor') ? _K().keptFor(d.token) : null;
+              const back = () => { try { location.reload(); } catch (_e) {} };
+              const go = () => { if (kept) kept.then(back); else back(); };
               if (d.relayCap || !R) go();
               else R.remint({ why: 'signin', idHost: new URL(popupOrigin).host, storeKey: ttRelayKey(), popupError: d.relayCapError }).then(go, go);
             } else {
@@ -581,6 +632,7 @@
       emit();
       function showOverPane() {
         try { document.documentElement.classList.remove('tt-load-compact'); } catch (e) {}
+        try { document.documentElement.classList.remove('tt-load-peek'); } catch (e) {}
         try { document.documentElement.classList.add('tt-connecting'); } catch (e) {}
       }
     }
@@ -661,11 +713,13 @@
       const confirmedOwner = gistChecked && gistOwner;
       btn.textContent = confirmedOwner ? ('Trust ' + gistOwner) : 'Trust this fingerprint';
       btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;padding:11px 22px;border:0;border-radius:999px;background:#a8c7fa;color:#062e6f;font-weight:700;cursor:pointer;font-size:15px';
+      const notSaved = document.createElement('div');
+      notSaved.style.cssText = 'font-size:13px;color:#f1857c;text-align:center;max-width:300px';
       btn.addEventListener('click', () => {
-        try {
-          if (keyId && handle && _has('boxKey')) localStorage.setItem(ttBoxKey(handle), keyId);
-          if (confirmedOwner) rememberOwner(gistOwner, handle);
-        } catch (e) {}
+        let kept = true;
+        if (keyId && handle && _has('boxKey')) try { const k = ttBoxKey(handle); localStorage.setItem(k, keyId); kept = localStorage.getItem(k) === keyId; } catch (e) { kept = false; }
+        if (!kept) { notSaved.textContent = 'This browser did not save your choice: storage for this site is full or blocked. Allow it, then tap again.'; return; }
+        if (confirmedOwner) rememberOwner(gistOwner, handle);
         try { location.reload(); } catch (e) {}
       });
       els.stat.appendChild(title); els.stat.appendChild(msg);
@@ -688,9 +742,11 @@
         els.stat.appendChild(a);
       }
       els.stat.appendChild(btn);
+      els.stat.appendChild(notSaved);
       emit();
       function showOverPane() {
         try { document.documentElement.classList.remove('tt-load-compact'); } catch (e) {}
+        try { document.documentElement.classList.remove('tt-load-peek'); } catch (e) {}
         try { document.documentElement.classList.add('tt-connecting'); } catch (e) {}
       }
     }
@@ -747,6 +803,7 @@
       emit();
       function showOverPane() {
         try { document.documentElement.classList.remove('tt-load-compact'); } catch (e) {}
+        try { document.documentElement.classList.remove('tt-load-peek'); } catch (e) {}
         try { document.documentElement.classList.add('tt-connecting'); } catch (e) {}
       }
     }
@@ -767,7 +824,7 @@
       if (st.phase === 'signin' || st.phase === 'trust' || st.phase === 'blocked' || st.phase === 'contended') return;
       st.phase = 'netblocked'; st.nbUp = null;
       if (!build()) { later(() => networkBlocked(o)); return; }
-      try { document.documentElement.classList.remove('tt-load-compact'); document.documentElement.classList.add('tt-connecting'); } catch (e) {}
+      try { document.documentElement.classList.remove('tt-load-compact'); document.documentElement.classList.remove('tt-load-peek'); document.documentElement.classList.add('tt-connecting'); } catch (e) {}
       card.style.display = 'flex'; hidden = false; rows('none');
       const box = document.createElement('div'), yn = (v) => (v === true ? 1 : v === false ? 0 : '?');
       box.id = 'termtethernetblocked';
@@ -870,7 +927,7 @@
       if (st.phase === 'signin' || st.phase === 'trust' || st.phase === 'blocked' || st.phase === 'contended' || st.phase === 'netblocked') return;
       if (!dead()) { downSince = 0; if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; } }
       else if (!window.__ttParkQuiet && (st.phase === 'connecting' || st.phase === 'reconnecting' || everUp || hadSession)) {
-        if ((everUp || hadSession) && st.phase !== 'reconnecting') { clearSettledRace(); st.phase = 'reconnecting'; startClock(); setConnecting(true); showCard(); }
+        if ((everUp || hadSession) && st.phase !== 'reconnecting') { if (st.phase === 'connected') markLive(); clearSettledRace(); st.phase = 'reconnecting'; startClock(); setConnecting(true); showCard(); }
         if (!downSince) downSince = Date.now();
         st.attempt = Math.max(st.attempt || 1, attempts || 1);
         const stubOwnsPage = !!window.__TT_BOOTSTRAP && !window.__termtetherSock;
@@ -887,7 +944,8 @@
     function subscribe(fn) { if (typeof fn === 'function') { subs.push(fn); try { fn(snapshot()); } catch (e) {} } return () => { const i = subs.indexOf(fn); if (i >= 0) subs.splice(i, 1); }; }
 
     return {
-      mount, unmount, subscribe, begin, step, up, down, stall, unstall, firstByte, signIn, trustBox, gistDown, contended, uncontend, lanHint, qswitch, networkBlocked };
+      mount, unmount, subscribe, peek, peeking, begin, step, up, down, stall, unstall, firstByte, signIn, trustBox, gistDown, contended, uncontend, lanHint, qswitch, networkBlocked };
   })();
   window.__termtetherConn = CONN;
+  try { window.dispatchEvent(new Event('tt-conn-ready')); } catch (e) {}
 })();

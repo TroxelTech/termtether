@@ -174,7 +174,7 @@ export function createTransfers(ctx) {
 
   function pumpFiles(ch) {
     ctx.untimer(ch, 'fpump');
-    if (ch.state !== 'open' || !ch.link) return;
+    if (ch.trustReview || ch.state !== 'open' || !ch.link) return;
     let budget = CHUNKS_PER_TURN;
     let sent = false;
     for (;;) {

@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import './scratch-home.mjs';
 import { SAAS_OIDC } from './mobilebar/saas-oidc-pin.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,7 @@ const BIND_MISS = /the served handle-bind key is not the key in this (\S+) relea
 
 const FAKEBIN = join(root, 'bin');
 mkdirSync(FAKEBIN);
+mkdirSync(join(root, 'no-tmux'));
 for (const b of ['sudo', 'launchctl', 'tmux', 'journalctl', 'loginctl']) writeFileSync(join(FAKEBIN, b), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 writeFileSync(join(FAKEBIN, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 const PRELOAD = join(root, 'mock-fetch.mjs');

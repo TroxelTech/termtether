@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { ttydUpstream, RTC_ON, RELAY_BASE } from './config.mjs';
 import { boxConnectSrc } from './connect-src.mjs';
-import { isTestTierBase } from './test-tier.mjs';
+import { tierPolicy, pageEndpoints } from './tier-policy.mjs';
 import { httpRequestOptions } from './ttyd-upstream.mjs';
 import { attestFromParts, sha256Hex } from './bundle-cache.mjs';
 import { servedToolbarBody } from './toolbar-prebuilt.mjs';
@@ -25,6 +25,7 @@ export const ASSETS = {
   '/__termtether/settings-ui.js': { body: lazyBody('settings-ui.js'), type: 'application/javascript; charset=utf-8', headers: { 'cache-control': 'no-cache' } },
   '/__termtether/feedback-capture.js': { body: lazyBody('feedback-capture.js'), type: 'application/javascript; charset=utf-8', headers: { 'cache-control': 'no-cache' } },
   '/__termtether/agent-usage.js': { body: lazyBody('agent-usage.js'), type: 'application/javascript; charset=utf-8', headers: { 'cache-control': 'no-cache' } },
+  '/__termtether/load-strip.js': { body: lazyBody('load-strip.js'), type: 'application/javascript; charset=utf-8', headers: { 'cache-control': 'no-cache' } },
   '/__termtether/link-mode.js': { body: lazyBody('link-mode.js'), type: 'application/javascript; charset=utf-8', headers: { 'cache-control': 'no-cache' } },
   '/__termtether/manifest.webmanifest': asset('manifest.webmanifest', 'application/manifest+json', { 'cache-control': 'no-store' }),
   '/__termtether/sw.js': (() => { const a = asset('sw.js', 'application/javascript; charset=utf-8', { 'cache-control': 'no-store', 'service-worker-allowed': '/' }); if (a.body) a.body = Buffer.from(bootFlagged(a.body.toString('utf8'), false, 'sw.js'), 'utf8'); return a; })(),
@@ -40,13 +41,16 @@ export const VERSION = sha256Hex(ASSETS['/__termtether/toolbar.js'].body || Buff
 const HANDLE_KEYS_SRC = (() => { try { return readFileSync(fileURLToPath(new URL('./handle-keys.js', import.meta.url)), 'utf8'); } catch (e) { console.error('[termtether] handle-keys.js missing:', e.message); return ''; } })();
 export const CONN_CARD_SRC = (() => { const b = readCard(dir); if (!b) { console.error('[termtether] conn card missing a part of:', CARD_PARTS.join(', ')); return ''; } return b.toString('utf8'); })();
 
+const _pageEndpoints = pageEndpoints(tierPolicy(RELAY_BASE));
+const PAGE_ENDPOINTS = _pageEndpoints ? JSON.stringify(_pageEndpoints).replace(/</g, '\\u003c') : '';
+
 export const INJECT = [
   '<meta name="color-scheme" content="dark">',
   '<style>:root{color-scheme:dark}html,body{background:#0a0c0f;margin:0}</style>',
   '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
   '<link rel="preload" href="/__termtether/fonts/JetBrainsMonoNerdFont-Regular.woff2" as="font" type="font/woff2" crossorigin>',
   (RTC_ON ? '<script>window.__TT_RTC=1</script>' : ''),
-  (isTestTierBase(RELAY_BASE) ? '<script>window.__TT_TEST_TIER=1</script>' : ''),
+  (PAGE_ENDPOINTS ? `<script>window.__TT_ENDPOINTS=${PAGE_ENDPOINTS}</script>` : ''),
   `<script>${HANDLE_KEYS_SRC}</script>`,
   `<script>${CONN_CARD_SRC}</script>`,
   `<script src="/__termtether/toolbar.js?v=${VERSION}"></script>`,

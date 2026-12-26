@@ -1,22 +1,28 @@
 # TermTether for Windows (WSL2): the keep-alive Scheduled Task.
 #
 # WSL stops its VM, and the TermTether box inside it, once no wsl.exe client is attached. This module keeps
-# one attached: a Scheduled Task \TermTether\KeepAlive-<distro> runs a hidden PowerShell loop that starts
+# one attached: a Scheduled Task \TermTether\KeepAlive-<distro>-<SID> runs a hidden PowerShell loop that starts
 #     <System32>\wsl.exe -d <distro> --exec /bin/sleep infinity
-# and, about a minute after that wsl.exe exits, starts it again. The loop writes wsl.exe's exit code to
-# a file under the task user's TermTether state folder (the -UserId profile, not the account that
-# registered the task). The boot health check reads that same file, so an S4U
-# wsl.exe that exits while the loop is still running is a failed boot and the task falls back to logon.
+# and, about a minute after that wsl.exe exits, starts it again. One exception: a start-at-boot task whose first
+# wsl.exe exits within 30 seconds ends, and the trigger's one-minute repetition starts the task again.
 # It starts at logon (and, with -AtBoot, at startup). The task holds no secrets: no ticket, no token, no password.
+#
+# Task names are shared by every Windows user on the PC, and two users can both have a distro called Ubuntu. So the
+# name ends with the SID of the user it runs as, and nothing here replaces or removes a task that runs as someone else.
+#
+# SAFETY: install.ps1's admin window runs these functions elevated. They talk only to Task Scheduler and must never
+# read, write or delete a file: the user's folders can be redirected with a junction by a program that has no admin
+# rights. Cleaning up files is install.ps1's job, without admin.
 #
 # Functions only, no side effects when loaded: install.ps1 carries a generated copy of this file
 # (scripts/embed-keepalive.mjs) and the tests dot-source it.
 # Works on Windows PowerShell 5.1 and PowerShell 7.
 #
-#   Get-TtTaskName <distro>            the task's full path; ONE rule, shared with `termtether doctor`
+#   Get-TtTaskName <distro> <sid>      the task's full path; ONE rule, shared with `termtether doctor`
 #   New-TtKeepAliveDefinition ...      pure: the task as plain data (action, triggers, principal, settings)
 #   Register-TtKeepAlive ...           register (idempotent, replaces an existing one) and start it
-#   Unregister-TtKeepAlive <distro>    remove it (no error when it is not there)
+#   Unregister-TtKeepAlive ...         remove it (no error when it is not there)
+#   Invoke-TtBootChild ...             what install.ps1's admin window runs for the start-at-boot task
 
 # Every task this module makes lives in this Task Scheduler folder.
 function Get-TtTaskFolder { return '\TermTether\' }
@@ -56,63 +62,42 @@ function Join-TtWinPath {
     return $Dir + '\' + $Name
 }
 
-# True when -UserId is a different account from this process. Unknown here (no Windows identity)
-# stays false, so a test user is not treated as someone else.
-function Test-TtOtherAccount {
-    param([AllowEmptyString()][string]$UserId)
-    if (-not $UserId) { return $false }
-    try { $me = Get-TtCurrentUserId } catch { return $false }
-    return ($UserId -ne $me)
-}
-
-# ProfileImagePath for a Windows account: NTAccount, then SID, then the profile list.
-# Empty when the account or the key cannot be read. Administrators can read another user's key.
-function Get-TtProfileImagePath {
-    param([Parameter(Mandatory)][string]$UserId)
-    try {
-        $acc = New-Object System.Security.Principal.NTAccount($UserId)
-        $sid = $acc.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid
-        return [string](Get-ItemProperty -LiteralPath $key -Name ProfileImagePath -ErrorAction Stop).ProfileImagePath
-    } catch { return '' }
-}
-
-# LocalAppData for the account the task runs as. The registering process may be a different admin
-# (over-the-shoulder elevation). The S4U task writes the exit file here, and that admin reads it.
-function Get-TtUserLocalAppData {
-    param([AllowEmptyString()][string]$UserId)
-    if (Test-TtOtherAccount $UserId) {
-        $profile = Get-TtProfileImagePath $UserId
-        if (-not $profile) { return '' }
-        return (Join-TtWinPath (Join-TtWinPath $profile 'AppData') 'Local')
-    }
-    return [Environment]::GetFolderPath('LocalApplicationData')
-}
-
-# Exit-code file for one distro. The loop writes it when wsl.exe returns. Wait-TtTaskRunning reads it.
-# No $env: here: the launch text embeds the path this returns, and that text is scanned for secrets.
-function Get-TtKeepAliveMarkerPath {
-    param([AllowEmptyString()][string]$Distro, [AllowEmptyString()][string]$UserId)
-    $local = Get-TtUserLocalAppData $UserId
-    if (-not $local) { return '' }
-    $safe = ([regex]::Replace([string]$Distro, '[^A-Za-z0-9._-]', ''))
-    if (-not $safe) { $safe = 'distro' }
-    $name = 'keepalive-' + $safe + '.exit'
-    if (Test-TtOtherAccount $UserId) { return (Join-TtWinPath (Join-TtWinPath $local 'TermTether') $name) }
-    return (Join-Path (Join-Path $local 'TermTether') $name)
-}
-
-# The keep-alive task's full name for a distro: \TermTether\KeepAlive-<distro>, or '' when nothing usable is
-# left of the name. It drops what Task Scheduler rejects in a task name (\ / : * ? " < > | and control
-# characters), then trims. `termtether doctor` (ttWslTaskName in container/mobilebar/wsl-doctor.mjs) uses
-# the same rule to find the task, and a test checks both against one table of names.
+# The keep-alive task's full name for one user's distro: \TermTether\KeepAlive-<distro>-<SID>, or '' when nothing
+# usable is left of the name or the SID is not one. It drops what Task Scheduler rejects in a task name
+# (\ / : * ? " < > | and control characters), then trims. `termtether doctor` (ttWslTaskName in
+# container/mobilebar/wsl-doctor.mjs) uses the same rule to find the task, and a test checks both against one
+# table of names.
 function Get-TtTaskName {
   [CmdletBinding()]
-  param([AllowEmptyString()][AllowNull()][string]$Distro)
+  param([AllowEmptyString()][AllowNull()][string]$Distro, [AllowEmptyString()][AllowNull()][string]$Sid)
   $invalid = '[\\/:*?"<>|\x00-\x1F\x7F]'
   $clean = ([regex]::Replace([string]$Distro, $invalid, '')).Trim()
-  if ($clean -eq '') { return '' }
-  return (Get-TtTaskFolder) + 'KeepAlive-' + $clean
+  if ($clean -eq '' -or $Sid -cnotmatch '^S-1-[0-9]+(-[0-9]+)+\z') { return '' }
+  return (Get-TtTaskFolder) + 'KeepAlive-' + $clean + '-' + $Sid
+}
+
+function Get-TtCurrentSid { return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+
+# The SID of the account a Scheduled Task runs as, or '' when it cannot be read. From the task's XML: the
+# UserId that Get-ScheduledTask shows can be a bare name, which a local and a domain account may share.
+function Get-TtTaskSid {
+  param($Task)
+  try {
+    $id = [string]([xml](Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction Stop)).Task.Principals.Principal.UserId
+    if ($id -match '^S-1-[0-9-]+$') { return $id }
+    if (-not $id) { return '' }
+    return (New-Object System.Security.Principal.NTAccount($id)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+  } catch { return '' }
+}
+
+# True when a task with this user's name for -Distro exists but runs as another account, or its account cannot be
+# read. Such a task is never replaced, stopped or removed.
+function Test-TtForeignTask {
+  param([Parameter(Mandatory)][string]$Distro, [Parameter(Mandatory)][string]$Sid)
+  $leaf = (Get-TtTaskName $Distro $Sid).Substring((Get-TtTaskFolder).Length)
+  $t = Get-ScheduledTask -TaskName $leaf -TaskPath (Get-TtTaskFolder) -ErrorAction SilentlyContinue
+  if (-not $t) { return $false }
+  return ((Get-TtTaskSid $t) -ne $Sid)
 }
 
 # One argument for a Windows command line, quoted so CommandLineToArgvW (which wsl.exe uses) gives it back
@@ -153,45 +138,45 @@ function Assert-TtNoSecret {
   }
 }
 
+# ---- BEGIN install/wsl-task.ps1 (generated by scripts/embed-keepalive.mjs; edit that file, not this block) ----
+# The loop the keep-alive task runs: install/wsl-task.ps1 as one line (hack audit S12).
+function Get-TtKeepAliveLoop { return 'param([Parameter(Mandatory)][string]$Wsl, [Parameter(Mandatory)][string]$Distro, [int]$FirstRunSeconds = 0); $up = [System.Diagnostics.Stopwatch]::StartNew(); while ($true) { & $Wsl -d $Distro --exec /bin/sleep infinity; $code = $LASTEXITCODE; if ($up.Elapsed.TotalSeconds -lt $FirstRunSeconds) { exit $code; }; Start-Sleep -Seconds 60; }' }
+# ---- END install/wsl-task.ps1 ----
+
 # The task action. wsl.exe exits 0 (Interactive) or 1 (S4U) after `wsl --shutdown` / `wsl --terminate`.
 # RestartCount does not treat exit 0 as a failure, and a trigger's repetition stays unarmed until that
 # trigger itself has fired, so Start-ScheduledTask does not start the repetition. The action is therefore
-# a loop: the task stays running, and wsl.exe is started again 60 seconds after it exits.
+# a loop: the task stays running, and wsl.exe is started again 60 seconds after it exits. The loop is
+# install/wsl-task.ps1 (Get-TtKeepAliveLoop above), run as `-Command "& { <loop> } -Wsl ... -Distro ..."`;
+# that file says why -Command and not -File (the execution policy a Group Policy can enforce).
 # -Headless wraps it in `conhost.exe --headless` so an Interactive logon shows no window. S4U has no
 # desktop and runs powershell.exe directly.
 function Get-TtKeepAliveLaunch {
-  param([Parameter(Mandatory)][string]$Distro, [AllowEmptyString()][string]$UserId, [bool]$Headless)
+  param([Parameter(Mandatory)][string]$Distro, [bool]$Headless, [int]$FirstRunSeconds = 0)
   # PowerShell treats U+2018/U+2019 as quotes, and 5.1 mangles an embedded " on the way to wsl.exe.
   # Names outside this set never get embedded. \z, not $, so a trailing newline is refused too.
   # install.ps1 also checks before it calls in.
   if ($Distro -notmatch '^[A-Za-z0-9._-]+\z') { throw "keep-alive task: '$Distro' is not a usable distro name" }
-  $quoted = "'" + ($Distro.Replace("'", "''")) + "'"
-  $lb = [char]123
-  $rb = [char]125
+  # PowerShell ends a single-quoted string at ' and also at the typographic quotes U+2018-U+201B, so a path with
+  # one of those must have it doubled too, or the rest of it runs as code.
+  $quote = { param($v) "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent([string]$v) + "'" }
   $wsl = Join-TtWinPath (Get-TtTaskSystemDir) 'wsl.exe'
   $ps = Join-TtWinPath (Get-TtTaskSystemDir) 'WindowsPowerShell\v1.0\powershell.exe'
-  $wslQ = "'" + ($wsl.Replace("'", "''")) + "'"
-  $marker = Get-TtKeepAliveMarkerPath -Distro $Distro -UserId $UserId
-  $tail = 'Start-Sleep -Seconds 60 '
-  if ($marker) {
-    $markerQ = "'" + ($marker.Replace("'", "''")) + "'"
-    # The exit code is written only after wsl.exe returns. A sleep that stays up writes nothing.
-    $tail = '$md = Split-Path -Parent ' + $markerQ + '; if (-not (Test-Path -LiteralPath $md)) ' + $lb + ' New-Item -ItemType Directory -Path $md -Force | Out-Null ' + $rb + '; Set-Content -LiteralPath ' + $markerQ + ' -Value $LASTEXITCODE; Start-Sleep -Seconds 60 '
-  }
-  $loop = 'while ($true) ' + $lb + ' & ' + $wslQ + ' -d ' + $quoted + ' --exec /bin/sleep infinity; ' + $tail + $rb
-  $psArg = '-NoProfile -WindowStyle Hidden -Command ' + (ConvertTo-TtWinArg $loop)
-  $markerOut = [string]$marker
+  $command = '& { ' + (Get-TtKeepAliveLoop) + ' } -Wsl ' + (& $quote $wsl) + ' -Distro ' + (& $quote $Distro)
+  if ($FirstRunSeconds -gt 0) { $command += ' -FirstRunSeconds ' + $FirstRunSeconds }
+  $psArg = '-NoProfile -WindowStyle Hidden -Command ' + (ConvertTo-TtWinArg $command)
   if ($Headless) {
     $conhost = Join-TtWinPath (Get-TtTaskSystemDir) 'conhost.exe'
-    return [pscustomobject]@{ Execute = $conhost; Argument = '--headless ' + (ConvertTo-TtWinArg $ps) + ' ' + $psArg; MarkerPath = $markerOut }
+    return [pscustomobject]@{ Execute = $conhost; Argument = '--headless ' + (ConvertTo-TtWinArg $ps) + ' ' + $psArg }
   }
-  return [pscustomobject]@{ Execute = $ps; Argument = $psArg; MarkerPath = $markerOut }
+  return [pscustomobject]@{ Execute = $ps; Argument = $psArg }
 }
 
 # Pure: the task as plain data, so it can be checked without Windows. Register-TtKeepAlive turns it into
 # ScheduledTasks objects.
 #   -Distro    the distro the user chose, used verbatim in the action (never another distro)
 #   -UserId    DOMAIN\user the task runs as and whose logon starts it
+#   -Sid       that same user's SID, which ends the task's name
 #   -AtBoot    also start at boot, "whether the user is logged on or not" (logon type S4U, no stored
 #              password; registering it needs admin)
 #   -NoHeadless  run wsl.exe directly instead of through `conhost.exe --headless` (a fallback in case the
@@ -201,17 +186,20 @@ function New-TtKeepAliveDefinition {
   param(
     [Parameter(Mandatory)][string]$Distro,
     [Parameter(Mandatory)][string]$UserId,
+    [Parameter(Mandatory)][string]$Sid,
     [switch]$AtBoot,
     [switch]$NoHeadless
   )
-  $name = Get-TtTaskName $Distro
+  if ($Sid -cnotmatch '^S-1-[0-9]+(-[0-9]+)+\z') { throw 'keep-alive task: not a Windows account id' }
+  $name = Get-TtTaskName $Distro $Sid
   if ($name -eq '') { throw "keep-alive task: '$Distro' is not a usable distro name" }
   # Secret check before the character set, so a value that is also an illegal name still reports the secret.
   Assert-TtNoSecret @($Distro, $UserId)
   if ($Distro -notmatch '^[A-Za-z0-9._-]+\z') { throw "keep-alive task: '$Distro' is not a usable distro name" }
   # S4U runs without a desktop, so no window can show; Interactive needs the headless console wrapper.
   $headless = (-not $AtBoot) -and (-not $NoHeadless)
-  $launch = Get-TtKeepAliveLaunch -Distro $Distro -UserId $UserId -Headless ([bool]$headless)
+  # At boot: a first wsl.exe that exits within 30 seconds ends the task, which is what Wait-TtTaskRunning looks for.
+  $launch = Get-TtKeepAliveLaunch -Distro $Distro -Headless ([bool]$headless) -FirstRunSeconds $(if ($AtBoot) { 30 } else { 0 })
   $execute = $launch.Execute
   $arguments = $launch.Argument
   Assert-TtNoSecret @($Distro, $execute, $arguments, $UserId)
@@ -247,7 +235,6 @@ function New-TtKeepAliveDefinition {
       StartWhenAvailable = $true
     }
     Description = "Keeps WSL running for TermTether in '$Distro' (runs: wsl.exe -d <distro> --exec /bin/sleep infinity). Remove with install.ps1 -Uninstall."
-    MarkerPath = [string]$launch.MarkerPath
   }
 }
 
@@ -306,9 +293,6 @@ function Install-TtKeepAliveTask {
   Register-ScheduledTask -TaskName $Definition.TaskLeaf -TaskPath $Definition.TaskPath -Action $p.Action `
     -Trigger $p.Triggers -Principal $p.Principal -Settings $p.Settings -Description $Definition.Description `
     -Force -ErrorAction Stop | Out-Null
-  # The old loop can still write the exit file while its wsl.exe is stopping. Delete that file after
-  # the stop and before Start, so the boot check does not treat the old exit as this start's.
-  if ($Definition.MarkerPath) { Remove-Item -LiteralPath $Definition.MarkerPath -Force -ErrorAction SilentlyContinue }
   Start-ScheduledTask -TaskName $Definition.TaskLeaf -TaskPath $Definition.TaskPath -ErrorAction Stop
 }
 
@@ -317,63 +301,64 @@ function Install-TtKeepAliveTask {
 # Notices use install.sh's TT_PRE_NOTICES classes (action, note, info); the caller writes them out.
 # With -AtBoot (call it from an elevated process): if the S4U task cannot be registered or does not stay
 # running after its first start, the task is registered logon-only instead and a notice says so.
+# -StartCheckSeconds (only with -AtBoot) must be longer than the task's -FirstRunSeconds, plus PowerShell's own start:
+# a task that ends after this check stays dead until the next logon or restart.
+# -NoFallback: do not register the logon-only task then. Mode is 'None' and Reason says why ('Exited', 'Refused').
+# install.ps1's admin window uses it, so the logon-only task is always the user's own, registered
+# without admin, and a later repair or uninstall can change it without admin too.
 # Errors registering the logon-only task are thrown: without it the box goes offline with the last window.
-# -UserId defaults to the current user. From an elevated child, pass the user the non-elevated parent ran
-# as: over-the-shoulder elevation runs the child as a different (admin) account.
+# A task with that name that runs as another account is left alone: that throws before anything is changed.
+# -UserId and -Sid (one user, always both) default to the current user. From an elevated child, pass the user the
+# non-elevated parent ran as: over-the-shoulder elevation runs the child as a different (admin) account.
 function Register-TtKeepAlive {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][string]$Distro,
     [string]$UserId,
+    [string]$Sid,
     [switch]$AtBoot,
+    [switch]$NoFallback,
     [switch]$NoHeadless,
-    [int]$StartCheckSeconds = 10
+    [int]$StartCheckSeconds = 40
   )
-  if (-not $UserId) { $UserId = Get-TtCurrentUserId }
+  if (-not $UserId -and -not $Sid) { $UserId = Get-TtCurrentUserId; $Sid = Get-TtCurrentSid }
+  $def = New-TtKeepAliveDefinition -Distro $Distro -UserId $UserId -Sid $Sid -AtBoot:$AtBoot -NoHeadless:$NoHeadless
+  if (Test-TtForeignTask -Distro $Distro -Sid $Sid) { throw 'a task with this name belongs to another Windows account' }
   $notices = @()
   if ($AtBoot) {
-    $def = New-TtKeepAliveDefinition -Distro $Distro -UserId $UserId -AtBoot -NoHeadless:$NoHeadless
     $why = $null
-    # No shared exit file means the boot check would be looking at the wrong profile, or at none.
-    if (-not $def.MarkerPath -and (Test-TtOtherAccount $UserId)) {
-      $why = 'the boot check cannot see that account''s profile'
-    } else {
-      try {
-        Install-TtKeepAliveTask $def
-        if (-not (Wait-TtTaskRunning -Definition $def -SettleSeconds $StartCheckSeconds)) { $why = 'it did not keep running after its first start' }
-      } catch {
-        $why = 'Windows refused it (' + $_.Exception.Message + ')'
-      }
+    $reason = ''
+    try {
+      Install-TtKeepAliveTask $def
+      if (-not (Wait-TtTaskRunning -Definition $def -SettleSeconds $StartCheckSeconds)) { $why = 'it did not keep running after its first start'; $reason = 'Exited' }
+    } catch {
+      $why = 'Windows refused it (' + $_.Exception.Message + ')'
+      $reason = 'Refused'
     }
     if (-not $why) { return [pscustomobject]@{ TaskName = $def.TaskName; Mode = 'AtBoot'; Notices = $notices } }
-    try { Unregister-ScheduledTask -TaskName $def.TaskLeaf -TaskPath $def.TaskPath -Confirm:$false -ErrorAction Stop } catch { }
+    try { Unregister-ScheduledTask -TaskName $def.TaskLeaf -TaskPath $def.TaskPath -Confirm:$false -ErrorAction Stop } catch { Write-Verbose ('no task registered yet: nothing to unregister: ' + $_) }
+    if ($NoFallback) { return [pscustomobject]@{ TaskName = $def.TaskName; Mode = 'None'; Reason = $reason; Notices = $notices } }
     $notices += [pscustomobject]@{
       Class = 'note'
       Text = "The keep-alive task could not run at boot ($why), so it starts when you log on instead. The box is offline until you log on to Windows."
       Fix = ''
     }
+    $def = New-TtKeepAliveDefinition -Distro $Distro -UserId $UserId -Sid $Sid -NoHeadless:$NoHeadless
   }
-  $def = New-TtKeepAliveDefinition -Distro $Distro -UserId $UserId -NoHeadless:$NoHeadless
   Install-TtKeepAliveTask $def
   return [pscustomobject]@{ TaskName = $def.TaskName; Mode = 'AtLogOn'; Notices = $notices }
 }
 
 # True when the task started from -Definition is still running at the end of a settle window: Running at
 # every check for -SettleSeconds (one check a second), registered with the definition's logon type, and
-# its last result still "currently running" (0x41301) rather than an exit code. The action is a loop, so
-# the task stays Running after wsl.exe exits. The loop writes that exit code to MarkerPath; a file there
-# means the child already exited. A missing path or a missing file means the child is still up. Up to
+# its last result still "currently running" (0x41301) rather than an exit code. A boot task ends when its first
+# wsl.exe exits early (-FirstRunSeconds in install/wsl-task.ps1), so it is then no longer Running. Up to
 # -StartSeconds are allowed for the task to start.
 function Wait-TtTaskRunning {
   param([Parameter(Mandatory)]$Definition, [int]$SettleSeconds = 10, [int]$StartSeconds = 5)
   $leaf = $Definition.TaskLeaf
   $path = $Definition.TaskPath
   $want = [string]$Definition.Principal.LogonType
-  $childExited = {
-    $m = [string]$Definition.MarkerPath
-    if (-not $m) { return $false }
-    return (Test-Path -LiteralPath $m)
-  }
   $state = {
     $t = Get-ScheduledTask -TaskName $leaf -TaskPath $path -ErrorAction SilentlyContinue
     if (-not $t) { return 'missing' }
@@ -390,28 +375,63 @@ function Wait-TtTaskRunning {
     $s = & $state
   }
   if ($s -ne 'Running') { return $false }
-  if (& $childExited) { return $false }
-  # It must stay running for the whole window, and wsl.exe must not have exited under it.
+  # It must stay running for the whole window.
   for ($i = 0; $i -lt [math]::Max(1, $SettleSeconds); $i++) {
     Start-Sleep -Seconds 1
     if ((& $state) -ne 'Running') { return $false }
-    if (& $childExited) { return $false }
   }
   $info = Get-ScheduledTaskInfo -TaskName $leaf -TaskPath $path -ErrorAction SilentlyContinue
-  if (& $childExited) { return $false }
   return [bool]($info -and [int64]$info.LastTaskResult -eq 0x41301)
 }
 
-# Remove the keep-alive task for -Distro. Returns $true when it removed one, $false when there was none.
+# Remove the keep-alive task of the user with -Sid for -Distro. Returns $true when it removed one, $false when there
+# was none. Throws, with nothing changed, when the task runs as another account.
 function Unregister-TtKeepAlive {
   [CmdletBinding()]
-  param([Parameter(Mandatory)][string]$Distro)
-  $name = Get-TtTaskName $Distro
+  param([Parameter(Mandatory)][string]$Distro, [Parameter(Mandatory)][string]$Sid)
+  $name = Get-TtTaskName $Distro $Sid
   if ($name -eq '') { return $false }
   $leaf = $name.Substring((Get-TtTaskFolder).Length)
   $t = Get-ScheduledTask -TaskName $leaf -TaskPath (Get-TtTaskFolder) -ErrorAction SilentlyContinue
   if (-not $t) { return $false }
-  try { Stop-ScheduledTask -TaskName $leaf -TaskPath (Get-TtTaskFolder) -ErrorAction SilentlyContinue } catch { }
+  if (Test-TtForeignTask -Distro $Distro -Sid $Sid) { throw 'it belongs to another Windows account' }
+  try { Stop-ScheduledTask -TaskName $leaf -TaskPath (Get-TtTaskFolder) -ErrorAction SilentlyContinue } catch { Write-Verbose ('no task to stop: ' + $_) }
   Unregister-ScheduledTask -TaskName $leaf -TaskPath (Get-TtTaskFolder) -Confirm:$false -ErrorAction Stop
   return $true
+}
+
+# The account name for a SID ('DOMAIN\user'). Throws when Windows cannot resolve it.
+function Get-TtUserIdFromSid {
+  param([Parameter(Mandatory)][string]$Sid)
+  return (New-Object System.Security.Principal.SecurityIdentifier $Sid).Translate([System.Security.Principal.NTAccount]).Value
+}
+
+# Runs in install.ps1's admin window, and only there: registers (or removes) the start-at-boot task of the user
+# with -Sid, who is not always the account that answered the admin prompt. Returns that window's exit code:
+#   0   done
+#   11  not registered: the task did not keep running after its first start
+#   12  not registered: Windows refused it
+#   13  the task could not be removed, so it is still there
+#   14  the user could not be looked up; nothing was changed
+#   15  a task with this name runs as another account, or its account cannot be read; nothing was changed
+# After 11 and 12 no task with this name is left, so the caller can register the logon-only one.
+# The values are checked here again: Task Scheduler's cmdlets take wildcards in a name.
+function Invoke-TtBootChild {
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'tells the person at the admin window what it waits for; the output is the exit code')]
+  param(
+    [Parameter(Mandatory)][ValidateSet('Register', 'Remove')][string]$Action,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z')][string]$Distro,
+    [Parameter(Mandatory)][ValidatePattern('^S-1-[0-9]+(-[0-9]+)+\z')][string]$Sid
+  )
+  if (Test-TtForeignTask -Distro $Distro -Sid $Sid) { return 15 }
+  if ($Action -eq 'Register') {
+    try { $user = Get-TtUserIdFromSid -Sid $Sid } catch { return 14 }
+    [Console]::WriteLine('TermTether is checking that your box keeps running. This takes up to a minute, then this window closes by itself.')
+    $r = Register-TtKeepAlive -Distro $Distro -UserId $user -Sid $Sid -AtBoot -NoFallback
+    if ($r.Mode -eq 'AtBoot') { return 0 }
+  }
+  try { [void](Unregister-TtKeepAlive -Distro $Distro -Sid $Sid) } catch { return 13 }
+  if ($Action -eq 'Remove') { return 0 }
+  if ($r.Reason -eq 'Exited') { return 11 }
+  return 12
 }

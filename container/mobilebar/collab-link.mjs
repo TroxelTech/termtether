@@ -11,6 +11,9 @@ export const DISCONNECT_GRACE_MS = 10_000;
 export const PEER_MAX_MESSAGE = 64 * 1024;
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 const MAX_CANDIDATES = 64;
+const CHAIN_ID_RE = /^[A-Za-z0-9_-]{43}$/;
+const REFUSED_BODY_MAX = 64;
+const REFUSED_BODY_MS = 2_000;
 
 export const isRvId = (s) => typeof s === 'string' && /^[A-Za-z0-9_-]{22}$/.test(s) && Buffer.from(s, 'base64url').length === 16;
 export const newRvId = (randomBytes) => Buffer.from(randomBytes(16)).toString('base64url');
@@ -20,10 +23,11 @@ export function retryAfterS(v) {
   return Number.isSafeInteger(n) && n > 0 ? Math.min(n, 3600) : null;
 }
 
-export function rvUrl(host, { handle, peer, person, role, ttl, lane = null }) {
-  const q = person != null ? new URLSearchParams({ handle, person: String(person), role }) : new URLSearchParams({ handle, peer, role });
+export function rvUrl(host, { handle, peer, person, chain = null, role, ttl, lane = null }) {
+  const q = chain != null ? new URLSearchParams({ handle, chain, role })
+    : person != null ? new URLSearchParams({ handle, person: String(person), role }) : new URLSearchParams({ handle, peer, role });
   if (role === 'open' && ttl != null) q.set('ttl', String(Math.floor(ttl)));
-  if (lane === 'sync') q.set('lane', 'sync');
+  if (lane === 'sync' || lane === 'chat') q.set('lane', lane);
   return `wss://${host}/rv?${q.toString()}`;
 }
 
@@ -66,12 +70,36 @@ function cleanCandidates(list) {
   return out;
 }
 
+function peerChainLines(body) {
+  const lines = body && Array.isArray(body.lines) ? body.lines : null;
+  if (!lines || lines.length > 4096) return [];
+  let total = 0;
+  for (const line of lines) {
+    if (typeof line !== 'string' || line.length < 1 || /[\r\n]/.test(line)) return [];
+    total += Buffer.byteLength(line, 'utf8');
+    if (total > 1024 * 1024) return [];
+  }
+  return lines;
+}
+
+function shortBody(res, later, cb) {
+  let text = '';
+  let over = false;
+  const end = () => { if (over) return; over = true; cb(text.slice(0, REFUSED_BODY_MAX).trim()); };
+  try { res.setEncoding('utf8'); } catch { /* empty */ }
+  res.on('data', (c) => { text += String(c); if (text.length >= REFUSED_BODY_MAX) end(); });
+  res.on('end', end);
+  res.on('error', end);
+  res.on('close', end);
+  later(REFUSED_BODY_MS, end);
+}
+
 function withApi(ev, api) {
   return Object.defineProperties(ev, Object.getOwnPropertyDescriptors(api));
 }
 
 export function connectLink({
-  host, cred, handle, peer, person = null, role, rid = null, nO = null, ttl = null, caps = false, label = 'collab', lane = null,
+  host, cred, handle, peer, person = null, chain = null, role, rid = null, nO = null, ttl = null, caps = false, label = 'collab', lane = null,
   WS, ndc, randomBytes, setTimer = setTimeout, clearTimer = clearTimeout,
 }) {
   const ev = new EventEmitter();
@@ -84,6 +112,7 @@ export function connectLink({
   let nJ = null;
   let localSdp = null;
   let remoteDtls = null;
+  let peerChain = [];
   let capsIn = null;
   let capsOut = null;
   let capsOpen = false;
@@ -116,7 +145,10 @@ export function connectLink({
   const sendRv = (obj) => { try { ws.send(JSON.stringify(obj)); return true; } catch { return false; } };
 
   if (role !== 'open' && role !== 'join') throw new Error('role');
-  if (person != null) {
+  const byPerson = person != null || chain != null;
+  if (chain != null) {
+    if (!HANDLE_RE.test(handle) || typeof chain !== 'string' || !CHAIN_ID_RE.test(chain) || person != null || lane != null) throw new Error('chain');
+  } else if (person != null) {
     if (!HANDLE_RE.test(handle) || !Number.isSafeInteger(person) || person <= 0) throw new Error('person');
   } else if (!HANDLE_RE.test(handle) || !HANDLE_RE.test(peer) || handle === peer) throw new Error('handle');
   let named = null;
@@ -164,7 +196,7 @@ export function connectLink({
       if (!localDtls || !remoteDtls) { down('no-fingerprint'); return; }
       opened = true;
       cancel(connectTimer);
-      ev.emit('open', { rid, nO, nJ, localDtls, remoteDtls });
+      ev.emit('open', { rid, nO, nJ, localDtls, remoteDtls, peerChain });
     });
     dc.onMessage((m) => {
       if (done) return;
@@ -193,10 +225,11 @@ export function connectLink({
       nO = m.n_o;
       nJ = newRvId(randomBytes);
     }
-    if (person != null) {
+    if (byPerson) {
       if (typeof m.peer !== 'string' || !HANDLE_RE.test(m.peer) || m.peer === handle) { down('rv-protocol'); return; }
       named = m.peer;
     }
+    peerChain = peerChainLines(m.peer_chain);
     ev.emit('paired', { rid, nO, ...(named ? { peer: named } : {}) });
     connectTimer = later(CONNECT_BUDGET_MS, () => down('connect-timeout'));
     try {
@@ -254,16 +287,21 @@ export function connectLink({
   };
 
   try {
-    ws = new WS(rvUrl(host, { handle, peer, person, role, ttl, lane }), { headers: { 'x-tt-cred': cred }, handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
+    ws = new WS(rvUrl(host, { handle, peer, person, chain, role, ttl, lane }), { headers: { 'x-tt-cred': cred }, handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
   } catch {
     queueMicrotask(() => down('dial-failed'));
     return withApi(ev, { send: () => false, close: () => down('closed'), get open() { return false; } });
   }
   ws.on('unexpected-response', (req, res) => {
     const status = res && res.statusCode;
-    try { req.destroy(); } catch { /* empty */ }
-    if (status === 404) finish('nochannel');
-    else finish('refused', Number(status) || 0, retryAfterS(res && res.headers && res.headers['retry-after']));
+    const afterS = retryAfterS(res && res.headers && res.headers['retry-after']);
+    const refused = (body) => {
+      try { req.destroy(); } catch { /* empty */ }
+      finish('refused', Number(status) || 0, afterS, body);
+    };
+    if (status === 404) { try { req.destroy(); } catch { /* empty */ } finish('nochannel'); return; }
+    if (chain == null || (status !== 400 && status !== 403) || !res || typeof res.on !== 'function') { refused(''); return; }
+    shortBody(res, later, refused);
   });
   ws.on('open', () => {
     if (done) { try { ws.close(); } catch { /* empty */ } return; }
@@ -290,9 +328,14 @@ export function connectLink({
       if (!caps || done || !opened || !pc || capsDead || typeof text !== 'string' || text.length > CAPS_FRAME_MAX) return false;
       if (!capsOut) {
         try { capsOut = pc.createDataChannel(CAPS_LABEL, {}); } catch { capsDead = true; return false; }
+        const dead = () => {
+          const first = !capsDead;
+          capsOpen = false; capsDead = true; capsQueue.length = 0;
+          if (first && !done) ev.emit('capsclosed');
+        };
         capsOut.onOpen(() => { capsOpen = true; flushCaps(); });
-        capsOut.onClosed(() => { capsOpen = false; capsDead = true; capsQueue.length = 0; });
-        if (typeof capsOut.onError === 'function') capsOut.onError(() => { capsOpen = false; capsDead = true; capsQueue.length = 0; });
+        capsOut.onClosed(dead);
+        if (typeof capsOut.onError === 'function') capsOut.onError(dead);
       }
       capsQueue.push(text);
       while (capsQueue.length > 4) capsQueue.splice(1, 1);

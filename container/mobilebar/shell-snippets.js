@@ -8,7 +8,7 @@
   function mount(host, ctx) {
     const { h, iconBtn, confirmBtn, clear, icon } = D();
     const api = ctx.api;
-    let snips = [], filter = '', alive = true;
+    let snips = [], filter = '', alive = true, waiting = '';
     host.setTitle('Snippets');
 
     const run = (sn) => { ctx.done(); api.runSnippet(sn.text); };
@@ -41,6 +41,7 @@
       ctx.menu(e.clientX, e.clientY, [
         ['Send', () => run(sn)],
         ['Paste without Enter', () => { ctx.done(); api.pasteText(sn.text); }],
+        null,
         ['Edit…', () => edit(sn, i)],
         ['Move up', i > 0 ? () => post({ op: 'move', i, j: i - 1 }) : () => {}],
         ['Move down', i < snips.length - 1 ? () => post({ op: 'move', i, j: i + 1 }) : () => {}],
@@ -51,7 +52,8 @@
       clear(list);
       const shown = snips.map((sn, i) => [sn, i]).filter(([sn]) => !filter
         || String(sn.label || '').toLowerCase().indexOf(filter) >= 0 || String(sn.text || '').toLowerCase().indexOf(filter) >= 0);
-      if (!snips.length) list.appendChild(h('div', { class: 'ttnote', text: 'No snippets yet — ＋ adds one' }));
+      if (waiting) list.appendChild(R.note(waiting));
+      else if (!snips.length) list.appendChild(h('div', { class: 'ttnote', text: 'No snippets yet — ＋ adds one' }));
       shown.forEach(([sn, i]) => {
         list.appendChild(h('div', {
           class: 'ttrow ttsnip', attrs: { tabindex: '0' }, title: 'Click to send · ' + sn.text,
@@ -71,21 +73,26 @@
       });
     }
     let seq = 0;
-    const retry = window.__ttShellRetry.make({ attempt: () => load(), onConn: api.onConn });
+    const R = window.__ttShellRetry;
+    const retry = R.make({ attempt: () => load(), onConn: api.onConn, onLink: failed });
+    function failed(f) {
+      waiting = f.text;
+      if (f.wait) { if (!R.retext(list, f.text)) paint(); return; }
+      clear(list);
+      list.appendChild(h('div', { class: 'ttnote ttwarn', text: 'Snippets unavailable: ' + f.cause + ' — retrying in ' + f.secs + 's' }));
+      list.appendChild(h('button', { class: 'ttlink', type: 'button', text: '↻ Retry', on: { click: () => retry.retryNow() } }));
+    }
     function load() {
       const my = ++seq;
       return api.snippetsGet().then((d) => {
         if (!alive || my !== seq) return;
         retry.ok();
-        snips = (d && d.snippets) || [];
+        snips = (d && d.snippets) || []; waiting = '';
         api.setSnipList(snips);
         paint();
       }).catch((e) => {
         if (!alive || my !== seq) return;
-        const f = retry.failed(e);
-        clear(list);
-        list.appendChild(h('div', { class: 'ttnote ttwarn', text: 'Snippets unavailable: ' + f.cause + ' — retrying in ' + f.secs + 's' }));
-        list.appendChild(h('button', { class: 'ttlink', type: 'button', text: '↻ Retry', on: { click: () => retry.retryNow() } }));
+        failed(retry.failed(e));
       });
     }
     list.appendChild(h('div', { class: 'ttnote', text: 'Loading…' }));

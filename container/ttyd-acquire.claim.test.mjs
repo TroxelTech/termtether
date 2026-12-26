@@ -18,12 +18,13 @@ function region(src, from, to, name) {
   assert.ok(a >= 0 && b > a, `could not find ${JSON.stringify(from)} .. ${JSON.stringify(to)} in ${name} — update this extractor`);
   return src.slice(a, b);
 }
-const LINUX_FETCH = region(SETUP, '\nsha256_of() {', '\ntmux_kept() {', 'setup.sh');
-const LINUX_ACQ = region(SETUP, '\nttyd_pkg_install() {', '\necho "==> tmux"', 'setup.sh');
+const LINUX_ACQ = region(SETUP, '\ntt_acq_candidates() {', '\necho "==> tmux"', 'setup.sh');
 const MAC_ACQ = region(MAC, '\ntt_acq_candidates() {', '\nSRC_DIR="$(cd "$(dirname "$0")" && pwd)"', 'setup-macos.sh');
 
 const PAYLOAD = '#!/bin/sh\ncase "$1" in --version) echo "ttyd version 1.7.7"; exit 0 ;; --probe) exit 0 ;; esac\nexit 2\n';
 const PAYLOAD_SHA = createHash('sha256').update(PAYLOAD).digest('hex');
+const PAYLOAD_NOSOCK = PAYLOAD.replace('--probe) exit 0', '--probe) exit 1');
+const PAYLOAD_NOSOCK_SHA = createHash('sha256').update(PAYLOAD_NOSOCK).digest('hex');
 
 const exe = (p, body) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, body); chmodSync(p, 0o755); };
 const FAKE_TTYD = '#!/bin/sh\nself="$0"\ncase "$1" in\n  --version) echo "ttyd version $(cat "$self.ver")" ;;\n  --probe) [ "$(cat "$self.probe" 2>/dev/null)" = ok ] ;;\n  *) exit 2 ;;\nesac\n';
@@ -38,7 +39,9 @@ const STUBS = (T) => ({
   'apt-get': `#!/bin/sh\necho "apt-get $*" >> "${T}/calls"\ncase " $* " in *" install"*" ttyd "*)
   if [ -f "${T}/apt-ttyd" ]; then printf '%s' "$(cat "${T}/apt-ttyd")" > "${T}/sys/ttyd.ver"; cp "${T}/fake-ttyd" "${T}/sys/ttyd"; echo ok > "${T}/sys/ttyd.probe"; exit 0; fi
   echo "E: Unable to locate package ttyd"; exit 100 ;; esac\nexit 0\n`,
-  curl: `#!/bin/sh\nurl=""; out=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; -*) ;; *) url="$1" ;; esac; shift; done\necho "FETCH $url" >> "${T}/calls"\n[ -f "${T}/curl-fail" ] && exit 22\ncp "${T}/payload" "$out"\n`,
+  sudo: `#!/bin/sh\necho "SUDO $*" >> "${T}/calls"\nexit 1\n`,
+  systemctl: `#!/bin/sh\necho "SYSTEMCTL $*" >> "${T}/calls"\nexit 0\n`,
+  curl: `#!/bin/sh\necho "FETCH $*" >> "${T}/calls"\nexit 22\n`,
 });
 const BREW = (T) => `#!/bin/sh\necho "brew $*" >> "${T}/calls"\nb="${T}/brew/bin/ttyd"\ncase "$1" in
   list) [ -x "$b" ] ;;
@@ -50,18 +53,21 @@ esac\n`;
 const UI = `tt_step(){ echo "STEP $*"; }; tt_say(){ echo "SAY $*"; }; tt_hint(){ echo "HINT $*"; }
 tt_ok(){ echo "OK $*"; }; tt_warn(){ echo "WARN $*"; }; tt_err(){ echo "ERR $*"; }`;
 
-function run({ os = 'linux', host = null, pkg = null, tty = null, env = {}, pkgTried = true, fetchFails = false, tamper = false } = {}) {
+function run({ os = 'linux', host = null, pkg = null, tty = null, env = {}, pinned = null, pinProbe = true, shipped = true, tamper = false } = {}) {
   const T = mkdtempSync(join(tmpdir(), 'tt-acq-'));
   try {
     const stubs = STUBS(T);
     for (const [n, body] of Object.entries(stubs)) exe(join(T, 'stub', n), body);
     exe(join(T, 'brew', 'bin', 'brew'), BREW(T));
     exe(join(T, 'fake-ttyd'), FAKE_TTYD);
-    writeFileSync(join(T, 'payload'), tamper ? PAYLOAD.replace('exit 2', 'exit 3') : PAYLOAD);
+    if (shipped) {
+      mkdirSync(join(T, 'rel', 'ttyd', 'linux-x64'), { recursive: true });
+      writeFileSync(join(T, 'rel', 'ttyd', 'linux-x64', 'ttyd'), tamper ? PAYLOAD.replace('exit 2', 'exit 3') : (pinProbe ? PAYLOAD : PAYLOAD_NOSOCK));
+    }
     mkdirSync(join(T, 'sys'), { recursive: true });
     mkdirSync(join(T, 'home', '.local', 'bin'), { recursive: true });
     writeFileSync(join(T, 'calls'), '');
-    if (fetchFails) writeFileSync(join(T, 'curl-fail'), '');
+    if (pinned) exe(join(T, 'home', '.local', 'bin', 'ttyd'), pinned === 'current' ? (pinProbe ? PAYLOAD : PAYLOAD_NOSOCK) : PAYLOAD.replace('1.7.7', '1.7.6'));
     const mac = os === 'mac';
     if (host) fakeTtyd(mac ? join(T, 'brew', 'bin', 'ttyd') : join(T, 'sys', 'ttyd'), host.version, host.probe || 'ok');
     if (pkg) writeFileSync(join(T, mac ? 'brew-ttyd' : 'apt-ttyd'), pkg);
@@ -80,14 +86,11 @@ BREW_PREFIX="$T/brew"
 ${MAC_ACQ}
 echo "RESULT bin=$TTYD_BIN acq=$TTYD_ACQ how=$TTYD_ACQ_HOW"
 ` : `${common}
-say_installing(){ :; }; tt_pkg_sudo_prime(){ :; }; tt_pkg_apt_argv(){ TT_PKG_APT=(apt-get -y); }; tt_pkg_wait_lock(){ :; }
-tt_pkg_run(){ shift; "$@"; }
-TTYD_PKG_BEFORE=no; tt_ttyd_pkg_settle(){ :; }; tt_ttyd_pkg_unit_install(){ echo "MASK $*" >> "$T/calls"; }
-${pkgTried ? 'TTYD_PKG_TRIED=1' : ''}
-${LINUX_FETCH}
-ttyd_pin_sha() { case "\${1:-$(uname -m)}" in x86_64) echo ${PAYLOAD_SHA} ;; *) return 1 ;; esac; }
+. "$SRC/ttyd-pin.sh"
+ttyd_pin_sha() { case "\${1:-$(uname -m)}" in x86_64) echo ${pinProbe ? PAYLOAD_SHA : PAYLOAD_NOSOCK_SHA} ;; *) return 1 ;; esac; }
+SRC="$T/rel"   # the release tree setup.sh runs from: its ttyd/ is what the tarball shipped
 ${LINUX_ACQ}
-echo "RESULT bin=$TTYD_BIN acq=$TTYD_ACQ how=$TTYD_ACQ_HOW"
+echo "RESULT bin=$TTYD_BIN acq=\${TTYD_ACQ:-} how=\${TTYD_ACQ_HOW:-}"
 `;
     const PATH = [mac ? join(T, 'brew', 'bin') : join(T, 'sys'), join(T, 'stub'), '/usr/bin', '/bin'].join(':');
     const r = spawnSync('bash', ['-c', script], {
@@ -103,6 +106,7 @@ echo "RESULT bin=$TTYD_BIN acq=$TTYD_ACQ how=$TTYD_ACQ_HOW"
       r, T, out: r.stdout + r.stderr, calls: read('calls'), prompts: read('prompts'),
       bin: result[0] ?? null, acq: result[1] ?? null, how: result[2] ?? null,
       fetched: /^FETCH /m.test(read('calls')),
+      installed: /installed termtether's pinned 1\.7\.7 \(x86_64\) -> .*, SHA256 verified ✓/.test(r.stdout + r.stderr),
       landed: existsSync(join(T, 'home', '.local', 'bin', 'ttyd')),
     };
   } finally {
@@ -111,32 +115,124 @@ echo "RESULT bin=$TTYD_BIN acq=$TTYD_ACQ how=$TTYD_ACQ_HOW"
 }
 
 const binIn = (o, rel) => o.bin === join(o.T, rel);
-const PROMPT = /Fetch it now\? \[y\/N\]/;
+const untouched = (o) => {
+  assert.doesNotMatch(o.calls, /apt-get|^SUDO |^SYSTEMCTL |^FETCH /m, `no download, package manager, sudo or systemctl:\n${o.calls}`);
+  assert.equal(o.prompts, '', 'nothing asked');
+};
 
 
-for (const os of ['linux', 'mac']) {
-  test(`claim: nothing is installed or fetched without the owner's yes — ${os}: a supported ttyd already on the box is used — no package step, no prompt, no fetch`, () => {
-    const o = run({ os, host: { version: '1.7.7' }, tty: 'y' });
+test('claim (SH-2): linux, a fresh box — the release\'s pinned build is installed, verified and used; no download, no prompt, no package manager, no sudo, no service', () => {
+  for (const tty of [null, 'n', 'y']) {
+    const o = run({ os: 'linux', host: null, pkg: '1.7.8', tty });
     assert.equal(o.r.status, 0, o.out);
-    assert.equal(o.acq, 'supported', o.out);
-    assert.equal(o.how, 'found', o.out);
-    assert.ok(binIn(o, os === 'mac' ? 'brew/bin/ttyd' : 'sys/ttyd'), o.out);
-    assert.equal(o.prompts, '', 'nothing asked');
-    assert.equal(o.fetched, false);
-    assert.doesNotMatch(o.calls, /apt-get|brew (upgrade|install)/, 'and the package manager is not touched');
-  });
-}
+    assert.ok(o.installed, o.out);
+    assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
+    untouched(o);
+  }
+});
+
+test('claim (SH-2): linux, a supported distro ttyd on the box is not used — the terminal runs the pinned build', () => {
+  const o = run({ os: 'linux', host: { version: '1.7.8' }, pkg: '1.7.8' });
+  assert.equal(o.r.status, 0, o.out);
+  assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
+  untouched(o);
+});
+
+test('linux: the pinned build already in ~/.local/bin is used as-is, not copied again', () => {
+  const o = run({ os: 'linux', pinned: 'current' });
+  assert.equal(o.r.status, 0, o.out);
+  assert.equal(o.installed, false);
+  untouched(o);
+  assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
+  assert.match(o.out, /OK ttyd 1\.7\.7: termtether's pinned build/);
+});
+
+test('linux: an earlier build in ~/.local/bin (the pin moved) is replaced by the current pin', () => {
+  const o = run({ os: 'linux', pinned: 'old' });
+  assert.equal(o.r.status, 0, o.out);
+  assert.ok(o.installed, o.out);
+  assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
+  untouched(o);
+});
+
+test('claim (SH-2): linux, every update path installs the shipped pinned build too — `update`, the auto-update, and nobody to ask — with no download', () => {
+  for (const env of [{ TT_UPDATE: '1' }, { TT_UPDATE: '1', TT_AUTO_UPDATE: '1' }, {}]) {
+    const o = run({ os: 'linux', host: { version: '1.7.4' }, env });
+    assert.equal(o.r.status, 0, `${JSON.stringify(env)}\n${o.out}`);
+    assert.ok(o.installed, o.out);
+    assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
+    untouched(o);
+  }
+});
+
+test('linux: a shipped file whose SHA256 is not the pinned one is refused — nothing lands; the box\'s ttyd is kept with a warning', () => {
+  const o = run({ os: 'linux', host: { version: '1.7.7' }, tamper: true });
+  assert.equal(o.r.status, 0, o.out);
+  assert.match(o.out, /shipped ttyd SHA256 mismatch \(got [0-9a-f]{64}, want [0-9a-f]{64}\) — refusing a possibly-tampered binary/);
+  assert.equal(o.landed, false, 'nothing may land in ~/.local/bin when the hash does not match');
+  assert.match(o.out, /WARN this release has no usable pinned ttyd 1\.7\.7 for x86_64/);
+  assert.ok(binIn(o, 'sys/ttyd'), o.out);
+  untouched(o);
+});
+
+test('linux: a tampered shipped file on a box with no ttyd stops the install, and says what to do', () => {
+  const o = run({ os: 'linux', host: null, tamper: true });
+  assert.equal(o.r.status, 1, o.out);
+  assert.equal(o.landed, false);
+  assert.match(o.out, /ERR no ttyd on this box can serve the terminal/);
+  assert.match(o.out, /HINT Install termtether from its release \(curl … \/install\), which carries the pinned ttyd 1\.7\.7, or install ttyd >= 1\.7\.7 and re-run/);
+  untouched(o);
+});
+
+test('linux: a tree with no shipped ttyd (a source checkout) keeps the box\'s ttyd: supported as-is, below the floor with a warning', () => {
+  const ok = run({ os: 'linux', host: { version: '1.7.7' }, shipped: false });
+  assert.equal(ok.r.status, 0, ok.out);
+  assert.ok(binIn(ok, 'sys/ttyd'), ok.out);
+  assert.equal(ok.acq, 'supported');
+  untouched(ok);
+  const old = run({ os: 'linux', host: { version: '1.7.4' }, shipped: false });
+  assert.equal(old.r.status, 0, old.out);
+  assert.equal(old.acq, 'below-floor');
+  assert.match(old.out, /WARN using ttyd 1\.7\.4 \[.*\]: it serves the terminal's socket, but it is below the 1\.7\.7 floor/);
+  untouched(old);
+});
+
+test('linux: a pinned build that cannot serve a Unix socket here falls back to a box ttyd that can', () => {
+  const o = run({ os: 'linux', host: { version: '1.7.7' }, pinProbe: false });
+  assert.equal(o.r.status, 0, o.out);
+  assert.match(o.out, /WARN the pinned ttyd \[.*\] cannot serve the terminal's Unix socket on this box/);
+  assert.ok(binIn(o, 'sys/ttyd'), o.out);
+});
+
+test('linux: an arch with no pinned build — nothing installed; a box ttyd that serves the socket is used, none stops the install', () => {
+  const ok = run({ os: 'linux-riscv', host: { version: '1.7.7' } });
+  assert.equal(ok.r.status, 0, ok.out);
+  assert.equal(ok.fetched, false);
+  assert.ok(binIn(ok, 'sys/ttyd'), ok.out);
+  untouched(ok);
+  const none = run({ os: 'linux-riscv', host: null, tty: 'y' });
+  assert.equal(none.r.status, 1, none.out);
+  assert.equal(none.fetched, false);
+  assert.match(none.out, /HINT There is no pinned build for riscv64/);
+  untouched(none);
+  const broken = run({ os: 'linux-riscv', host: { version: '1.7.7', probe: 'no' } });
+  assert.equal(broken.r.status, 1, broken.out);
+  assert.match(broken.out, /candidate .*: broken/);
+  const ancient = run({ os: 'linux-riscv', host: { version: '1.3.3' } });
+  assert.equal(ancient.r.status, 1, ancient.out);
+  assert.doesNotMatch(ancient.out, /WARN using ttyd/);
+});
 
 
-test('linux: below the floor, the package manager upgrades it, and that is used (no fetch, no fetch prompt)', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, pkg: '1.7.8', pkgTried: false, env: { TERMTETHER_YES: '1' } });
+test('mac: a supported ttyd already on the box is used — no package step, no prompt, no fetch', () => {
+  const o = run({ os: 'mac', host: { version: '1.7.7' }, tty: 'y' });
   assert.equal(o.r.status, 0, o.out);
   assert.equal(o.acq, 'supported', o.out);
-  assert.equal(o.how, 'package', o.out);
-  assert.match(o.calls, /^apt-get -y install ttyd$/m, o.calls);
+  assert.equal(o.how, 'found', o.out);
+  assert.ok(binIn(o, 'brew/bin/ttyd'), o.out);
+  assert.equal(o.prompts, '', 'nothing asked');
   assert.equal(o.fetched, false);
-  assert.doesNotMatch(o.prompts, PROMPT);
-  assert.match(o.out, /HINT TERMTETHER_YES is set — installing without asking/, 'the owner\'s yes for the package step');
+  assert.doesNotMatch(o.calls, /brew (upgrade|install)/, 'and the package manager is not touched');
 });
 
 test('mac: below the floor, Homebrew upgrades it on the owner\'s yes at the terminal, and that is used', () => {
@@ -156,145 +252,43 @@ test('mac: absent, Homebrew installs it with TERMTETHER_YES=1', () => {
   assert.match(o.calls, /^brew install ttyd$/m);
 });
 
-test('linux: the package step asks like every package install, and a no there does not stop the order', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, pkg: '1.7.8', pkgTried: false, tty: 'n' });
-  assert.equal(o.r.status, 0, o.out);
-  assert.match(o.prompts, /Install it now\? \[y\/N\]/, 'the package prompt');
-  assert.doesNotMatch(o.calls, /apt-get/, 'declined, so not installed');
-  assert.match(o.prompts, PROMPT, 'and step 3 still asks about the fetch');
-  assert.equal(o.fetched, false);
-  assert.equal(o.acq, 'below-floor', o.out);
-});
-
-
-test('linux: below the floor, owner says YES — the pinned build is fetched, verified and used', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'y' });
-  assert.equal(o.r.status, 0, o.out);
-  assert.match(o.prompts, PROMPT);
-  assert.match(o.calls, /^FETCH https:\/\/github\.com\/tsl0922\/ttyd\/releases\/download\/1\.7\.7\/ttyd\.x86_64$/m);
-  assert.equal(o.acq, 'supported', o.out);
-  assert.equal(o.how, 'fetched', o.out);
-  assert.ok(binIn(o, 'home/.local/bin/ttyd'), o.out);
-  assert.match(o.out, /SAY\s+termtether can fetch ttyd 1\.7\.7 for x86_64/, 'the prompt says what and from where');
-  assert.match(o.calls, /^MASK no sudo$/m, 'the packaged unit is still masked');
-});
-
-test('linux: below the floor, owner says NO — warned, and the install goes on with the old ttyd', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'n' });
-  assert.equal(o.r.status, 0, o.out);
-  assert.match(o.prompts, PROMPT);
-  assert.equal(o.fetched, false);
-  assert.equal(o.acq, 'below-floor', o.out);
-  assert.equal(o.how, 'kept', o.out);
-  assert.ok(binIn(o, 'sys/ttyd'));
-  assert.match(o.out, /WARN using ttyd 1\.7\.4 \[.*\]: it serves the terminal's socket, but it is below the 1\.7\.7 floor/);
-  assert.match(o.out, /HINT Upgrade: your package manager/, 'how to upgrade');
-  assert.match(o.out, /HINT Or let termtether fetch a supported one: re-run bash .*\/setup\.sh and answer y \(or set TERMTETHER_YES=1\)/,
-    'and how to re-run so termtether fetches one');
-});
-
-test('linux: absent, owner says NO — the install stops with instructions', () => {
-  const o = run({ os: 'linux', host: null, tty: 'n' });
-  assert.equal(o.r.status, 1, o.out);
-  assert.equal(o.fetched, false);
-  assert.match(o.out, /ERR no ttyd on this box can serve the terminal/);
-  assert.match(o.out, /HINT Or let termtether fetch the pinned, verified 1\.7\.7: re-run and answer y, or run it with TERMTETHER_YES=1/);
-  assert.match(o.calls, /^MASK no sudo$/m, 'masked before the stop');
-});
-
 test('mac: below the floor, an owner at the terminal — Homebrew asked, NO fetch offered, warned, goes on', () => {
   const o = run({ os: 'mac', host: { version: '1.7.4' }, tty: 'y' });
   assert.equal(o.r.status, 0, o.out);
   assert.match(o.prompts, /Run it now\? \[y\/N\]/, 'Homebrew upgrade is a package step, asked the package way');
   assert.match(o.calls, /^brew upgrade ttyd$/m);
-  assert.doesNotMatch(o.prompts, PROMPT, 'a Mac has nothing verified to fetch, so nothing is offered');
+  assert.doesNotMatch(o.prompts, /Fetch it now/, 'a Mac has nothing verified to fetch, so nothing is offered');
   assert.equal(o.fetched, false);
   assert.equal(o.acq, 'below-floor', o.out);
   assert.match(o.out, /HINT Upgrade: brew update && brew upgrade ttyd/);
   assert.doesNotMatch(o.out, /let termtether fetch/, 'and no fetch is promised on a Mac');
 });
 
-
-for (const os of ['linux', 'mac']) {
-  test(`${os}: below the floor, NON-INTERACTIVE without the flag — no prompt, nothing installed or fetched, warned, goes on`, () => {
-    const o = run({ os, host: { version: '1.7.4' }, pkgTried: false, pkg: '1.7.8' });
-    assert.doesNotMatch(o.calls, /apt-get|brew (upgrade|install)/, 'the package manager is not run without a yes');
-    assert.equal(o.r.status, 0, o.out);
-    assert.equal(o.prompts, '');
-    assert.equal(o.fetched, false);
-    assert.equal(o.acq, 'below-floor', o.out);
-    assert.match(o.out, /WARN using ttyd 1\.7\.4/);
-  });
-  test(`${os}: absent, NON-INTERACTIVE without the flag — no prompt, nothing installed or fetched, the install stops`, () => {
-    const o = run({ os, host: null, pkgTried: false, pkg: '1.7.8' });
-    assert.doesNotMatch(o.calls, /apt-get|brew (upgrade|install)/);
-    assert.equal(o.r.status, 1, o.out);
-    assert.equal(o.prompts, '');
-    assert.equal(o.fetched, false);
-    assert.match(o.out, /ERR no ttyd on this (box|Mac) can serve the terminal/);
-  });
-  test(`${os}: a ttyd that fails the socket probe is not a terminal, whatever its version`, () => {
-    const o = run({ os, host: { version: '1.7.7', probe: 'no' } });
-    assert.equal(o.r.status, 1, o.out);
-    assert.match(o.out, /candidate .*: broken/);
-    assert.equal(o.fetched, false);
-  });
-  test(`${os}: below the socket minimum (1.4.0) is not kept with a warning — it stops`, () => {
-    const o = run({ os, host: { version: '1.3.3' } });
-    assert.equal(o.r.status, 1, o.out);
-    assert.doesNotMatch(o.out, /WARN using ttyd/);
-  });
-}
-
-test('linux: a ttyd that fails the socket probe is replaced by the fetch when the owner says yes', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.7', probe: 'no' }, tty: 'y' });
+test('mac: below the floor, NON-INTERACTIVE without the flag — no prompt, nothing installed or fetched, warned, goes on', () => {
+  const o = run({ os: 'mac', host: { version: '1.7.4' }, pkg: '1.7.8' });
+  assert.doesNotMatch(o.calls, /brew (upgrade|install)/, 'the package manager is not run without a yes');
   assert.equal(o.r.status, 0, o.out);
-  assert.equal(o.how, 'fetched', o.out);
-  assert.ok(binIn(o, 'home/.local/bin/ttyd'));
-});
-
-test('linux: an arch with no pinned build — nothing to offer, so no prompt, and the stop says so', () => {
-  const o = run({ os: 'linux-riscv', host: null, tty: 'y' });
-  assert.equal(o.r.status, 1, o.out);
   assert.equal(o.prompts, '');
   assert.equal(o.fetched, false);
-  assert.match(o.out, /HINT There is no pinned build for riscv64/);
-});
-
-test('linux: a fetch that fails (no GitHub) after a yes falls back to the old ttyd with the warning', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'y', fetchFails: true });
-  assert.equal(o.r.status, 0, o.out);
-  assert.match(o.out, /WARN the fetch did not produce a working ttyd/);
   assert.equal(o.acq, 'below-floor', o.out);
+  assert.match(o.out, /WARN using ttyd 1\.7\.4/);
 });
 
-test('linux: a yes never installs a download whose SHA256 is not the pinned one — refused, nothing lands, old ttyd kept with the warning', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'y', tamper: true });
-  assert.equal(o.r.status, 0, o.out);
-  assert.equal(o.fetched, true, 'the owner said yes, so it was downloaded');
-  assert.match(o.out, /ttyd SHA256 mismatch \(got [0-9a-f]{64}, want [0-9a-f]{64}\) — refusing a possibly-tampered binary/);
-  assert.equal(o.landed, false, 'nothing may land in ~/.local/bin when the hash does not match');
-  assert.equal(o.acq, 'below-floor', o.out);
-  assert.equal(o.how, 'kept', o.out);
-  assert.ok(binIn(o, 'sys/ttyd'), o.out);
-});
-
-
-test('linux: TERMTETHER_YES=1, non-interactive, no ttyd package (Debian 12) — packages installed, ttyd fetched, nothing asked', () => {
-  const o = run({ os: 'linux', host: null, pkgTried: false, env: { TERMTETHER_YES: '1' } });
-  assert.equal(o.r.status, 0, o.out);
-  assert.equal(o.prompts, '', 'no prompt');
-  assert.match(o.calls, /^apt-get -y install ttyd$/m, 'the package manager had its turn first');
-  assert.ok(o.calls.indexOf('apt-get') < o.calls.indexOf('FETCH'), 'package before fetch');
-  assert.equal(o.how, 'fetched', o.out);
-  assert.match(o.out, /HINT TERMTETHER_YES is set — fetching without asking/);
-});
-
-test('linux: TERMTETHER_YES=1, below floor (Ubuntu 24.04) — fetched with no prompt', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, env: { TERMTETHER_YES: '1' } });
-  assert.equal(o.r.status, 0, o.out);
+test('mac: absent, NON-INTERACTIVE without the flag — no prompt, nothing installed or fetched, the install stops', () => {
+  const o = run({ os: 'mac', host: null, pkg: '1.7.8' });
+  assert.doesNotMatch(o.calls, /brew (upgrade|install)/);
+  assert.equal(o.r.status, 1, o.out);
   assert.equal(o.prompts, '');
-  assert.equal(o.how, 'fetched', o.out);
+  assert.match(o.out, /ERR no ttyd on this Mac can serve the terminal/);
+});
+
+test('mac: a ttyd that fails the socket probe, or is below the socket minimum, stops', () => {
+  const broken = run({ os: 'mac', host: { version: '1.7.7', probe: 'no' } });
+  assert.equal(broken.r.status, 1, broken.out);
+  assert.match(broken.out, /candidate .*: broken/);
+  const ancient = run({ os: 'mac', host: { version: '1.3.3' } });
+  assert.equal(ancient.r.status, 1, ancient.out);
+  assert.doesNotMatch(ancient.out, /WARN using ttyd/);
 });
 
 test('mac: TERMTETHER_YES=1 runs the Homebrew step without asking, and still fetches nothing', () => {
@@ -306,33 +300,13 @@ test('mac: TERMTETHER_YES=1 runs the Homebrew step without asking, and still fet
   assert.equal(o.acq, 'below-floor', o.out);
 });
 
-
-for (const os of ['linux', 'mac']) {
-  test(`${os}: the unattended auto-update never prompts and never fetches — even with TERMTETHER_YES and a terminal saying y`, () => {
-    for (const host of [{ version: '1.7.4' }, null]) {
-      const o = run({ os, host, tty: 'y', pkgTried: false, env: { TT_AUTO_UPDATE: '1', TT_UPDATE: '1', TERMTETHER_YES: '1' } });
-      assert.equal(o.prompts, '', `no prompt (host ${host ? host.version : 'absent'}):\n${o.out}`);
-      assert.equal(o.fetched, false, `no fetch (host ${host ? host.version : 'absent'})`);
-      assert.match(o.out, /HINT the unattended auto-update never installs or fetches anything/);
-      assert.doesNotMatch(o.calls, /apt-get|brew (upgrade|install)/, 'and installs nothing');
-      if (host) { assert.equal(o.r.status, 0, o.out); assert.equal(o.acq, 'below-floor', o.out); } else assert.equal(o.r.status, 1, o.out);
-    }
-  });
-}
-
-test('linux: a `termtether update` (TT_UPDATE) with a terminal does not ask and does not fetch', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'y', pkgTried: false, env: { TT_UPDATE: '1' } });
-  assert.equal(o.r.status, 0, o.out);
-  assert.equal(o.prompts, '', 'packages proceed without a prompt on update, and the fetch is not asked about');
-  assert.equal(o.fetched, false);
-  assert.match(o.out, /HINT an update does not ask, so nothing is fetched\. TERMTETHER_YES=1 allows it for one run\./);
-});
-
-test('linux: `TERMTETHER_YES=1 termtether update` — the owner\'s own yes for that update fetches', () => {
-  const o = run({ os: 'linux', host: { version: '1.7.4' }, tty: 'n', env: { TT_UPDATE: '1', TERMTETHER_YES: '1' } });
-  assert.equal(o.r.status, 0, o.out);
-  assert.equal(o.prompts, '');
-  assert.equal(o.how, 'fetched', o.out);
+test('mac: the unattended auto-update never prompts and never installs — even with TERMTETHER_YES and a terminal saying y', () => {
+  for (const host of [{ version: '1.7.4' }, null]) {
+    const o = run({ os: 'mac', host, tty: 'y', env: { TT_AUTO_UPDATE: '1', TT_UPDATE: '1', TERMTETHER_YES: '1' } });
+    assert.equal(o.prompts, '', `no prompt (host ${host ? host.version : 'absent'}):\n${o.out}`);
+    assert.doesNotMatch(o.calls, /brew (upgrade|install)/, 'and installs nothing');
+    if (host) { assert.equal(o.r.status, 0, o.out); assert.equal(o.acq, 'below-floor', o.out); } else assert.equal(o.r.status, 1, o.out);
+  }
 });
 
 
@@ -560,7 +534,7 @@ test('doctor reports the terminal\'s ttyd version on both platforms, and only a 
 });
 
 const PKG_STEP = region(SETUP, 'confirm_pkgs() {', '\nsay_installing() {', 'setup.sh')
-  + region(SETUP, '\nOPTIONAL_PKGS="ttyd"', '\nif have_all $NEED_CMDS', 'setup.sh');
+  + region(SETUP, '\npkg_install() {', '\nif have_all $NEED_CMDS', 'setup.sh');
 function pkgStep({ need = 'sh', nodeMajor = 22, ttyd = '1.7.4', tty = null, env = {} } = {}) {
   const T = mkdtempSync(join(tmpdir(), 'tt-pkgstep-'));
   try {
@@ -576,7 +550,7 @@ T=${JSON.stringify(T)}; BIN_DIR="$T/bin"; SRC=/opt/tt/container
 ${UI}
 . ${JSON.stringify(join(HERE, 'consent.sh'))}
 NEED_CMDS=${JSON.stringify(need)}; node_major(){ echo ${nodeMajor}; }
-say_installing(){ :; }; tt_pkg_sudo_prime(){ :; }; tt_pkg_apt_argv(){ TT_PKG_APT=(apt-get -y); }; tt_pkg_wait_lock(){ :; }
+say_installing(){ :; }; tt_pkg_sudo_prime(){ :; }; tt_pkg_apt_argv(){ TT_PKG_APT=(apt-get -y); }
 tt_pkg_run(){ [ "$1" = -q ] && shift; shift; "$@"; }; tt_pkg_report(){ :; }; sudo(){ "$@"; }
 ${PKG_STEP}
 pkgs_install
@@ -614,7 +588,8 @@ test('setup.sh packages, TERMTETHER_YES=1: installed without a prompt', () => {
   const o = pkgStep({ need: 'sh tt-no-such-cmd', nodeMajor: 0, ttyd: null, env: { TERMTETHER_YES: '1' } });
   assert.equal(o.r.status, 0, o.out);
   assert.equal(o.prompts, '');
-  assert.match(o.calls, /^apt-get -y install curl .* ttyd$/m);
+  assert.match(o.calls, /^apt-get -y install curl .* shellcheck$/m);
+  assert.doesNotMatch(o.calls, /\bttyd\b/, 'ttyd is never asked of the package manager (SH-2)');
 });
 
 test('setup.sh packages, interactive n, only ttyd missing: skips the packages and continues', () => {
@@ -623,7 +598,6 @@ test('setup.sh packages, interactive n, only ttyd missing: skips the packages an
   assert.equal(n.calls, '');
   assert.match(n.prompts, /Install these now\? \[y\/N\]/);
   assert.match(n.out, /PKGS-DONE/);
-  assert.match(n.out, /ttyd was not installed from the package manager\. The pinned fetch is next/);
   assert.doesNotMatch(n.out, /cannot be set up without/);
 });
 
@@ -652,13 +626,14 @@ test('setup.sh packages on the update paths: never asks, never installs (unless 
 
 const INSTALL_SH = readFileSync(join(HERE, '..', 'install.sh'), 'utf8');
 const UPFRONT = region(INSTALL_SH, 'TT_SKIP_TERM=""\nTT_MISSING=""', 'tt_node_ensure "$TT_NODE_FLOOR" || exit 1', 'install.sh');
-function upfront({ node = true, termEnabled = false, need = 'sh', ttyd = '1.7.4', tty = null, env = {} } = {}) {
+function upfront({ node = true, termEnabled = false, need = 'sh', ttyd = '1.7.4', tty = null, env = {}, pin = false, shipped = pin } = {}) {
   const T = mkdtempSync(join(tmpdir(), 'tt-upfront-'));
   try {
     exe(join(T, 'stub', 'systemctl'), `#!/bin/sh\nexit ${termEnabled ? 0 : 1}\n`);
     if (ttyd) fakeTtyd(join(T, 'home', '.local', 'bin', 'ttyd'), ttyd);
     else exe(join(T, 'stub', 'ttyd'), '#!/bin/sh\nexit 1\n');
     if (tty) writeFileSync(join(T, 'tty'), `${tty}\n`);
+    if (shipped) { mkdirSync(join(T, 'src', 'container', 'ttyd', 'linux-x64'), { recursive: true }); writeFileSync(join(T, 'src', 'container', 'ttyd', 'linux-x64', 'ttyd'), shipped === 'tampered' ? `${PAYLOAD}# not the pinned bytes\n` : PAYLOAD); }
     const block = UPFRONT.replace('tt_prereq_missing "$HOME/.local/bin" curl git tmux jq', 'tt_prereq_missing "$HOME/.local/bin" $NEED');
     assert.notEqual(block, UPFRONT, 'could not narrow the command list — update this test');
     const script = `set -euo pipefail
@@ -667,6 +642,7 @@ HOME=${JSON.stringify(join(T, 'home'))}; BASE=termtether.io; CLI_NAME=termtether
 ${UI}
 . ${JSON.stringify(join(HERE, 'consent.sh'))}
 tt_node_find(){ ${node ? 'echo /usr/bin/node' : 'return 1'}; }
+${pin ? `. ${JSON.stringify(join(HERE, 'ttyd-pin.sh'))}\nttyd_pin_sha() { echo ${PAYLOAD_SHA}; }; ttyd_pin_dir() { echo linux-x64; }\nSRC=${JSON.stringify(join(T, 'src'))}` : ''}
 ${block}
 echo "GO skip=$TT_SKIP_TERM missing=$TT_MISSING"
 `;
@@ -691,6 +667,20 @@ test('install.sh: with the flag, or a terminal to ask, it goes on (the prompts c
     assert.equal(o.r.status, 0, o.out);
     assert.match(o.out, /GO skip= missing=Node\.js>=18 tt-no-such-cmd ttyd/);
   }
+});
+
+test('install.sh (SH-2): when the release carries termtether\'s pinned ttyd for this machine, a box with no ttyd is not missing one — nothing stops an unattended install', () => {
+  assert.match(INSTALL_SH, /^\. "\$SRC\/container\/ttyd-pin\.sh"$/m, 'install.sh loads the pin before this check');
+  assert.ok(INSTALL_SH.indexOf('. "$SRC/container/ttyd-pin.sh"') < INSTALL_SH.indexOf('TT_SKIP_TERM=""\nTT_MISSING=""'));
+  const o = upfront({ ttyd: null, pin: true, need: 'sh tt-no-such-cmd', env: { TERMTETHER_YES: '1' } });
+  assert.equal(o.r.status, 0, o.out);
+  assert.match(o.out, /^GO skip= missing=tt-no-such-cmd$/m, 'ttyd dropped, the rest kept');
+  const bare = upfront({ ttyd: null, pin: true });
+  assert.match(bare.out, /^GO skip= missing=$/m);
+  const checkout = upfront({ ttyd: null, pin: true, shipped: false, env: { TERMTETHER_YES: '1' } });
+  assert.match(checkout.out, /^GO skip= missing=ttyd$/m);
+  const tampered = upfront({ ttyd: null, pin: true, shipped: 'tampered', env: { TERMTETHER_YES: '1' } });
+  assert.match(tampered.out, /^GO skip= missing=ttyd$/m, tampered.out);
 });
 
 test('install.sh on an update that would need installs: installs nothing, keeps the box, warns, skips the terminal setup', () => {

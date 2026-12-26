@@ -1,6 +1,7 @@
 import { mkdirSync, lstatSync, chmodSync, writeFileSync, unlinkSync, readdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { withoutBoxArg } from './box-arg.mjs';
 
 export const GRANT_RE = /^[a-f0-9]{32}$/;
 export const GRANT_TTL_MS = 60_000;
@@ -72,11 +73,8 @@ export function issueGrant(sharedTermDir, { ttl = GRANT_TTL_MS, log = console.er
 }
 
 export function withGrantArg(url, grant) {
-  const s = String(url || '');
-  const q = s.indexOf('?');
-  const base = q < 0 ? s : s.slice(0, q);
   // SAFETY: Any client-supplied grant is dropped first; only the box chooses the grant.
-  const parts = (q < 0 ? '' : s.slice(q + 1)).split('&').filter((p) => p && !/^arg=grant(?::|%3a)/i.test(p));
+  const { base, parts } = withoutBoxArg(url, 'grant');
   if (GRANT_RE.test(String(grant || ''))) parts.push('arg=grant:' + grant);
   return parts.length ? `${base}?${parts.join('&')}` : base;
 }

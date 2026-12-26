@@ -161,264 +161,6 @@ tt_ttyd_socket_blockers() {
   return 0
 }
 
-TT_TTYD_PKG_UNIT=ttyd.service
-
-tt_ttyd_pkg_marker() { printf '%s/.config/termtether/ttyd-pkg.state' "${HOME:?}"; }
-tt_ttyd_pkg_mark_has() { grep -qx "$1=termtether" "$(tt_ttyd_pkg_marker)" 2>/dev/null; }
-tt_ttyd_pkg_mark_del() {
-  local m; m="$(tt_ttyd_pkg_marker)"
-  [ -f "$m" ] || return 0
-  { grep -vx "$1=termtether" "$m" > "$m.tmp" 2>/dev/null || true; } && chmod 0600 "$m.tmp" && mv -f "$m.tmp" "$m"
-  [ -s "$m" ] || rm -f "$m"
-}
-tt_ttyd_pkg_mark_add() {
-  local m; m="$(tt_ttyd_pkg_marker)"
-  tt_ttyd_pkg_mark_has "$1" && return 0
-  install -d -m 0700 "${m%/*}" && printf '%s=termtether\n' "$1" >> "$m" && chmod 0600 "$m"
-}
-tt_ttyd_pkg_mark_del_key() {
-  local m; m="$(tt_ttyd_pkg_marker)"
-  [ -f "$m" ] || return 0
-  { grep -v "^$1=" "$m" > "$m.tmp" 2>/dev/null || true; } && chmod 0600 "$m.tmp" && mv -f "$m.tmp" "$m"
-  [ -s "$m" ] || rm -f "$m"
-}
-tt_ttyd_pkg_pending_clear() {
-  tt_ttyd_pkg_mark_del package_pending_by || true
-  tt_ttyd_pkg_mark_del_key package_pending_pid || true
-}
-tt_ttyd_pkg_pending_pid_get() {
-  local m v; m="$(tt_ttyd_pkg_marker)"
-  [ -f "$m" ] || return 1
-  v="$(sed -n 's/^package_pending_pid=//p' "$m" | head -n 1)"
-  [[ "$v" =~ ^[0-9]+$ ]] || return 1
-  printf '%s' "$v"
-}
-tt_ttyd_pkg_pending_pid_set() {
-  local m pid="$1"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  m="$(tt_ttyd_pkg_marker)"
-  tt_ttyd_pkg_mark_del_key package_pending_pid || true
-  install -d -m 0700 "${m%/*}" || return 1
-  printf 'package_pending_pid=%s\n' "$pid" >> "$m" && chmod 0600 "$m"
-}
-tt_ttyd_pkg_pid_alive() {
-  local pid="$1" st
-  [[ "$pid" =~ ^[0-9]+$ ]] && [ -r "/proc/$pid/stat" ] || return 1
-  st="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
-  st="${st##*) }"
-  [ -n "$st" ] && [ "${st%% *}" != Z ]
-}
-tt_ttyd_pkg_pid_cmdline() {
-  local pid="$1"
-  [[ "$pid" =~ ^[0-9]+$ ]] && [ -r "/proc/$pid/cmdline" ] || return 1
-  tr '\0' ' ' < "/proc/$pid/cmdline"
-}
-tt_ttyd_pkg_cmdline_installs() {
-  local cmd=" $1 "
-  case "$cmd" in
-    *" apt-get "*|*" apt "*)
-      case "$cmd" in
-        *" install "*|*" reinstall "*|*" dist-upgrade "*|*" full-upgrade "*) return 0 ;;
-        *) return 1 ;;
-      esac ;;
-  esac
-  return 0
-}
-tt_ttyd_pkg_pending_keep_pid() {
-  local cmd
-  tt_ttyd_pkg_pid_alive "$1" || return 1
-  cmd="$(tt_ttyd_pkg_pid_cmdline "$1")" || return 1
-  tt_ttyd_pkg_cmdline_installs "$cmd"
-}
-
-tt_ttyd_pkg_present() {
-  if command -v dpkg-query >/dev/null 2>&1; then
-    case "$(dpkg-query -W -f='${Status}' ttyd 2>/dev/null)" in
-      ""|*" not-installed"|*" config-files") ;;
-      *) return 0 ;;
-    esac
-  fi
-  if command -v rpm >/dev/null 2>&1 && rpm -q --quiet ttyd 2>/dev/null; then return 0; fi
-  if command -v pacman >/dev/null 2>&1 && pacman -Qq ttyd >/dev/null 2>&1; then return 0; fi
-  if command -v apk >/dev/null 2>&1 && apk info -e ttyd >/dev/null 2>&1; then return 0; fi
-  return 1
-}
-
-tt_ttyd_pkg_owner_config() {
-  local root="${TT_TTYD_SYSROOT:-}" d f want got found=1
-  for d in \
-    "$root/etc/systemd/system/ttyd.service.d" \
-    "$root/run/systemd/system/ttyd.service.d" \
-    "$root/etc/systemd/system.control/ttyd.service.d" \
-    "$root/run/systemd/system.control/ttyd.service.d"
-  do
-    for f in "$d"/*.conf; do
-      [ -e "$f" ] || [ -L "$f" ] || continue
-      echo "drop-in ${f#"$root"}"; found=0
-    done
-  done
-  for f in \
-    "$root/etc/systemd/system/ttyd.service" \
-    "$root/etc/systemd/system.control/ttyd.service" \
-    "$root/run/systemd/system.control/ttyd.service"
-  do
-    if [ -e "$f" ] || [ -L "$f" ]; then
-      [ "$(readlink "$f" 2>/dev/null)" = /dev/null ] || { echo "unit file ${f#"$root"}"; found=0; }
-    fi
-  done
-  want="$(dpkg-query -W -f='${Conffiles}\n' ttyd 2>/dev/null | awk '$1 == "/etc/default/ttyd" { print $2; exit }')"
-  if [[ "$want" =~ ^[0-9a-f]{32}$ ]]; then
-    f="$root/etc/default/ttyd"
-    if [ ! -e "$f" ]; then echo "/etc/default/ttyd removed"; found=0
-    elif [ ! -r "$f" ]; then :   # unreadable: cannot tell, so no claim either way
-    else
-      got="$(md5sum < "$f" 2>/dev/null | awk '{ print $1 }')"
-      [ "$got" = "$want" ] || { echo "/etc/default/ttyd changed from the package's copy"; found=0; }
-    fi
-  fi
-  return "$found"
-}
-
-tt_ttyd_pkg_unit_show() {
-  "${TT_SYSTEMCTL:-systemctl}" show -p LoadState -p ActiveState -p UnitFileState -p FragmentPath "$TT_TTYD_PKG_UNIT" 2>/dev/null
-}
-
-tt_ttyd_pkg_unit_state() {
-  local out load active frag
-  out="$(tt_ttyd_pkg_unit_show)" || { echo none; return 0; }
-  load="$(printf '%s\n' "$out" | sed -n 's/^LoadState=//p')"
-  active="$(printf '%s\n' "$out" | sed -n 's/^ActiveState=//p')"
-  frag="$(printf '%s\n' "$out" | sed -n 's/^FragmentPath=//p')"
-  case "$load" in
-    masked) case "$active" in active|activating|reloading|deactivating) echo on ;; *) echo masked ;; esac ;;
-    loaded) case "$frag" in /usr/lib/systemd/system/*|/lib/systemd/system/*) echo on ;; *) echo none ;; esac ;;
-    *) echo none ;;
-  esac
-}
-
-tt_ttyd_pkg_unit_live() {
-  local out
-  out="$(tt_ttyd_pkg_unit_show)" || return 1
-  case "$(printf '%s\n' "$out" | sed -n 's/^ActiveState=//p')" in
-    active|activating|reloading|deactivating) echo active; return 0 ;;
-  esac
-  case "$(printf '%s\n' "$out" | sed -n 's/^UnitFileState=//p')" in
-    enabled|enabled-runtime|linked|linked-runtime|alias) echo enabled; return 0 ;;
-  esac
-  return 1
-}
-
-tt_ttyd_pkg_unit_off() {
-  [ "$(tt_ttyd_pkg_unit_state)" = on ] || return 0
-  [ "$#" -eq 0 ] || "$@" true || return 1
-  "$@" "${TT_SYSTEMCTL:-systemctl}" disable --now "$TT_TTYD_PKG_UNIT" || true
-  "$@" "${TT_SYSTEMCTL:-systemctl}" mask --now "$TT_TTYD_PKG_UNIT" || return 1
-  [ "$(tt_ttyd_pkg_unit_state)" = masked ]
-}
-
-tt_ttyd_pkg_before() {
-  if ! tt_ttyd_pkg_present; then
-    local pid=""; pid="$(tt_ttyd_pkg_pending_pid_get 2>/dev/null)" || pid=""
-    if [ -z "$pid" ] || ! tt_ttyd_pkg_pid_alive "$pid"; then
-      tt_ttyd_pkg_pending_clear >/dev/null 2>&1 || true
-    fi
-    echo no; return 0
-  fi
-  if tt_ttyd_pkg_mark_has package_pending_by; then echo no; else echo yes; fi
-}
-
-tt_ttyd_pkg_pending() {
-  [ "${1:-yes}" = no ] || return 0
-  tt_ttyd_pkg_present && return 0
-  tt_ttyd_pkg_mark_add package_pending_by >/dev/null 2>&1 || true
-}
-
-tt_ttyd_pkg_settle() {
-  tt_ttyd_pkg_mark_has package_pending_by || return 0
-  [ "${1:-yes}" = no ] || return 0
-  [ -z "${TT_TTYD_PKG_SETTLED:-}" ] || return 0
-  tt_ttyd_pkg_present || return 0   # absent: a pending line stays — the package manager may still be running
-  TT_TTYD_PKG_SETTLED=1
-  tt_ttyd_pkg_pending_clear || true
-  [ "$(tt_ttyd_pkg_unit_state)" = masked ] || tt_ttyd_pkg_mark_del unit_masked_by || true
-  tt_ttyd_pkg_mark_add package_installed_by
-}
-
-tt_ttyd_pkg_exit() {
-  local pid=""
-  tt_ttyd_pkg_settle "${1:-yes}" || true
-  tt_ttyd_pkg_present && return 0
-  tt_ttyd_pkg_mark_has package_pending_by || { tt_ttyd_pkg_pending_clear || true; return 0; }
-  if [ -n "${TT_PKG_CPID:-}" ] && tt_ttyd_pkg_pid_alive "$TT_PKG_CPID"; then
-    if tt_ttyd_pkg_pending_keep_pid "$TT_PKG_CPID"; then
-      tt_ttyd_pkg_pending_pid_set "$TT_PKG_CPID" >/dev/null 2>&1 || true
-      return 0
-    fi
-    if [ -n "${2:-}" ]; then
-      pid="$(tt_ttyd_pkg_pending_pid_get 2>/dev/null)" || pid=""
-      if [ -n "$pid" ] && [ "$pid" != "$TT_PKG_CPID" ] && tt_ttyd_pkg_pid_alive "$pid"; then return 0; fi
-    fi
-    tt_ttyd_pkg_pending_clear || true
-    return 0
-  fi
-  if [ -n "${2:-}" ]; then
-    pid="$(tt_ttyd_pkg_pending_pid_get 2>/dev/null)" || pid=""
-    if [ -n "$pid" ] && tt_ttyd_pkg_pid_alive "$pid"; then return 0; fi
-  fi
-  tt_ttyd_pkg_pending_clear || true
-}
-
-tt_ttyd_pkg_unit_install() {
-  local before="${1:-no}" live why pid=""; shift || true
-  pid="$(tt_ttyd_pkg_pending_pid_get 2>/dev/null)" || pid=""
-  if tt_ttyd_pkg_present; then
-    tt_ttyd_pkg_settle "$before" || true
-  elif [ "$(tt_ttyd_pkg_unit_state)" != masked ]; then
-    if [ -n "${TTYD_PKG_CARRIED:-}" ] && [ -n "$pid" ] && tt_ttyd_pkg_pid_alive "$pid" && tt_ttyd_pkg_mark_has package_pending_by; then
-      :   # the earlier run's package manager may still install it: keep its pending line
-    else
-      rm -f "$(tt_ttyd_pkg_marker)"
-    fi
-  else
-    tt_ttyd_pkg_pending_clear || true   # every package step of this run has finished
-  fi
-  [ "$(tt_ttyd_pkg_unit_state)" = on ] || return 0
-  live="$(tt_ttyd_pkg_unit_live)" || return 0
-  tt_step "The system ttyd package's own service (ttyd.service) — separate from termtether's terminal"
-  if ! tt_ttyd_pkg_mark_has package_installed_by; then
-    tt_warn "ttyd.service is ${live}: a root-run ttyd that listens on TCP (the package default is a login prompt on localhost:7681)."
-    tt_hint "The ttyd package was already installed when this install began, and termtether has no record of installing it, so termtether leaves its service alone. termtether's own terminal is a separate ttyd on a private socket and does not use it."
-    tt_hint "If you do not use it: sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service"
-    return 0
-  fi
-  if why="$(tt_ttyd_pkg_owner_config)"; then
-    tt_warn "ttyd.service is ${live} and has your configuration ($(printf '%s' "$why" | paste -sd ';' - | sed 's/;/; /g')): a root-run ttyd that listens on TCP."
-    tt_hint "termtether installed the ttyd package, but you have configured its service, so termtether leaves it alone."
-    tt_hint "If you do not use it: sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service"
-    return 0
-  fi
-  if [ "$before" != no ] && tt_ttyd_pkg_mark_has unit_masked_by; then
-    tt_warn "ttyd.service is ${live} again: termtether masked it once, and it has since been unmasked, so termtether leaves it alone. It is a root-run ttyd that listens on TCP (the package default is a login prompt on localhost:7681)."
-    tt_hint "If you do not use it: sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service"
-    return 0
-  fi
-  if [ -n "${TT_AUTO_UPDATE:-}" ] || { [ -n "${TT_UPDATE:-}" ] && { [ -z "${TERMTETHER_YES:-}" ] || [ "$before" != no ]; }; }; then
-    tt_warn "ttyd.service is ${live}: the ttyd package termtether's installer installed started its own root login prompt on localhost:7681. An update changes no system service, so it is left on."
-    tt_hint "Fix: sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service"
-    return 0
-  fi
-  if tt_ttyd_pkg_unit_off "$@"; then
-    tt_ttyd_pkg_mark_add unit_masked_by || true
-    tt_ok "turned off ttyd.service: termtether's installer installed the ttyd package, and the package started its own service, a root login prompt on localhost:7681. termtether's terminal never uses that service."
-    tt_hint "Recorded in $(tt_ttyd_pkg_marker). To undo: sudo systemctl unmask ttyd.service"
-    return 0
-  fi
-  tt_warn "could not turn off ttyd.service, which the ttyd package termtether installed started: a root login prompt on localhost:7681 that this box does not need."
-  tt_hint "Fix: sudo systemctl disable --now ttyd.service && sudo systemctl mask ttyd.service"
-  tt_hint "\`termtether doctor\` reports this red until it is off."
-  return 1
-}
-
 
 # SAFETY: No TCP listener: ttyd serves only a Unix socket in a 0700 runtime directory, and UMask plus the post-start chmod keep the socket owner-only.
 tt_linux_term_unit() {
@@ -450,6 +192,13 @@ ExecStart=${bin} --interface ${sock} --writable \\
 ExecStartPost=-/bin/sh -c 'for _ in${waits}; do [ -S ${sock} ] && break; sleep 0.1; done; chmod 0600 ${sock}'
 Restart=always
 RestartSec=2
+# The box's own processes answer the owner's keys and taps: twice the default CPU weight among the owner's own
+# user units (systemd does not delegate the io controller to the user manager, so IOWeight applies only where an
+# admin delegates it). A weight, never a priority: no Nice below 0, no real-time class, nothing that needs root.
+# A tmux server this unit's attach starts runs in this unit's cgroup and has the same weight; one the proxy
+# starts gets it on its scope (tmux-env.mjs).
+CPUWeight=200
+IOWeight=200
 
 [Install]
 WantedBy=default.target
@@ -462,6 +211,16 @@ tt_unit_ttyd_port() {
 }
 tt_unit_ttyd_socket() {
   tr '\n' ' ' < "$1" 2>/dev/null | grep -oE '(--interface|-i)[ =][^ ]+\.sock' | sed -E 's/^(--interface|-i)[ =]//' | head -1 || true
+}
+
+tt_linux_term_unit_refresh() {
+  local unit="$1" sock="$2" product="${3:-termtether}" bin
+  bin="$(tt_unit_ttyd_bin "$unit")"
+  [ -n "$bin" ] || return 0
+  tt_linux_term_unit "$bin" "$sock" "$product" > "$unit.new" || { rm -f "$unit.new"; return 0; }
+  if cmp -s "$unit.new" "$unit"; then rm -f "$unit.new"; return 0; fi
+  mv -f "$unit.new" "$unit"
+  "${TT_SYSTEMCTL:-systemctl}" --user daemon-reload || true
 }
 
 tt_term_notice_path() { printf '%s/.config/%s/term-notice.json' "${1:-$HOME}" "${2:-${TT_TERM_NOTICE_PRODUCT:-termtether}}"; }
@@ -565,7 +324,7 @@ tt_term_tcp_dependents() {
 # shellcheck source=term-legacy-tcp.sh
 . "$(dirname "${BASH_SOURCE[0]}")/term-legacy-tcp.sh"
 tt_linux_term_migrate_once() {
-  local ud="$1" home="$2" self="$3" product="${4:-termtether}" uname unit sock base cur port bin why bak prev desc probe_ok=1 sysd proxy fresh=""
+  local ud="$1" home="$2" self="$3" product="${4:-termtether}" uname unit sock base cur port bin why bak prev desc probe_ok=1 sysd proxy fresh="" enable_out
   sysd="${TT_SYSTEMCTL:-systemctl}"
   TT_TERM_LEFT_PORT=""
   uname="$(tt_term_unit "$product")"
@@ -584,10 +343,12 @@ tt_linux_term_migrate_once() {
         return 1; }
     fi
     fresh=1; prev=""; desc="no terminal of its own"
+    [ -n "${TT_TTYD_PIN_BIN:-}" ] && [ -x "$TT_TTYD_PIN_BIN" ] && bin="$TT_TTYD_PIN_BIN"
   else
     cur="$(tt_unit_ttyd_socket "$unit")"
     port="$(tt_unit_ttyd_port "$unit")"
     if [ "$cur" = "$sock" ] && [ -z "$port" ]; then
+      tt_linux_term_unit_refresh "$unit" "$sock" "$product"
       tt_ttyd_socket_answers "$sock" 1 && tt_term_notice_clear "$home"
       tt_ttyd_linger_on || tt_notice action "linger is OFF: /run/user/$(id -u), and the terminal's socket in it, go away when you log out." \
         "sudo loginctl enable-linger $(id -un)"
@@ -596,6 +357,7 @@ tt_linux_term_migrate_once() {
     if [ -z "$port" ] && [ -n "$cur" ]; then prev="socket:$cur"; desc="its socket $cur"
     else port="${port:-4021}"; prev="port:$port"; desc="TCP 127.0.0.1:$port"; fi
     bin="$(tt_unit_ttyd_bin "$unit")"
+    [ -n "${TT_TTYD_PIN_BIN:-}" ] && [ -x "$TT_TTYD_PIN_BIN" ] && bin="$TT_TTYD_PIN_BIN"
   fi
   if ! why="$(tt_ttyd_socket_reason "$sock")"; then
     case "$prev" in
@@ -640,7 +402,10 @@ tt_linux_term_migrate_once() {
   tt_linux_term_unit "$bin" "$sock" "$product" > "$unit.new" && mv -f "$unit.new" "$unit"
   proxy="$(tt_term_proxy_follow "socket:$sock")"
   "$sysd" --user daemon-reload || true
-  [ -n "$fresh" ] && { "$sysd" --user enable "$uname" >/dev/null 2>&1 || true; }
+  if [ -n "$fresh" ] && ! enable_out="$("$sysd" --user enable "$uname" 2>&1)"; then
+    tt_err "could not enable $uname, so the terminal would not come back after a reboot: ${enable_out:-systemctl gave no reason}"
+    tt_hint "check: systemctl --user status ${uname%.service}   then re-run the install"
+  fi
   # shellcheck disable=SC2086  # $proxy is one unit name or empty
   "$sysd" --user restart "$uname" $proxy || true
   if [ "$probe_ok" = 1 ] && tt_ttyd_socket_answers "$sock" 100; then
